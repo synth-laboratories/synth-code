@@ -5,9 +5,13 @@ Studio.register('access', async function render(ui) {
   } = ui;
   const agentID = state.agentID || 'local-researcher';
   const access = (action, params = {}) => call('access/' + action, params);
-  const [grantResult, scratchResult, inboxResult, task] = await Promise.all([
+  const [grantResult, scratchResult, inboxResult, task, localStoreStatus, outboundList, providersList, providerPresets] = await Promise.all([
     access('grant/list'), access('scratch/list'), access('review/list', {offset: state.offset || 0}),
-    access('task/status',{agent_id:agentID})
+    access('task/status',{agent_id:agentID}),
+    call('local_store/status').catch(() => null),
+    call('local_store/list_outbound').catch(() => null),
+    call('providers/list').catch(() => ({providers: []})),
+    call('providers/presets').catch(() => ({presets: []}))
   ]);
   const grants = grantResult.grants.filter(grant => grant.agent_id === agentID);
   const scratchpads = scratchResult.scratchpads;
@@ -73,6 +77,14 @@ Studio.register('access', async function render(ui) {
   } else {
     renderInbox();
   }
+  if (typeof NotebookLocalStore !== 'undefined') {
+    const localBody = NotebookLocalStore.buildContent(ui, localStoreStatus, outboundList);
+    root.append(NotebookParts.part(ui, 'local_store', 'This Mac Store', localBody.summaryLabel, ...localBody.sections));
+  }
+  if (typeof NotebookProvidersConfig !== 'undefined') {
+    const provBody = NotebookProvidersConfig.buildContent(ui, providersList, providerPresets);
+    root.append(NotebookParts.part(ui, 'providers', 'Providers & keys', provBody.summaryLabel, ...provBody.sections));
+  }
 
   // Coding runs connect from the composer. Their access ends here too, with no run attached.
   async function renderConnections() {
@@ -81,7 +93,7 @@ Studio.register('access', async function render(ui) {
     const kinds = {block: 'Block', page: 'Page', pages: 'Pages', view: 'View'};
     const levels = {read: 'Read', propose: 'Read and propose'};
     const outcomes = {read: 'Read', proposed: 'Proposed', marked: 'Marked', requested: 'Requested',
-      refused: 'Refused'};
+      tried: 'Tried in Lean', refused: 'Refused'};
     const word = (words, value) => {
       if (!Object.hasOwn(words, value)) throw Error('Unknown connection value: ' + value);
       return words[value];

@@ -63,6 +63,9 @@ struct NotebookRuntimeConfig: Equatable, Sendable {
   // Where account sign-ins and user-installed tools live. `synth-code desktop install` names it;
   // an explicit configuration without it stays apart from the owner's account.
   private static let hostHomeKey = "SYNTH_NOTEBOOK_HOST_HOME"
+  /// Where the person's rules for each project lie. It opens no account, so a copy that stays apart has it too:
+  /// without it the notebook sends nothing to a model.
+  static let rulesHomeKey = "SYNTH_NOTEBOOK_RULES_HOME"
   private static let optionalToolKeys: [String] = [
     "SYNTH_NOTEBOOK_MODEL", "SYNTH_NOTEBOOK_LEAN", "SYNTH_NOTEBOOK_TEX_ROOT",
     "SYNTH_NOTEBOOK_TEX_BIN", "SYNTH_NOTEBOOK_PDF_WHEEL",
@@ -113,6 +116,90 @@ struct NotebookRuntimeConfig: Equatable, Sendable {
     owner.appendingPathComponent("toolchains.json", isDirectory: false)
   }
 
+  // The desktop consults this switch before a notebook or its Python worker has opened.
+  // Keep the profile selection identical without starting Python or creating any directory.
+  static func clientOwner(resources: URL) throws -> String? {
+    let (mode, settings) = try readSettings(resources: resources, fileManager: .default)
+    guard mode == .explicit else { return nil }
+    guard let path = settings["SYNTH_NOTEBOOK_STATE"] else {
+      throw NotebookRuntimeError.unsafeDirectory("Missing SYNTH_NOTEBOOK_STATE")
+    }
+    return try parseAbsolutePath(path, isDirectory: true).path
+  }
+
+  /// The builder creates inspection profiles before launch. Never repair or create one from a client.
+  static func inspectionOwner(resources: URL?) -> URL? {
+    guard let resources, let path = try? clientOwner(resources: resources),
+          let info = lstatInfo(path), info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),
+          info.st_mode & 0o077 == 0 else { return nil }
+    let owner = URL(fileURLWithPath: path, isDirectory: true)
+    guard let canonical = canonicalRealpath(path), comparableParts(canonical) == comparableParts(owner) else { return nil }
+    // Inspect parents before their children. A linked account or draft directory
+    // must never redirect a private inspection to another home.
+    let directories = [
+      ".config", ".config/synth-code", ".config/synth-code/chatgpt", ".codex",
+      ".local", ".local/state", ".synth-code", ".synth-code/sessions", "Drafts", "Threads", "sessions",
+    ]
+    for name in directories {
+      var entry = Darwin.stat()
+      let child = owner.appendingPathComponent(name, isDirectory: false)
+      if Darwin.lstat(child.path, &entry) != 0 {
+        guard errno == ENOENT else { return nil }
+        continue
+      }
+      guard entry.st_mode & S_IFMT == S_IFDIR, entry.st_uid == getuid(), entry.st_mode & 0o022 == 0 else {
+        return nil
+      }
+    }
+    return owner
+  }
+
+  /// The picker looks for SYNTH_CODE_HOME before HOME. Only a named private home
+  /// may supply its saved choices. Keep a launcher's explicit local engine hold.
+  static func inspectionEnvironment(_ source: [String: String], resources: URL?) throws -> [String: String] {
+    guard let owner = inspectionOwner(resources: resources) else {
+      throw NotebookRuntimeError.unsafeDirectory("Inspection profile unavailable")
+    }
+    let allowed = Set(optionalProviderEnvKeys + optionalToolKeys + ["LANG", "USER", "SYNTH_ON_DEVICE_NO_AUTOSTART"])
+    var isolated = source.filter { allowed.contains($0.key) }
+    isolated["HOME"] = owner.path
+    isolated["TMPDIR"] = owner.path
+    isolated["SYNTH_NOTEBOOK_STATE"] = owner.path
+    isolated["XDG_STATE_HOME"] = owner.appendingPathComponent(".local/state").path
+    isolated["XDG_CONFIG_HOME"] = owner.appendingPathComponent(".config").path
+    return isolated
+  }
+
+  private static func readSettings(resources: URL, fileManager: FileManager) throws -> (Mode, [String: String]) {
+    let configURL = resources.appendingPathComponent("local.json", isDirectory: false)
+    guard fileManager.fileExists(atPath: configURL.path) else {
+      throw NotebookRuntimeError.missingConfig
+    }
+    let settings: [String: String]
+    do {
+      settings = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: configURL))
+    } catch {
+      throw NotebookRuntimeError.invalidConfig("Invalid local.json")
+    }
+
+    let mode: Mode
+    if let rawMode = settings["mode"] {
+      guard rawMode == Mode.portable.rawValue else {
+        throw NotebookRuntimeError.invalidConfig("Unsupported local.json mode: \(rawMode)")
+      }
+      guard settings.count == 1 else {
+        throw NotebookRuntimeError.invalidConfig("Portable local.json must not include machine paths")
+      }
+      mode = .portable
+    } else {
+      guard Set(settings.keys).isSubset(of: allowedExplicitKeys) else {
+        throw NotebookRuntimeError.invalidConfig("Unknown keys in local.json")
+      }
+      mode = .explicit
+    }
+    return (mode, settings)
+  }
+
   static func resolve<E: Error>(
     resources: URL,
     bundleURL: URL = Bundle.main.bundleURL,
@@ -140,36 +227,18 @@ struct NotebookRuntimeConfig: Equatable, Sendable {
     resources: URL,
     bundleURL: URL = Bundle.main.bundleURL,
     homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-    environment processEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+    environment launchEnvironment: [String: String] = ProcessInfo.processInfo.environment,
     fileManager: FileManager = .default,
     probePythonVersion: ((URL) -> (Int, Int)?)? = nil
   ) throws -> NotebookRuntimeConfig {
-    let configURL = resources.appendingPathComponent("local.json", isDirectory: false)
-    guard fileManager.fileExists(atPath: configURL.path) else {
-      throw NotebookRuntimeError.missingConfig
-    }
-    let settings: [String: String]
-    do {
-      settings = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: configURL))
-    } catch {
-      throw NotebookRuntimeError.invalidConfig("Invalid local.json")
-    }
-
-    let mode: Mode
-    if let rawMode = settings["mode"] {
-      guard rawMode == Mode.portable.rawValue else {
-        throw NotebookRuntimeError.invalidConfig("Unsupported local.json mode: \(rawMode)")
-      }
-      guard settings.count == 1 else {
-        throw NotebookRuntimeError.invalidConfig("Portable local.json must not include machine paths")
-      }
-      mode = .portable
-    } else {
-      guard Set(settings.keys).isSubset(of: allowedExplicitKeys) else {
-        throw NotebookRuntimeError.invalidConfig("Unknown keys in local.json")
-      }
-      mode = .explicit
-    }
+    let (mode, settings) = try readSettings(resources: resources, fileManager: fileManager)
+    #if SYNTH_DEVELOPMENT_CONTROL
+    let processEnvironment = mode == .explicit && settings[hostHomeKey] == nil
+      ? try inspectionEnvironment(launchEnvironment, resources: resources)
+      : launchEnvironment
+    #else
+    let processEnvironment = launchEnvironment
+    #endif
 
     let canonicalHome = canonicalRealpath(homeDirectory.path) ?? homeDirectory.resolvingSymlinksInPath()
     let ownerURL = try resolveStorageURL(
@@ -212,6 +281,9 @@ struct NotebookRuntimeConfig: Equatable, Sendable {
       "SYNTH_NOTEBOOK_STATE": owner.path,
       "SYNTH_NOTEBOOK_LIBRARY": library.path,
     ]
+    #if SYNTH_DEVELOPMENT_CONTROL
+    if processEnvironment["SYNTH_ON_DEVICE_NO_AUTOSTART"] == "1" { childEnv["SYNTH_ON_DEVICE_NO_AUTOSTART"] = "1" }
+    #endif
     for key in optionalToolKeys {
       if let envValue = processEnvironment[key] {
         if envValue.isEmpty || envValue.hasPrefix("/") {
@@ -238,6 +310,7 @@ struct NotebookRuntimeConfig: Equatable, Sendable {
     if let home = synthCodeHome(environment: processEnvironment, hostHome: hostHome) {
       childEnv["SYNTH_CODE_HOME"] = home.path
     }
+    childEnv[rulesHomeKey] = (hostHome ?? canonicalHome).path
     if let hostHome {
       childEnv[hostHomeKey] = hostHome.path
       if let rawPath = processEnvironment["PATH"] {
@@ -263,10 +336,72 @@ struct NotebookRuntimeConfig: Equatable, Sendable {
 
   /// The folder that the app's runtime uses, by the rule of `VisualPanelBridgePaths.resolve`.
   static func synthCodeHome(environment: [String: String], hostHome: URL?) -> URL? {
+    #if SYNTH_DEVELOPMENT_CONTROL
+    guard hostHome != nil else { return nil }
+    #endif
     if let named = environment["SYNTH_CODE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !named.isEmpty {
       return URL(fileURLWithPath: (named as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
     }
     return hostHome?.appendingPathComponent(".synth-code", isDirectory: true)
+  }
+
+  /// The same folder for a worker that has no resolved configuration: what this app's own `local.json` names.
+  /// A copy that names no host home gets none, so it never reads the person's folder.
+  static func synthCodeHome(
+    resources: URL?,
+    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> URL? {
+    synthCodeHome(environment: environment, hostHome: namedHome(resources: resources, homeDirectory: homeDirectory))
+  }
+
+  /// The home that this app's own `local.json` lets it use, or nil for a copy that stays apart.
+  static func namedHome(
+    resources: URL?,
+    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+  ) -> URL? {
+    let settings = localSettings(resources)
+    return settings["mode"] == Mode.portable.rawValue
+      ? homeDirectory
+      : settings[hostHomeKey].flatMap { try? parseAbsolutePath($0, isDirectory: true) }
+  }
+
+  private static func localSettings(_ resources: URL?) -> [String: String] {
+    let file = resources?.appendingPathComponent("local.json", isDirectory: false)
+    return file.flatMap { try? Data(contentsOf: $0) }
+      .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+  }
+
+  /// The usual owner's folders in the home folder, as in `known_notebooks.py`.
+  private static let usualOwners = [
+    "Library/Application Support/Synth Code/Notebook",
+    "Library/Application Support/Synth Code/notebook-profile",
+    ".local/share/synth-code/notebook/state",
+  ]
+
+  /// The owner's folder, by the rule of `resolveStorageURL`, when it is not a usual one. The client closes the
+  /// usual ones to agents by itself, and has to be told of another.
+  static func movedOwner(resources: URL?, environment: [String: String]) -> String? {
+    let key = "SYNTH_NOTEBOOK_STATE"
+    guard let named = environment[key] ?? localSettings(resources)[key],
+      let folder = try? parseAbsolutePath(named, isDirectory: true)
+    else { return nil }
+    let real = { (path: String) in canonicalRealpath(path)?.path ?? path }
+    let place = real(folder.path)
+    if let home = environment["HOME"], usualOwners.contains(where: { real("\(home)/\($0)") == place }) { return nil }
+    return place
+  }
+
+  /// What a client is told of the owner's folder: its place, nothing for a usual one, and an empty name for a
+  /// profile that cannot be read. An empty name opens no profile, where no name at all would open the usual one.
+  static func ownerForClient(resources: URL?, environment: [String: String]) -> String? {
+    if let named = environment["SYNTH_NOTEBOOK_STATE"] {
+      guard (try? parseAbsolutePath(named, isDirectory: true)) != nil else { return "" }
+    } else {
+      guard let resources else { return "" }
+      do { _ = try clientOwner(resources: resources) } catch { return "" }
+    }
+    return movedOwner(resources: resources, environment: environment)
   }
 
   private static func resolveStorageURL(

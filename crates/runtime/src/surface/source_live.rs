@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::broadcast::{self, Receiver, Sender, error::RecvError};
@@ -23,6 +26,7 @@ pub(super) const LIVE_SOURCES_MAX: usize = engine_core::limits::LIVE_SOURCES_MAX
 const NOTIFICATION_CAPACITY: usize = 128;
 const INITIAL_GENERATION: u64 = 1;
 const REPLAY_WINDOW_MAX: usize = 64;
+static NEXT_ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -566,6 +570,11 @@ pub(crate) struct LiveSource {
     /// The journal's last value, read when this entry was made and at each new fact.
     #[serde(skip)]
     record: Record,
+    /// Monotonic update instant and sequence used to evict the oldest inactive entry at capacity.
+    #[serde(skip)]
+    last_updated: Instant,
+    #[serde(skip)]
+    activity_seq: u64,
 }
 
 impl Default for LiveSource {
@@ -582,6 +591,8 @@ impl Default for LiveSource {
             append_receipts: BTreeMap::new(),
             valid_until_ms: None,
             record: Record::Absent,
+            last_updated: Instant::now(),
+            activity_seq: NEXT_ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed),
         }
     }
 }
@@ -605,6 +616,30 @@ enum Liveness {
 }
 
 impl LiveSource {
+    fn touch(&mut self, now: Instant) {
+        self.last_updated = now;
+        self.activity_seq = NEXT_ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn is_evictable(&self, now: Instant, silent: Duration) -> bool {
+        if matches!(self.health, Health::Stale | Health::Error | Health::InDoubt) {
+            return true;
+        }
+        // An explicit producer report of `unavailable` (health_revision > 0) marks the source
+        // inactive, whereas a fresh source that has sent frames before any health report still
+        // has `health_revision == 0` and active producer liveness.
+        if self.health == Health::Unavailable && self.health_revision > 0 {
+            return true;
+        }
+        match &self.producer {
+            None => true,
+            Some(producer) => {
+                producer.liveness == Liveness::Lapsed
+                    || now.saturating_duration_since(producer.heard) >= silent
+            }
+        }
+    }
+
     fn record_heard(&mut self, registration: &Registration, now: Instant) -> bool {
         let lapsed = self
             .producer
@@ -615,6 +650,7 @@ impl LiveSource {
             heard: now,
             liveness: Liveness::Heard,
         });
+        self.touch(now);
         lapsed
     }
 
@@ -667,12 +703,46 @@ enum StreamState {
     OffsetAppend { next_offset: u64, tail: String },
 }
 
+fn silent_window() -> Duration {
+    Duration::from_secs(engine_core::limits::SOURCE_SILENT_SECONDS)
+}
+
+/// Evict the oldest inactive (stale, errored, in-doubt, explicitly unavailable, never-heard,
+/// lapsed, or silent past `silent`) entry when the live table is at capacity so `Feed.live`
+/// is never permanently bricked while active sources are preserved.
+fn evict_one_inactive(states: &mut SourceStates, now: Instant, silent: Duration) -> bool {
+    let victim = states
+        .iter()
+        .filter(|(_, live)| live.is_evictable(now, silent))
+        .min_by_key(|(_, live)| (live.last_updated, live.activity_seq))
+        .map(|(key, _)| key.clone());
+    if let Some(key) = victim {
+        states.remove(&key);
+        true
+    } else {
+        false
+    }
+}
+
 fn source_state<'a>(
     states: &'a mut SourceStates,
     run: &str,
     source: &SourceId,
 ) -> Result<&'a mut LiveSource> {
+    source_state_at(states, run, source, Instant::now(), silent_window())
+}
+
+fn source_state_at<'a>(
+    states: &'a mut SourceStates,
+    run: &str,
+    source: &SourceId,
+    now: Instant,
+    silent: Duration,
+) -> Result<&'a mut LiveSource> {
     let key = (run.to_owned(), source.clone());
+    if states.len() >= LIVE_SOURCES_MAX && !states.contains_key(&key) {
+        evict_one_inactive(states, now, silent);
+    }
     ensure!(
         states.len() < LIVE_SOURCES_MAX || states.contains_key(&key),
         Code::SourceLiveLimit.limit(
@@ -771,9 +841,14 @@ impl Feed {
     fn recall(&self, db: &Connection, run: &str, source: &SourceId) -> Result<()> {
         let key = (run.to_owned(), source.clone());
         let mut sources = self.lock()?;
-        if sources.len() < LIVE_SOURCES_MAX && !sources.contains_key(&key) {
-            let record = Record::read(db, run, source)?;
-            sources.insert(key, LiveSource { record, ..LiveSource::default() });
+        if !sources.contains_key(&key) {
+            if sources.len() >= LIVE_SOURCES_MAX {
+                evict_one_inactive(&mut sources, Instant::now(), silent_window());
+            }
+            if sources.len() < LIVE_SOURCES_MAX {
+                let record = Record::read(db, run, source)?;
+                sources.insert(key, LiveSource { record, ..LiveSource::default() });
+            }
         }
         Ok(())
     }
@@ -782,11 +857,15 @@ impl Feed {
     pub(super) fn recorded(&self, run: &str, registration: &Registration, record: Record) -> Result<()> {
         let mut sources = self.lock()?;
         let key = (run.to_owned(), registration.source.clone());
+        if !sources.contains_key(&key) && sources.len() >= LIVE_SOURCES_MAX {
+            evict_one_inactive(&mut sources, Instant::now(), silent_window());
+        }
         if sources.len() >= LIVE_SOURCES_MAX && !sources.contains_key(&key) {
             // The fact is committed. Without a live slot, the next snapshot shows it.
             return Ok(());
         }
         let live = sources.entry(key).or_default();
+        live.touch(Instant::now());
         let before = live.shown(now_ms()?);
         live.record = record;
         if !live.shown(now_ms()?).changed_from(&before) {
@@ -925,6 +1004,9 @@ impl Feed {
                 )
             })?,
             None => {
+                if sources.len() >= LIVE_SOURCES_MAX {
+                    evict_one_inactive(sources, Instant::now(), silent_window());
+                }
                 ensure!(
                     sources.len() < LIVE_SOURCES_MAX,
                     Code::SourceLiveLimit.limit(
@@ -996,14 +1078,6 @@ impl Feed {
             existing.owner_connection = connection_id;
         }
         Ok(existing.generation)
-    }
-
-    /// A new publisher epoch bumps generation, drops the previous incarnation's
-    /// revisions, offsets, replay windows and ERROR, and notifies panels.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn reset(&self, run: &str, registration: &Registration) -> Result<()> {
-        self.claim_generation(run, registration)?;
-        Ok(())
     }
 
     /// Publish an ERROR health notice for a source that holds no live slot
@@ -1263,6 +1337,66 @@ mod generation_tests {
             serde_json::to_value(feed.snapshot("run", &reg.source)?)?["health"],
             json!("connected")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn full_live_table_evicts_oldest_inactive_entry_and_preserves_active_sources() -> Result<()> {
+        let (db, reg) = fixture_db()?;
+        let mut states = SourceStates::new();
+        let base = Instant::now();
+        let silent = Duration::from_secs(200);
+
+        for i in 0..LIVE_SOURCES_MAX {
+            let sid = SourceId::try_from(format!("s{i}"))
+                .map_err(|_| anyhow!("valid source id"))?;
+            let mut live = LiveSource::default();
+            live.record_heard(&reg, base + Duration::from_secs(i as u64));
+            live.health = Health::Connected;
+            live.health_revision = 1;
+            states.insert(("run".to_owned(), sid), live);
+        }
+
+        // All 128 are active (age <= 130s < 200s) -> new source is refused.
+        let overflow = SourceId::try_from("s_new".to_owned())
+            .map_err(|_| anyhow!("valid source id"))?;
+        assert!(source_state_at(&mut states, "run", &overflow, base + Duration::from_secs(130), silent).is_err());
+
+        // Mark s5 and s2 stale; s2 has an older `last_updated`, so s2 must be evicted first.
+        let s2 = SourceId::try_from("s2".to_owned()).map_err(|_| anyhow!("sid"))?;
+        let s5 = SourceId::try_from("s5".to_owned()).map_err(|_| anyhow!("sid"))?;
+        states.get_mut(&("run".to_owned(), s2.clone())).context("s2")?.health = Health::Stale;
+        states.get_mut(&("run".to_owned(), s5.clone())).context("s5")?.health = Health::Stale;
+
+        let admitted = source_state_at(&mut states, "run", &overflow, base + Duration::from_secs(130), silent)?;
+        assert_eq!(admitted.generation, INITIAL_GENERATION);
+        assert_eq!(states.len(), LIVE_SOURCES_MAX);
+        assert!(!states.contains_key(&("run".to_owned(), s2)));
+        assert!(states.contains_key(&("run".to_owned(), s5)));
+        assert!(states.contains_key(&("run".to_owned(), overflow)));
+
+        // Advance time past `silent` (t=205s >= 200s for s0..s5); oldest silent entry (s0) is evicted next.
+        let overflow2 = SourceId::try_from("s_new2".to_owned())
+            .map_err(|_| anyhow!("valid source id"))?;
+        let s0 = SourceId::try_from("s0".to_owned()).map_err(|_| anyhow!("sid"))?;
+        // Make `s_new` active so it isn't picked as never-heard before `s0`.
+        states
+            .get_mut(&("run".to_owned(), SourceId::try_from("s_new".to_owned()).map_err(|_| anyhow!("sid"))?))
+            .context("s_new")?
+            .record_heard(&reg, base + Duration::from_secs(130));
+        // Also restore s5 to connected at t=130 so s0 is the oldest silent entry.
+        {
+            let entry = states
+                .get_mut(&("run".to_owned(), SourceId::try_from("s5".to_owned()).map_err(|_| anyhow!("sid"))?))
+                .context("s5")?;
+            entry.health = Health::Connected;
+            entry.record_heard(&reg, base + Duration::from_secs(130));
+        }
+        source_state_at(&mut states, "run", &overflow2, base + Duration::from_secs(205), silent)?;
+        assert!(!states.contains_key(&("run".to_owned(), s0)));
+        assert!(states.contains_key(&("run".to_owned(), overflow2)));
+        assert_eq!(states.len(), LIVE_SOURCES_MAX);
+        drop(db);
         Ok(())
     }
 }

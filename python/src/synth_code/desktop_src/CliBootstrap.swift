@@ -258,6 +258,37 @@ struct SemanticVersion: Comparable, Equatable, Sendable {
     (major, minor, patch, prerelease) = (maj, min, resolvedPatch, suffix)
   }
 
+  private static func comparePrerelease(_ lhs: String, _ rhs: String) -> Bool {
+    let lhsParts = lhs.split(separator: ".", omittingEmptySubsequences: false)
+    let rhsParts = rhs.split(separator: ".", omittingEmptySubsequences: false)
+    func tokens(_ part: Substring) -> [(Bool, Substring)] {
+      var out: [(Bool, Substring)] = []
+      var i = part.startIndex
+      while i < part.endIndex {
+        let num = part[i].isASCII && part[i].isNumber
+        var j = part.index(after: i)
+        while j < part.endIndex, (part[j].isASCII && part[j].isNumber) == num { j = part.index(after: j) }
+        out.append((num, part[i..<j]))
+        i = j
+      }
+      return out
+    }
+    for (lp, rp) in zip(lhsParts, rhsParts) where lp != rp {
+      let lt = tokens(lp), rt = tokens(rp)
+      for ((ln, ls), (rn, rs)) in zip(lt, rt) {
+        if ln != rn { return ln }
+        if ln {
+          let a = ls.drop(while: { $0 == "0" }), b = rs.drop(while: { $0 == "0" })
+          if a.count != b.count { return a.count < b.count }
+          if a != b { return a < b }
+        }
+        if ls != rs { return ls < rs }
+      }
+      if lt.count != rt.count { return lt.count < rt.count }
+    }
+    return lhsParts.count < rhsParts.count
+  }
+
   static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
     if (lhs.major, lhs.minor, lhs.patch) != (rhs.major, rhs.minor, rhs.patch) {
       return (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
@@ -265,7 +296,7 @@ struct SemanticVersion: Comparable, Equatable, Sendable {
     switch (lhs.prerelease, rhs.prerelease) {
     case (nil, nil), (nil, _?): return false
     case (_?, nil): return true
-    case (let a?, let b?): return a < b
+    case (let a?, let b?): return comparePrerelease(a, b)
     }
   }
 }

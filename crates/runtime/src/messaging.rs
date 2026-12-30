@@ -7,7 +7,7 @@ use crate::node_actor::{MailboxMessage, NodeActor};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use crate::topology::NodePhase;
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::de::{Deserializer, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -59,6 +59,7 @@ pub(crate) fn policy_config_fault(error: &anyhow::Error, ids: FaultIds) -> Optio
     None
 }
 
+const SIDE_CLASS: &str = "sideagent";
 const DEFAULT_POLICY: &str = include_str!("../synth-code.toml");
 
 #[derive(Deserialize)]
@@ -71,7 +72,7 @@ struct Temper {
     #[serde(default)]
     tools: BTreeMap<String, ToolGrants>,
 }
-/// `[temper.tools.<class>]`: the agent tools a role class may call.
+/// `[temper.tools.<class>]`: the agent tools a role class, or one side agent by name, may call.
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct ToolGrants {
@@ -82,11 +83,32 @@ struct ToolGrants {
 /// when it names the class; otherwise the shipped grant applies; a class named nowhere may call
 /// none. The `synth-code.toml` of the opened repository is another file and is not read here.
 pub(crate) fn tool_grants(tx: &Transaction, class: &str) -> Result<Vec<String>> {
-    if let Some(grants) = config(tx)?.temper.tools.remove(class) {
-        return Ok(grants.allow);
+    tool_grants_while(tx, class, crate::swarms::offered())
+}
+
+fn tool_grants_while(tx: &Transaction, class: &str, swarms: bool) -> Result<Vec<String>> {
+    if let Some(own) = crate::temper_config::own_policy_text(tx)?
+        && let Some(grants) = parse_config(&own)?.temper.tools.remove(class)
+    {
+        return Ok(crate::swarms::grant(class, false, swarms, grants.allow));
     }
     let shipped: Config = toml::from_str(DEFAULT_POLICY).context("invalid_messaging_policy")?;
-    Ok(shipped.temper.tools.into_iter().find(|(key, _)| key == class).map(|(_, g)| g.allow).unwrap_or_default())
+    let allow = shipped.temper.tools.into_iter().find(|(key, _)| key == class).map(|(_, g)| g.allow).unwrap_or_default();
+    Ok(crate::swarms::grant(class, true, swarms, allow))
+}
+
+/// What `[temper.tools.<name>]` gives one side agent on top of its class. A person's file that names
+/// the class replaces the shipped pool, so it has to name the agent too.
+pub(crate) fn side_agent_grants(tx: &Transaction, name: &str) -> Result<Vec<String>> {
+    const CLASSES: [&str; 3] = ["core", "subagent", SIDE_CLASS];
+    if CLASSES.contains(&name) {
+        return Ok(Vec::new());
+    }
+    let own = config(tx)?.temper.tools;
+    if own.contains_key(SIDE_CLASS) && !own.contains_key(name) {
+        return Ok(Vec::new());
+    }
+    tool_grants(tx, name)
 }
 
 /// The role class ("core", "subagent" or "sideagent") of an open agent.
@@ -269,17 +291,27 @@ fn role(tx: &Transaction, run: &str, id: &str) -> Result<(String, String)> {
     }
 }
 
-fn is_enabled_profile_agent(tx: &Transaction, run: &str, id: &str) -> Result<bool> {
+fn is_enabled_profile_agent(db: &Connection, run: &str, id: &str) -> Result<bool> {
     if matches!(id, "core" | "side") {
         return Ok(false);
     }
-    Ok(crate::profile_agents::store::active(tx, run)?
+    Ok(crate::profile_agents::store::active(db, run)?
         .is_some_and(|set| set.agents.iter().any(|agent| agent.enabled && agent.name == id)))
+}
+
+/// Whether `id` names a side agent that has no node: `side`, `advisor`, or an enabled profile agent.
+pub(crate) fn names_side_agent(db: &Connection, run: &str, id: &str) -> Result<bool> {
+    Ok(matches!(id, "side" | "advisor") || is_enabled_profile_agent(db, run, id)?)
+}
+
+/// Whether a node of this stored kind is a side agent.
+pub(crate) fn side_agent_kind(kind: Option<&str>) -> bool {
+    matches!(kind, Some("side_agent" | "sideagent" | "side"))
 }
 
 /// Whether `id` is a side agent (`side`, `advisor`, an enabled profile agent, or a side-agent node).
 pub(crate) fn is_side_agent(tx: &Transaction, run: &str, id: &str) -> Result<bool> {
-    if matches!(id, "side" | "advisor") || is_enabled_profile_agent(tx, run, id)? {
+    if names_side_agent(tx, run, id)? {
         return Ok(true);
     }
     let kind: Option<String> = tx
@@ -289,7 +321,7 @@ pub(crate) fn is_side_agent(tx: &Transaction, run: &str, id: &str) -> Result<boo
             |row| row.get(0),
         )
         .optional()?;
-    Ok(matches!(kind.as_deref(), Some("side_agent" | "sideagent" | "side")))
+    Ok(side_agent_kind(kind.as_deref()))
 }
 
 fn authorized(tx: &Transaction, run: &str, from: &str, m: &Message) -> Result<String> {
@@ -424,11 +456,14 @@ pub(crate) fn checked(
     cause: i64,
     f: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    tx.execute_batch("SAVEPOINT agent_delivery")?;
+    tx.execute("SAVEPOINT agent_delivery", [])?;
     match f() {
-        Ok(()) => tx.execute_batch("RELEASE agent_delivery")?,
+        Ok(()) => {
+            tx.execute("RELEASE agent_delivery", [])?;
+        }
         Err(e) => {
-            tx.execute_batch("ROLLBACK TO agent_delivery; RELEASE agent_delivery")?;
+            tx.execute("ROLLBACK TO agent_delivery", [])?;
+            tx.execute("RELEASE agent_delivery", [])?;
             if e.downcast_ref::<rusqlite::Error>().is_some()
                 && !matches!(
                     e.downcast_ref::<rusqlite::Error>(),

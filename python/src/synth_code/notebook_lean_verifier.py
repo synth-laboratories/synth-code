@@ -8,6 +8,12 @@ change what it reports, and a declaration the kernel did not accept cannot pass.
 Given a reference, it also compares the two stored statements and every submitted constant
 they rest on. Equal text is not enough: a submission can redefine a name the text uses.
 
+What the target assumes, and whether it is the witness of another theorem, is read by the part of
+the program in ``notebook_lean_assumptions``.
+
+With ``--shape FILE`` it also writes the stored statement as rows of data, so that another
+kernel's input can be compared with it.
+
 The program ends normally both when it reports and when the kernel refuses, and says which. Any
 other ending means that nothing was established.
 """
@@ -16,6 +22,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+
+from .notebook_lean_assumptions import (
+    ASSUMPTIONS_PROGRAM,
+    Assumptions,
+    WitnessReport,
+    decode_assumptions,
+    decode_witnesses,
+)
 
 __all__ = (
     "PROGRAM",
@@ -27,10 +41,10 @@ __all__ = (
     "decode_report",
 )
 
-PROGRAM = """\
+_REPLAY_PROGRAM = """\
 import Lean.Replay
 import Lean.Data.Json
-import Lean.Meta.Basic
+import Lean.Meta
 import Lean.PrettyPrinter
 open Lean
 
@@ -178,8 +192,75 @@ partial def difference (expected found : Loaded) : IO (Option Name) := do
     if let .inductInfo induct := a then stack := stack ++ induct.ctors.toArray
   return none
 
+/-- Rows of a stored statement. A row names an earlier one by its place, as `[place]`. -/
+structure Rows where
+  all : Array Json := #[]
+  known : Std.HashMap String Nat := {}
+  read : Std.HashMap Expr Json := {}
+
+abbrev Shaping := StateM Rows
+
+def row (cells : Array Json) : Shaping Json := do
+  let json := Json.arr cells
+  let key := json.compress
+  if let some place := (← get).known[key]? then return .arr #[toJson place]
+  let place := (← get).all.size
+  modify fun rows => { rows with all := rows.all.push json, known := rows.known.insert key place }
+  return .arr #[toJson place]
+
+def nameShape : Name → Shaping Json
+  | .anonymous => row #["anonymous"]
+  | .str parent text => do row #["str", ← nameShape parent, text]
+  | .num parent number => do row #["num", ← nameShape parent, toString number]
+
+def levelShape : Level → Shaping Json
+  | .zero => row #["zero"]
+  | .succ a => do row #["succ", ← levelShape a]
+  | .max a b => do row #["max", ← levelShape a, ← levelShape b]
+  | .imax a b => do row #["imax", ← levelShape a, ← levelShape b]
+  | .param name => do row #["param", ← nameShape name]
+  | .mvar _ => row #["open"]
+
+/-- Names of bound variables and notes for the elaborator are no part of a statement. -/
+partial def exprShape (expr : Expr) : Shaping Json := do
+  if let some place := (← get).read[expr]? then return place
+  let place ← match expr with
+    | .bvar index => row #["bvar", toString index]
+    | .sort level => do row #["sort", ← levelShape level]
+    | .const name levels => do
+      row ((#["const", ← nameShape name] : Array Json) ++ (← levels.toArray.mapM levelShape))
+    | .app function argument => do row #["app", ← exprShape function, ← exprShape argument]
+    | .lam _ type body _ => do row #["lam", ← exprShape type, ← exprShape body]
+    | .forallE _ type body _ => do row #["forall", ← exprShape type, ← exprShape body]
+    | .letE _ type value body _ => do
+      row #["let", ← exprShape type, ← exprShape value, ← exprShape body]
+    | .proj name index of => do row #["proj", ← nameShape name, toString index, ← exprShape of]
+    | .lit (.natVal number) => row #["nat", toString number]
+    | .lit (.strVal text) => row #["string", text]
+    | .mdata _ inner => exprShape inner
+    | .fvar _ | .mvar _ => row #["open"]
+  modify fun rows => { rows with read := rows.read.insert expr place }
+  return place
+
+/-- The stored statement as data, for a reader that cannot load compiled modules. Its last row
+is the theorem: its name, its type and its universe parameters. -/
+def shape (found : Loaded) : Json :=
+  let make : Shaping Json := do
+    let levels ← found.info.levelParams.toArray.mapM nameShape
+    let head : Array Json := #["theorem", ← nameShape found.name, ← exprShape found.info.type]
+    row (head ++ levels)
+  let (_, rows) := make.run {}
+  Json.mkObj [("name", toJson (toString found.name)), ("rows", .arr rows.all)]
+
+"""
+
+_MAIN_PROGRAM = """
 def main (arguments : List String) : IO Unit := do
-  let target :: modules := arguments | throw <| .userError "missing target"
+  let (shapeFile, arguments) := match arguments with
+    | "--shape" :: file :: rest => (some file, rest)
+    | _ => (none, arguments)
+  let target :: rest := arguments | throw <| .userError "missing target"
+  let (theorems, modules) := rest.partition (·.startsWith "--witness-of=")
   let (submitted, rest) := modules.span (· != "--reference")
   let staged ← submitted.mapM parseStaged
   let found ← match ← load staged target with
@@ -198,20 +279,25 @@ def main (arguments : List String) : IO Unit := do
       pure <| Json.mkObj [
         ("statement", toJson (← statement expected.env expected.info.type)),
         ("difference", toJson ((← difference expected found).map toString))]
+  if let some file := shapeFile then IO.FS.writeFile file (shape found).compress
   IO.println <| Json.compress <| Json.mkObj [
+    ("assumptions", ← assumptionsJson found),
     ("axioms", toJson ((← axiomsOf found.env found.name).map toString)),
     ("private", toJson (isPrivateName found.name)),
     ("reference", reference),
     ("statement", toJson (← statement found.env found.info.type)),
-    ("unfinished", toJson ((unfinished staged).map toString))]
+    ("unfinished", toJson ((unfinished staged).map toString)),
+    ("witness_of", Json.arr (← theorems.toArray.mapM fun argument =>
+      witnessJson staged found (toString (argument.drop "--witness-of=".length))))]
 
 end SynthNotebookVerifier
 
 def main := SynthNotebookVerifier.main
 """
 
+PROGRAM = _REPLAY_PROGRAM + ASSUMPTIONS_PROGRAM + _MAIN_PROGRAM
 
-_REPORT_FIELDS = {"axioms", "private", "reference", "statement", "unfinished"}
+_REPORT_FIELDS = {"assumptions", "axioms", "private", "reference", "statement", "unfinished", "witness_of"}
 
 
 class VerifierError(ValueError):
@@ -236,6 +322,9 @@ class KernelReport:
     reference: ReferenceReport | None
     # Submitted declarations with a placeholder. The target need not rest on them.
     unfinished: tuple[str, ...]
+    assumptions: Assumptions
+    # One answer for each theorem that the target was said to be the witness of.
+    witness_of: tuple[WitnessReport, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,10 +377,16 @@ def decode_report(output: str) -> KernelReport | KernelRefusal | NoTarget:
     private, statement = data["private"], data["statement"]
     if not isinstance(private, bool) or not isinstance(statement, str):
         raise VerifierError(f"{VerifierError.code}: unexpected types")
+    try:
+        assumptions, witness_of = decode_assumptions(data["assumptions"]), decode_witnesses(data["witness_of"])
+    except ValueError as exc:
+        raise VerifierError(f"{VerifierError.code}: {exc}") from exc
     return KernelReport(
         axioms=_names(data["axioms"]),
         private=private,
         statement=statement,
         reference=_decode_reference(data["reference"]),
         unfinished=_names(data["unfinished"]),
+        assumptions=assumptions,
+        witness_of=witness_of,
     )

@@ -32,7 +32,7 @@ const SCHEMA_HEAD: &str = r##"{"type":"object","properties":{
 ]}},
 "required":["action","automation_id","label","definition"],"additionalProperties":false,
 "$defs":{
-"job":{"type":"object","properties":{"argv":{"type":["array","null"],"items":{"type":"string"}},"command":{"type":["string","null"]},"cwd":{"type":"string"},"timeout_seconds":{"type":"integer"},"writes":{"type":"array","items":{"type":"string"},"description":"Literal paths, as in command_run."},"network":{"enum":["off","on"]}},"required":["argv","command","cwd","timeout_seconds","writes","network"],"additionalProperties":false},
+"job":{"type":"object","properties":{"argv":{"type":["array","null"],"items":{"type":"string"}},"command":{"type":["string","null"]},"cwd":{"type":"string"},"timeout_seconds":{"type":"integer"},"writes":{"type":"array","items":{"type":"string"},"description":"Literal paths, as in command_run."},"network":{"enum":["off","listed","on"]}},"required":["argv","command","cwd","timeout_seconds","writes","network"],"additionalProperties":false},
 "then":{"anyOf":[
  {"type":"object","properties":{"type":{"const":"none"}},"required":["type"],"additionalProperties":false},
  {"type":"object","properties":{"type":{"const":"wake"},"role":{"type":"string"},"note":{"type":"string"}},"required":["type","role","note"],"additionalProperties":false},

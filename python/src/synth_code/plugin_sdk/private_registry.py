@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -24,6 +25,84 @@ from .contracts import PluginKind
 from .manifest import load_plugin_manifest
 
 __all__ = ("PrivateRegistry", "atomic_write_json")
+
+_PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}\Z")
+
+
+def _validate_plugin_id(plugin_id: object) -> str:
+    if (
+        not isinstance(plugin_id, str)
+        or not plugin_id
+        or "\x00" in plugin_id
+        or "/" in plugin_id
+        or "\\" in plugin_id
+        or ".." in plugin_id
+        or not _PLUGIN_ID_RE.fullmatch(plugin_id)
+    ):
+        raise PackageError(
+            PackageErrorCode.UNSAFE_PATH,
+            str(plugin_id),
+            "invalid plugin_id (path separators and traversal segments are forbidden)",
+        )
+    return plugin_id
+
+
+def _validate_version(version: object, *, subject: str) -> str:
+    if (
+        not isinstance(version, str)
+        or not version
+        or "\x00" in version
+        or "/" in version
+        or "\\" in version
+        or ".." in version
+        or not _VERSION_RE.fullmatch(version)
+    ):
+        raise PackageError(
+            PackageErrorCode.UNSAFE_PATH,
+            subject,
+            "invalid version (path separators and traversal segments are forbidden)",
+        )
+    return version
+
+
+def _resolve_safe_archive_path(root: Path, relpath: object, *, subject: str) -> Path:
+    if (
+        not isinstance(relpath, str)
+        or not relpath
+        or "\x00" in relpath
+        or "\\" in relpath
+    ):
+        raise PackageError(
+            PackageErrorCode.UNSAFE_PATH,
+            subject,
+            "invalid archive_relpath in private registry",
+        )
+    rel_path = Path(relpath)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise PackageError(
+            PackageErrorCode.UNSAFE_PATH,
+            subject,
+            "archive_relpath escapes private registry root",
+        )
+    canonical_root = root.resolve()
+    current = canonical_root
+    for part in rel_path.parts:
+        current = current / part
+        if current.is_symlink():
+            raise PackageError(
+                PackageErrorCode.UNSAFE_PATH,
+                subject,
+                "symlink escape in private registry archive path is forbidden",
+            )
+    resolved = (canonical_root / rel_path).resolve(strict=False)
+    if not resolved.is_relative_to(canonical_root):
+        raise PackageError(
+            PackageErrorCode.UNSAFE_PATH,
+            subject,
+            "resolved archive path escapes private registry root",
+        )
+    return resolved
 
 
 def atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
@@ -65,9 +144,11 @@ class PrivateRegistry:
         available_dependencies: Mapping[str, str] | None = None,
     ) -> RegistryEntry:
         manifest = load_plugin_manifest(plugin_dir)
+        plugin_id = _validate_plugin_id(manifest.id)
+        version = _validate_version(manifest.version, subject=f"{plugin_id}@{manifest.version}")
         ext = ".tar.gz" if bundle_format is BundleFormat.TAR_GZ else ".zip"
-        rel = f"packages/{manifest.id}/{manifest.version}{ext}"
-        archive_path = self.root / rel
+        rel = f"packages/{plugin_id}/{version}{ext}"
+        archive_path = _resolve_safe_archive_path(self.root, rel, subject=f"{plugin_id}@{version}")
         prov = PackageProvenance(
             source_type="private_registry",
             source_uri=f"registry://{self.root.name}/{rel}",
@@ -120,9 +201,15 @@ class PrivateRegistry:
         content_digest: str | None = None,
         reason: str,
     ) -> RevocationRecord:
+        clean_id = _validate_plugin_id(plugin_id)
+        clean_version = (
+            _validate_version(version, subject=f"{clean_id}@{version}")
+            if version is not None
+            else None
+        )
         rec = RevocationRecord(
-            plugin_id=plugin_id,
-            version=version,
+            plugin_id=clean_id,
+            version=clean_version,
             content_digest=content_digest,
             reason=reason,
             revoked_at=datetime.now(UTC).isoformat(),
@@ -152,9 +239,11 @@ class PrivateRegistry:
         return frozenset(digests), frozenset(releases)
 
     def resolve(self, plugin_id: str, version: str) -> tuple[Path, RegistryEntry]:
+        clean_id = _validate_plugin_id(plugin_id)
+        clean_version = _validate_version(version, subject=f"{clean_id}@{version}")
         index = json.loads(self._index_path.read_text(encoding="utf-8"))
         for raw in index.get("entries", []):
-            if raw["plugin_id"] == plugin_id and raw["version"] == version:
+            if raw["plugin_id"] == clean_id and raw["version"] == clean_version:
                 entry = RegistryEntry(
                     plugin_id=raw["plugin_id"],
                     version=raw["version"],
@@ -165,9 +254,14 @@ class PrivateRegistry:
                     provenance=PackageProvenance.from_dict(raw["provenance"]),
                     compatibility=PackageCompatibility.from_dict(raw["compatibility"]),
                 )
-                return self.root / entry.archive_relpath, entry
+                resolved_path = _resolve_safe_archive_path(
+                    self.root,
+                    entry.archive_relpath,
+                    subject=f"{clean_id}@{clean_version}",
+                )
+                return resolved_path, entry
         raise PackageError(
             PackageErrorCode.BUNDLE_INVALID,
-            f"{plugin_id}@{version}",
+            f"{clean_id}@{clean_version}",
             "release not found in private registry",
         )

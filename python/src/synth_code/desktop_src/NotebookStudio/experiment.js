@@ -9,10 +9,10 @@
   ];
   const Answer = NotebookExperimentAnswer;
   const { author, loadAuthor, menu, part, elapsed } = NotebookParts;
-  const DECISIONS = [["inconclusive", "Inconclusive"], ["keep", "Keep"], ["reject", "Reject"]];
-  const DECIDED = { inconclusive: "Inconclusive", keep: "Kept", reject: "Rejected" };
+  const DECISIONS = Object.entries(NotebookExperimentOutputs.DECISION_LABELS);
+  const DECIDED = { inconclusive: "Inconclusive", keep: "Gain accepted", reject: "Rejected" };
   const clearKeys = (obj, ...keys) => { for (const k of keys) delete obj[k]; };
-  const trialFilters = state => ({ source_digest: state.comparison.source_digest, pair: state.pair || null });
+  const trialFilters = state => ({ source_digest: state.comparison.source_digest, pair: state.pair ?? null });
   const plotFilters = state => ({
     row_ids: [...state.rowIDs], output_digest: state.report.output_digest,
     x_min: state.bounds?.min ? Number(state.bounds.min) : null,
@@ -62,13 +62,21 @@
   }
   async function openReport(ui, id, filters = {}) {
     const { state } = ui;
-    const report = await ui.call("experiment/cell_status", { action_id: id });
-    if (!ui.active()) return;
+    const token = {};
+    state.openingReport = token;
+    let report;
+    try {
+      report = await ui.call("experiment/cell_status", { action_id: id });
+      if (!ui.active() || state.openingReport !== token) return;
+      if (report.action_id !== id) throw Error("Run identity changed");
+    } finally { if (state.openingReport === token) delete state.openingReport; }
+    delete state.recoveredCancel;
     useReport(state, report, filters);
     if (!state.codePath) useInputs(state, report.request);
     if (!state.history.includes(id)) state.history.unshift(id);
     if (!state.restorePlot) saveView(ui);
   }
+  const verdictLabel = pin => pin.relation === "needs_review" ? "Needs review" : DECIDED[pin.decision] || "Pinned";
   const savedPins = project => (project.evidence || []).filter(pin =>
     pin.kind === "experiment" && pin.method === "saved Craftax paired comparison");
   async function restoreView(ui) {
@@ -124,6 +132,68 @@
     }
   }
 
+  // Only the visible run owns a poll. Never feed live bytes to the finished-result path.
+  function liveRun(ui, id, digest, recovered = false) {
+    const { h, status, state } = ui;
+    const message = status("Waiting for local worker");
+    message.setAttribute("role", "status");
+    const tail = h("pre", { "aria-label": "Recent output", tabindex: "0" });
+    const logs = h("details", {}, h("summary", {}, "Live logs"), tail);
+    const box = h("div", { class: "stack" }, message, logs);
+    const selected = () => recovered ?
+      !state.runningID && state.report?.action_id === id && state.report?.reviewed_digest === digest :
+      state.runningID === id && state.runningDigest === digest;
+    const visible = () => ui.active() && selected() && box.isConnected;
+    let misses = 0, stamp = 0;
+    async function observe() {
+      if (!visible()) return;
+      if (globalThis.document?.hidden) {
+        setTimeout(observe, 2200);
+        return;
+      }
+      try {
+        const seen = await ui.call("experiment/cell_progress", { action_id: id, approval_digest: digest });
+        if (!visible()) return;
+        if (seen.action_id !== id || seen.reviewed_digest !== digest) {
+          message.textContent = "Run identity changed";
+          return;
+        }
+        if (seen.status !== "in_doubt") {
+          message.textContent = "Result available";
+          if (recovered) {
+            await openReport(ui, id);
+            if (visible()) await ui.refresh();
+          }
+          return;
+        }
+        const label = seen.cancel_requested ? "Cancellation requested" :
+          seen.recent ? "Local worker" : seen.observed ? "Worker unconfirmed" : "Waiting for local worker";
+        const facts = [label];
+        if (Number.isFinite(seen.elapsed_seconds)) facts.push(NotebookExperimentOutputs.elapsedText(seen.elapsed_seconds));
+        if (Number.isSafeInteger(seen.bytes_seen)) facts.push(seen.bytes_seen + " B");
+        const line = facts.join(" · ");
+        if (message.textContent !== line) message.textContent = line;
+        if (seen.observed > stamp && typeof seen.tail === "string") {
+          stamp = seen.observed;
+          const follow = tail.scrollHeight - tail.clientHeight - tail.scrollTop < 8;
+          if (tail.textContent !== seen.tail) tail.textContent = seen.tail;
+          if (follow) tail.scrollTop = tail.scrollHeight;
+        }
+        if (!seen.recent && (seen.observed || ++misses >= 4)) {
+          message.textContent = "Worker unconfirmed";
+          return;
+        }
+        if (seen.recent) misses = 0;
+      } catch {
+        if (!visible()) return;
+        if (++misses >= 4) { message.textContent = "Live status unavailable"; return; }
+      }
+      if (visible()) setTimeout(observe, 2200);
+    }
+    ui.onMount(() => { if (visible()) void observe(); });
+    return box;
+  }
+
   Studio.register("experiment", async function render(ui) {
     const {
       root, state, selection, project, call, h, button, field, input, select,
@@ -143,7 +213,7 @@
     const jsonFiles = files.filter(p => p.endsWith(".json"));
     const pythonFiles = files.filter(p => p.endsWith(".py"));
     const ipynbFiles = files.filter(p => p.endsWith(".ipynb"));
-    const blocks = (project.pages || []).flatMap(p => (p.blocks || []).map(b => [b.id, b.text.slice(0, 90) || "(Empty block)"]));
+    const blocks = (project.pages || []).flatMap(p => (p.blocks || []).map(b => [b.id, NotebookMath.line(b.text).slice(0, 90) || "(Empty block)"]));
     const selectedBlock = () => state.blockID || "";
     const evidencePins = (project.evidence || []).filter(pin => pin.kind === "experiment");
     const savedComparisons = savedPins(project);
@@ -207,15 +277,25 @@
       return v ? inspect() : refresh();
     });
     comparisonPicker.setAttribute("aria-label", "Comparison");
-    const askAgent = state.comparison ? button("Ask", async () => ask({
-      kind: "trial", target_id: state.comparisonPath,
-      excerpt: Answer.line(state.comparison, state.pair), filters: trialFilters(state),
-    }), "quiet") : null;
-    askAgent?.setAttribute("aria-label", "Ask agent");
+    // Read the current row on click, then let the service resolve it against the saved digest.
+    const choice = () => ({ kind: "trial", target_id: state.comparisonPath, revision: project.revision, filters: trialFilters(state) });
+    const askHere = () => ask({ ...choice(), excerpt: Answer.line(state.comparison, state.pair) });
+    const addToChat = async () => {
+      const context = choice();
+      const handoff = await call("agent/handoff_context", { context, intent: "answer" });
+      if (!ui.active() || !state.comparison || JSON.stringify(context) !== JSON.stringify(choice())) return;
+      if (handoff.selection?.kind !== "trial" || handoff.selection.target_id !== context.target_id
+          || handoff.sha256 !== context.filters.source_digest
+          || (handoff.selection.filters?.pair ?? null) !== context.filters.pair) throw Error("Saved trial changed");
+      await ui.sendToCodingAgent(handoff);
+    };
+    const chat = !!ui.sendToCodingAgent && !!state.comparison;
+    const askAgent = state.comparison ? button(chat ? "Add to chat" : "Ask", chat ? addToChat : askHere, "quiet") : null;
+    askAgent?.setAttribute("aria-label", chat ? "Add to chat" : "Ask agent");
     const decided = savedComparisons.findLast(pin => pin.source_path === state.comparisonPath);
     // The decision beside the number it was made on. It opens the part that records it.
     const verdictOf = () => {
-      const open = button(decided ? DECIDED[decided.decision] || "Pinned" : "Decide",
+      const open = button(decided ? verdictLabel(decided) : "Decide",
         () => { state.reveal = "decision"; return refresh(); }, "quiet verdict");
       if (!decided) return open;
       return h("span", { class: "row" }, open, decided.status === "current" ? null : status(sentence(decided.status), "warn"));
@@ -224,6 +304,7 @@
       h("div", { class: "row page-head" }, comparisonPicker,
         askAgent,
         state.comparisonPath ? menu(ui, "Comparison actions", [
+          chat ? { label: "Ask in notebook", run: askHere } : null,
           { label: "Refresh", run: inspect }, { label: "Edit source", run: () => show("source", { path: state.comparisonPath }) },
         ]) : null),
       state.trialNotice ? row(status(state.trialNotice, "warn"), button("Refresh", inspect, "quiet")) : null,
@@ -233,9 +314,9 @@
       const preview = state.decisionReview, saved = state.savedComparison;
       if (saved) (state.parts ??= {}).decision = true;
       root.append(part(ui, "decision", "Decision",
-        preview ? "Review ready" : decided ? (DECIDED[decided.decision] || "Pinned") + (decided.status === "current" ? "" : " · " + sentence(decided.status)) : "None",
+        preview ? "Review ready" : decided ? (verdictLabel(decided)) + (decided.status === "current" ? "" : " · " + sentence(decided.status)) : "None",
         savedComparisons.length ? h("div", { class: "list" }, savedComparisons.map(pin =>
-          button(`${sentence(pin.decision || "Decision")} · ${pin.source_path}`, async () => {
+          button(`${verdictLabel(pin)} · ${pin.source_path}`, async () => {
             state.savedComparison = await call("experiment/comparison_status", { revision: pin.revision }); refresh();
           }, "item" + (saved?.evidence.revision === pin.revision ? " selected" : "")))) : null,
         saved ? h("div", { class: "stack" },
@@ -276,7 +357,7 @@
     })));
     const rememberedRuns = state.history;
     const runPicker = (...args) => { const picker = select(...args); picker.setAttribute("aria-label", "Run"); return picker; };
-    const invalidateCell = () => { delete state.cellReview; };
+    const invalidateCell = () => { delete state.cellReview; delete state.reviewingID; };
     const runParams = () => ({
       action_id: state.actionID || (state.actionID = uid()), code_path: state.codePath,
       inputs: Object.keys(state.files).filter(p => state.files[p] && files.includes(p)),
@@ -301,24 +382,59 @@
           }), h("span", { class: "mono" }, p)))),
         row(field("Timeout (seconds)", input(state.timeout || "", "Automatic", v => { state.timeout = v; invalidateCell(); })),
           field("Output bytes", input(state.outputLimit || "65536", "65536", v => { state.outputLimit = v; invalidateCell(); })))),
-      row(button("Review new run", async () => {
-        state.actionID = uid(); state.cellReview = await call("experiment/cell_preview", runParams()); refresh();
+      row(status("Local Python"),button("Environment",()=>show("tools"),"quiet")),
+      state.runningID ? null : row(button("Review new run", async () => {
+        const id = uid();
+        state.reviewingID = state.actionID = id;
+        const candidate = await call("experiment/cell_preview", runParams());
+        if (!ui.active() || state.reviewingID !== id || state.runningID) return;
+        state.cellReview = candidate;
+        await refresh();
       }, review ? "" : "primary"), review ? status("Review ready", "good") : null),
       review ? h("div", { class: "stack" }, NotebookExperimentOutputs.reviewStatus(review, ui),
+        row(review.request.inputs ? status(review.request.inputs.length + " pinned inputs") : null,
+          review.request.output_bytes_max ? status(review.request.output_bytes_max + " output bytes") : null,
+          status("Local compute · no provider reservation")),
         detail("Reviewed code and input revisions", review.request),
         button("Approve and run", async () => {
           // The action ID remains available for a separate cancellation call while dispatch is awaiting.
-          if (state.cellReview !== review) throw Error("Cell inputs changed");
+          if (state.cellReview !== review || state.runningID || !ui.active()) throw Error("Cell inputs changed");
           const params = { ...runParams(), timeout_seconds: review.request.timeout_seconds, approval_digest: review.approval_digest };
-          Object.assign(state, { runningID: params.action_id, runningSince: Date.now() });
+          Object.assign(state, { runningID: params.action_id, runningSince: Date.now(), runningDigest: review.approval_digest });
           if (!rememberedRuns.includes(params.action_id)) rememberedRuns.unshift(params.action_id);
           delete state.cellReview; refresh();
-          try { useReport(state, await call("experiment/cell_run", params)); (state.parts ??= {}).runs = true; persist(); }
-          finally { delete state.runningID; refresh(); }
+          const previous = state.report;
+          try {
+            const result = await call("experiment/cell_run", params);
+            // Refreshing the running controls supersedes this renderer, but not the request.
+            if (state.runningID !== params.action_id || state.runningDigest !== review.approval_digest) return;
+            if (result.action_id !== params.action_id || result.reviewed_digest !== review.approval_digest)
+              throw Error("Run identity changed");
+            if (state.report === previous && !state.openingReport) {
+              useReport(state, result); (state.parts ??= {}).runs = true; persist();
+            }
+          }
+          finally {
+            if (state.runningID === params.action_id && state.runningDigest === review.approval_digest) {
+              clearKeys(state, "runningID", "runningSince", "runningDigest", "cancelReview", "cancelPending");
+              refresh();
+            }
+          }
         }, "primary")) : null,
-      state.runningID ? row(elapsed(status, "Running", state.runningSince, () => state.runningID), button("Cancel run", async () => {
-        await call("experiment/cell_cancel", { action_id: state.runningID }); refresh();
-      }, "danger")) : null
+      state.runningID ? liveRun(ui, state.runningID, state.runningDigest) : null,
+      state.runningID ? row(elapsed(status, "Elapsed", state.runningSince, () => state.runningID),
+        state.cancelPending ? status("Cancellation requested","warn") :
+        state.cancelReview === state.runningID ? row(status("Stop this run?","warn"),
+          button("Confirm stop", async () => {
+            const id = state.cancelReview;
+            if (!id || id !== state.runningID || state.cancelPending || !ui.active()) return;
+            state.cancelPending = id;
+            try { await call("experiment/cell_cancel", { action_id: id, approval_digest: state.runningDigest }); }
+            catch (error) { if (state.cancelPending === id) delete state.cancelPending; throw error; }
+            await refresh();
+          }, "danger"),
+          button("Keep running",()=>{ delete state.cancelReview; return refresh(); }, "quiet")) :
+        button("Cancel run",()=>{ state.cancelReview=state.runningID; return refresh(); }, "danger")) : null
     ));
     const plot = report?.status === "succeeded" && report.rows?.length ? plotSections(ui, report, { persist, blockField, selectedBlock }) : null;
     if (rememberedRuns.length || report || state.reportNotice) {
@@ -334,6 +450,25 @@
             ? button("Last successful output", () => restoreRun(state.lastGoodID)) : null),
         state.reportNotice ? status(state.reportNotice, "warn") : null,
         report ? NotebookExperimentOutputs.renderRun(report, ui) : null,
+        report?.status === "in_doubt" && !state.runningID && report.reviewed_digest ?
+          liveRun(ui, report.action_id, report.reviewed_digest, true) : null,
+        report?.status === "in_doubt" && !state.runningID ? row(
+          button("Check status", () => restoreRun(report.action_id), "quiet"),
+          report.cancel_requested ? status("Cancellation requested", "warn") :
+          state.recoveredCancel === report ? row(
+            button("Confirm stop", async () => {
+              if (state.report !== report || state.recoveredCancel !== report || !ui.active()) return;
+              delete state.recoveredCancel;
+              const result = await call("experiment/cell_cancel", { action_id: report.action_id, approval_digest: report.reviewed_digest });
+              if (!ui.active() || state.report !== report) return;
+              if (result.action_id !== report.action_id || result.reviewed_digest !== report.reviewed_digest)
+                throw Error("Run identity changed");
+              useReport(state, result);
+              await refresh();
+            }, "danger"),
+            button("Keep running", () => { delete state.recoveredCancel; return refresh(); }, "quiet")
+          ) : button("Cancel run", () => { state.recoveredCancel = report; return refresh(); }, "danger")
+        ) : null,
         report ? NotebookExperimentOutputs.renderOutputs(ui, report, { blockField, selectedBlock }) : null,
         plot,
         h("details", {}, h("summary", {}, "Open by ID"),

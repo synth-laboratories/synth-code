@@ -21,7 +21,6 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -92,6 +91,7 @@ fn reexec_with_provider_python(exact_test: &str, program: &str) -> Result<bool> 
         return Ok(false);
     }
     let status = std::process::Command::new(std::env::current_exe()?)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["--exact", exact_test])
         .env("SYNTH_CODE_PROVIDER_PYTHON", program)
         .status()?;
@@ -185,7 +185,7 @@ fn side_binding_precedence_reaches_all_side_roles_and_rebuilds() -> Result<()> {
     // Default model when neither role nor `side` has an override.
     for role in SIDE_AGENT_ROLES {
         let resolved = models::resolve_binding(&db, RUN, role, "chatgpt-subscription")?;
-        assert_eq!(resolved.model.as_deref(), Some("gpt-6.2-sol"), "{role}");
+        assert_eq!(resolved.model.as_deref(), Some("gpt-6.3-astra"), "{role}");
         assert_eq!(resolved.effort, None, "{role}");
         assert_eq!(resolved.scope, None, "{role}");
     }
@@ -399,8 +399,7 @@ async fn missing_side_route_credential_settles_the_side_turn_as_signed_out() -> 
                 "upstream_status": null, "cause": format!("missing credential ({login})")
             }
         });
-        std::fs::write(&script, format!("#!/bin/sh\nread -r request\nprintf '%s\\n' '{frame}'\n"))?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        crate::test_program::write_program(&script, &format!("#!/bin/sh\nread -r request\nprintf '%s\\n' '{frame}'\n"))?;
 
         let (journal, _writer) = crate::Journal::start(db, &dir.0, CommitHints::default())?;
         let live = LiveRetries::default();
@@ -435,6 +434,59 @@ async fn missing_side_route_credential_settles_the_side_turn_as_signed_out() -> 
             assert!(cause.contains(expected), "{cause}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_fresh_thread_commits_the_displayed_core_and_side_choices_together() -> Result<()> {
+    let dir = TempDir::new("fresh-core-binding")?;
+    let mut db = crate::journal::open(&dir.0)?;
+    request(&mut db, json!({"op": "start"}))?;
+    let account = "chatgpt-subscription";
+    let model = "gpt-6.3-astra";
+    let selection = json!({"provider": account, "model": model, "effort": "low"});
+    let initial = json!({
+        "op": "configure",
+        "profile": {"protocol": 1, "core": account, "side": account, "wake": "manual"},
+        "initial_core_model": selection,
+        "initial_side_models": [{
+            "scope": {"kind": "all_side_agents"}, "provider": account,
+            "model": model, "effort": "low"
+        }]
+    });
+    let counts = |db: &Connection| -> Result<(i64, i64)> {
+        Ok(db.query_row(
+            "SELECT (SELECT COUNT(*) FROM events WHERE run=?1),
+                    (SELECT COUNT(*) FROM model_overrides WHERE run=?1)",
+            [RUN], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    };
+    let empty = counts(&db)?;
+    for (field, invalid) in [
+        ("provider", "inkling-2-mini"),
+        ("effort", "invalid"),
+        ("model", "not-a-model"),
+    ] {
+        let mut rejected = initial.clone();
+        rejected["initial_core_model"][field] = json!(invalid);
+        assert!(request(&mut db, rejected).is_err(), "{field}");
+        assert!(crate::profiles::load_active(&db, RUN).is_err());
+        assert_eq!(counts(&db)?, empty, "a rejected {field} left a partial thread");
+    }
+    request(&mut db, initial.clone())?;
+    let ready = counts(&db)?;
+    // `core`, `side`, and `@children` (seeded from the initial ChatGPT Core selection per d2e90ecb).
+    assert_eq!(ready.1, 3);
+    for role in ["core", "@children", "advisor", "manager", "visualizer"] {
+        let binding = models::resolve_binding(&db, RUN, role, account)?;
+        assert_eq!(binding.model.as_deref(), Some(model), "{role}");
+        assert_eq!(binding.effort.as_deref(), Some("low"), "{role}");
+    }
+    let mut replay = initial;
+    replay["initial_side_models"] = json!([]);
+    replay["initial_core_model"]["effort"] = json!("high");
+    assert!(request(&mut db, replay).is_err());
+    assert_eq!(counts(&db)?, ready);
     Ok(())
 }
 
@@ -528,8 +580,7 @@ printf '%s\n' '{{"version":2,"kind":"step.receipt","provider":"inkling-2-mini","
         counter = counter.display(),
         marker = marker.display(),
     );
-    std::fs::write(&script, body)?;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    crate::test_program::write_program(&script, &body)?;
 
     let credential = format!("{}:inkling-2-mini", script.to_string_lossy());
     let sibling = STEP_CREDENTIALS

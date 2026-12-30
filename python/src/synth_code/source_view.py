@@ -16,7 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from . import wire
-from .cells import cell_width
+from .cells import cell_width, in_screen_cells
 from .evidence_refs import EvidenceRef, EvidenceRefError, EvidenceState, check, refs_in
 from .limits import LIMITS
 from .live_turns import submit
@@ -651,7 +651,14 @@ def header_badge(
         badge = "LIVE · following"
         style = "brand"
     if selected_episode is not None:
-        badge += f" · Selected {sanitize_text(selected_episode)}"
+        episode = sanitize_text(selected_episode)
+        selected = f"{badge} · Selected {episode}"
+        compact = degraded[1] if degraded is not None and settled_phase is None else badge
+        short = _short_inspect_id(episode)
+        return _first_fitting((
+            f"{view_id}  ·  {selected}", selected, f"{compact} · Selected {short}",
+            f"{compact} · {short}", compact,
+        ), columns), style
     combined = f"{view_id}  ·  {badge}"
     text = combined if fit_cells(combined, columns) == combined else fit_cells(badge, columns)
     return text, style
@@ -848,6 +855,12 @@ def render_frame(
         elif full_rows is not None:
             render_rows = max(body_rows, full_rows)
 
+    comparison = len(mounts) == 1 and bool(mounts[0].get("comparison"))
+    if comparison and effective_full_rows is None:
+        # Dedicated comparisons scroll. A compact tile budget can fit the
+        # headings alone, leaving no episode for the selection cursor.
+        render_rows = max(render_rows, LIMITS.plugin_host_pins_max)
+        effective_full_rows = render_rows
     criterion = mounts[0].get("review_criterion") if len(mounts) == 1 else None
     cursors = tuple(Cursor(channel, key) for channel, key in cursor_map.items())
     rendered_slot = host.single_slot(
@@ -868,7 +881,6 @@ def render_frame(
     all_lines = tuple(rendered_slot.lines) if rendered_slot is not None else ()
     frame_ir = rendered_slot.frame_ir if rendered_slot is not None else None
     selectable_keys = tuple(line.key for line in all_lines if line.key is not None)
-    comparison = len(mounts) == 1 and bool(mounts[0].get("comparison"))
     if comparison:
         selectable_keys = tuple(dict.fromkeys(selectable_keys))
     if (comparison or criterion) and state.selected_key is None and state.inspecting is None and selectable_keys:
@@ -887,26 +899,26 @@ def render_frame(
     else:
         state.scroll_offset = scroll
     visible = all_lines[scroll : scroll + body_rows] if body_rows else ()
-    declared = host.declared.get(source)
-    entry = host.sources.get(source) or declared
-    health = entry.health if entry is not None else Health.CONNECTED
-    if (
-        entry is declared and declared is not None and view_id in declared.views
-        and "measurement" in declared.facts.get("state", {})
-    ):
-        health = declared.snapshot().health
+    entry = host.sources.get(source) or host.declared.get(source)
+    # Use the same snapshot as the evidence rows. A connected subscription
+    # can still be showing a recorded, stale source.
+    health = rendered_slot.health if rendered_slot is not None else Health.UNAVAILABLE
     selected = state.selected_key if comparison and state.selected_key in selectable_keys else None
     if comparison and len(visible) < body_rows:
         if state.inspecting is None and selected is not None:
-            action = f"Enter inspect {_short_inspect_id(selected)} · ↑↓ select"
-        elif max_scroll == 0 and state.inspecting in selectable_keys:
-            index = selectable_keys.index(state.inspecting)
+            action = _first_fitting((
+                f"Enter inspect {_short_inspect_id(selected)} · ↑↓ select",
+                "Enter inspect · ↑↓ select", "Enter inspect", "Enter",
+            ), columns)
+        elif max_scroll == 0 and state.inspecting is not None:
             actions = []
-            if index:
-                actions.append("↑ " + _short_inspect_id(selectable_keys[index - 1]))
-            if index + 1 < len(selectable_keys):
-                actions.append("↓ " + _short_inspect_id(selectable_keys[index + 1]))
-            action = " · ".join([*actions, "Esc Back"])
+            if state.inspecting in selectable_keys:
+                index = selectable_keys.index(state.inspecting)
+                if index:
+                    actions.append("↑ " + _short_inspect_id(selectable_keys[index - 1]))
+                if index + 1 < len(selectable_keys):
+                    actions.append("↓ " + _short_inspect_id(selectable_keys[index + 1]))
+            action = _first_fitting((" · ".join([*actions, "Esc Back"]), "↑↓ select · Esc Back", "Esc Back"), columns)
         else:
             action = ""
         if action:
@@ -1202,35 +1214,67 @@ def _render(
 def _paint_frame(screen, styles, host, source, frame, height, width, error, previous=None, run=""):
     from .rex_links import paint, trial_links
 
+    if hasattr(screen, "getmaxyx"):
+        max_height, max_width = screen.getmaxyx()
+        height = min(height, max_height)
+        width = min(width, max_width)
     columns = max(0, width - 3)
     screen.erase()
     if columns and height >= 2:
-        screen.addstr(0, 1, frame.header_text, styles.get(frame.header_style, 0))
+        header_limit = max(0, width - 2)
+        header = in_screen_cells(fit_cells(frame.header_text, header_limit))
+        if header:
+            try:
+                screen.addstr(0, 1, header, styles.get(frame.header_style, 0))
+            except curses.error:
+                pass
+        has_footer = bool(error) or (len(frame.all_lines) > frame.body_rows and frame.body_rows > 0)
+        max_body_row = height - 1 if has_footer else height
         for row, line in enumerate(frame.visible_lines, 1):
+            if row >= max_body_row:
+                break
             col = 1
             remaining = columns
             for span in scope_selection_spans(line):
-                if remaining <= 0:
+                if remaining <= 0 or col >= width:
                     break
-                fitted = fit_cells(span.text, remaining)
+                fitted = in_screen_cells(fit_cells(span.text, remaining))
                 if not fitted:
                     continue
-                screen.addstr(row, col, fitted, _curses_span_attr(span, styles))
                 used = cell_width(fitted)
+                if used <= 0 or col + used > width:
+                    break
+                try:
+                    screen.addstr(row, col, fitted, _curses_span_attr(span, styles))
+                except curses.error:
+                    pass
                 col += used
                 remaining -= used
-        if frame.marked_row is not None and frame.marked_row < len(frame.visible_lines):
-            screen.addstr(frame.marked_row + 1, 0, SELECTION_MARKER, styles.get("selection", 0))
+        if (
+            frame.marked_row is not None
+            and 0 <= frame.marked_row < len(frame.visible_lines)
+            and frame.marked_row + 1 < max_body_row
+        ):
+            try:
+                screen.addstr(frame.marked_row + 1, 0, SELECTION_MARKER, styles.get("selection", 0))
+            except curses.error:
+                pass
         if error:
-            screen.addstr(
-                height - 1, 1, fit_cells(error, columns), styles.get("error", 0)
-            )
+            footer = in_screen_cells(fit_cells(error, columns))
+            if footer:
+                try:
+                    screen.addstr(height - 1, 1, footer, styles.get("error", 0))
+                except curses.error:
+                    pass
         elif len(frame.all_lines) > frame.body_rows and frame.body_rows > 0:
             end_row = frame.scroll_offset + len(frame.visible_lines)
             indicator = f"Rows {frame.scroll_offset + 1}-{end_row}/{len(frame.all_lines)}"
-            screen.addstr(
-                height - 1, 1, fit_cells(indicator, columns), styles.get("muted", 0)
-            )
+            footer = in_screen_cells(fit_cells(indicator, columns))
+            if footer:
+                try:
+                    screen.addstr(height - 1, 1, footer, styles.get("muted", 0))
+                except curses.error:
+                    pass
     screen.noutrefresh()
     _synchronized_update()
     if columns and source in host.sources and run:

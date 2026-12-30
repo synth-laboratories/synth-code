@@ -12,10 +12,11 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Final
 
-from . import advisor_relay, bubblewrap
+from . import advisor_relay, bubblewrap, private_notes
 from .credential_files import process_homes
 from .credential_links import walk
 from .limits import LIMITS
+from .off_limits import OffLimits
 
 _SYSTEM: Final = tuple(map(Path, ("/usr", "/bin", "/lib", "/lib64")))
 # Authorities for TLS, where each distribution keeps them, and the clock's zone.
@@ -62,18 +63,20 @@ def _project(workspace: Path) -> list[str]:
 
     Raises CredentialScanLimit when it has too many entries to check or too many to close.
     """
-    closed = bubblewrap.hidden(Path.home(), workspace, process_homes())
+    off_limits = OffLimits.here(workspace)
+    closed = bubblewrap.hidden(Path.home(), workspace, process_homes()).only(there := off_limits.leaves())
     folders = [path for path in closed.directories if path.is_relative_to(workspace) or workspace.is_relative_to(path)]
     # A socket or a pipe answers in a read-only folder too.
     answering = [Path(entry.path) for entry in walk(workspace)
                  if not (entry.is_symlink() or entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False))]
-    files = [path for path in dict.fromkeys((*closed.files, *answering)) if path.is_relative_to(workspace)]
-    if len(folders) + len(files) > LIMITS.command_credential_hidden_max:
+    files = [path for path in dict.fromkeys((*closed.files, *answering)) if path.is_relative_to(workspace) and there(path)]
+    if len(folders) + len(files) + len(closed.stores) > LIMITS.command_credential_hidden_max:
         raise bubblewrap.CredentialScanLimit
-    argv = _show(workspace)
+    argv = [*_show(workspace), *off_limits.bubblewrap_masks(within=workspace)]
     argv.extend(part for path in folders for part in ("--tmpfs", str(path)))
     argv.extend(part for path in closed.restored if path.is_relative_to(workspace) for part in _show(path))
     argv.extend(part for path in files for part in ("--ro-bind", _CLOSED, str(path)))
+    argv.extend(private_notes.bubblewrap_masks(closed.stores))
     return argv
 
 

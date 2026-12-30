@@ -135,6 +135,17 @@ pub(crate) struct Automation {
     pub(crate) last_checked_ms: Option<i64>,
 }
 
+/// Whether an automation that the person approved in RUN may start a command with the network on. What a turn writes in
+/// the project can be a part of that command.
+pub(crate) fn one_can_send(db: &Connection, run: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automations_v1 a, json_tree(a.definition) part
+             WHERE a.run=?1 AND a.phase IN (?2,?3) AND part.key='network' AND part.value<>'off')",
+        params![run, Phase::Active.as_str(), Phase::Paused.as_str()],
+        |row| row.get(0),
+    )?)
+}
+
 const COLUMNS: &str = "run,id,revision,label,owner_role,definition,phase,reason,progress,cursor,next_run_ms,last_checked_ms";
 
 struct Raw {

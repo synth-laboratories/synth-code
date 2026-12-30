@@ -215,7 +215,7 @@ struct NotebookRepositoryTransport {
     return try NotebookRepositoryWire.json(result)
   }
 
-  func json(_ path: String, _ method: String = "GET", _ body: NotebookObject? = nil,
+  nonisolated(nonsending) func json(_ path: String, _ method: String = "GET", _ body: NotebookObject? = nil,
             proof: String? = nil) async throws -> NotebookObject {
     let data = try body.map { try JSONSerialization.data(withJSONObject:$0) }
     let (_,result) = try await receive(path,method:method,body:data,proof:proof,

@@ -6,7 +6,7 @@ on:
         type: string
         required: true
       manifest_sha256:
-        description: publish-manifest sha256 printed by the build-wheels verify job
+        description: Independently approved standalone publish-manifest SHA-256
         type: string
         required: true
       build_run_id:
@@ -65,7 +65,7 @@ jobs:
           gh api "repos/$GH_REPO" | jq -e --arg id "$EXPECTED_REPOSITORY_ID" '.visibility == "public" and (.id|tostring) == $id'
           python3 scripts/check_publisher_environment.py
           gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID" | jq -e --arg sha "$GITHUB_SHA" \
-            '.path == ".github/workflows/build-wheels.yml" and .conclusion == "success" and .head_sha == $sha'
+            '.path == ".github/workflows/build-wheels.yml" and .event == "workflow_dispatch" and .head_branch == "main" and .conclusion == "success" and .head_sha == $sha'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: release-v${{ steps.release.outputs.version }}

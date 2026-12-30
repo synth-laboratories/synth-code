@@ -31,11 +31,12 @@ use crate::{
     tool_registry::{ToolDispatch, ToolRefusalCode, complete, refused_with},
 };
 
+pub(crate) mod comparison;
 mod recovery;
 use recovery::{Output, RecoveryHint};
 
 pub(crate) const TOOL: &str = "command_result";
-pub(crate) const DESCRIPTION: &str = "Read the result of a command_run job in this run. Pass the job operation ID or stream from its started receipt. External research jobs report through their registered source facts. Returns state (running, done, failed, timeout, cancelled or in_doubt), exit_status, signal and duration_ms, separate bounded stdout and stderr tails with secrets redacted, and a bounded terminal file manifest (path, exact bytes, sha256) under approved write paths. Check files.status for an incomplete or unavailable manifest. For a log page pass stream (stdout, stderr, or null for the default) and offset (0 first, then next_offset for the same stream). The output field contains the selected page. Without stream and offset, output is the stdout tail (combined output for older jobs). A failed command can include a recovery_hint alongside stderr. Use only when the launch omitted a result, after a wake or for missing pages. Running jobs return partial state.";
+pub(crate) const DESCRIPTION: &str = "Read the result of a command_run job in this run, by the operation ID or stream of its started receipt. Use it only when the launch omitted a result, after a wake or for missing pages. Returns state (running, done, failed, timeout, cancelled or in_doubt), exit_status, signal, duration_ms, redacted stdout and stderr tails, a recovery_hint for some failures, and a manifest of files under the approved write paths (path, bytes, sha256; files.status says if it is incomplete). For a log page pass stream (null for the default) and offset (0, then next_offset); output holds the page. A running job returns partial state. External research jobs report through their source facts.";
 pub(crate) const SCHEMA: &str = r#"{"type":"object","properties":{"job":{"type":"string","description":"The job operation ID or stream from a command_run started receipt in this run."},"offset":{"type":["integer","null"],"minimum":0},"stream":{"enum":["stdout","stderr",null]}},"required":["job","offset","stream"],"additionalProperties":false}"#;
 
 const STAGE: &str = "result";
@@ -122,7 +123,7 @@ struct Exit {
 }
 
 /// What a job's records say about it. A job that has not ended is running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum JobState {
     Running,
@@ -593,7 +594,7 @@ fn redact_window(text: &str, mut in_key: bool) -> String {
     out.join("\n")
 }
 
-#[cfg(test)]
+/// A complete output starts outside any multiline secret.
 pub(crate) fn redact(text: &str) -> String {
     redact_window(text, false)
 }
@@ -702,6 +703,21 @@ pub(crate) fn inline(tx: &Transaction<'_>, run: &str, cause: i64, started: &serd
     }.encode())
 }
 
+/// A command may finish after Core's last read. Record its comparison on exit
+/// using the same job identity, output checks and journal key as a tool read.
+pub(crate) fn collect_comparison(tx: &Transaction<'_>, run: &str, stream: &str) -> Result<()> {
+    let Ok(job) = command_job(tx, run, stream)? else { return Ok(()) };
+    if job.state() != JobState::Done {
+        return Ok(());
+    }
+    let Ok(file) = std::fs::symlink_metadata(job.root().join(Stream::Stdout.log())) else { return Ok(()) };
+    if !file.is_file() {
+        return Ok(());
+    }
+    let mut receipt = json!({"stdout":{"bytes":file.len()}});
+    comparison::attach(tx, run, &job, &mut receipt)
+}
+
 /// An ended job's whole bounded result with its grades; `None` while it runs.
 pub(crate) fn ended_result(tx: &Transaction<'_>, run: &str, cause: i64, job: &CommandJob) -> Result<Option<Value>> {
     if matches!(job.end, End::NotYet) {
@@ -718,6 +734,7 @@ pub(crate) fn ended_result(tx: &Transaction<'_>, run: &str, cause: i64, job: &Co
         result["recovery_hint"] = json!(hint);
     }
     crate::evaluated_grade::attach(tx, run, cause, job, &mut result)?;
+    comparison::attach(tx, run, job, &mut result)?;
     Ok(Some(result))
 }
 
@@ -764,6 +781,9 @@ pub(crate) fn read(tx: &Transaction<'_>, run: &str, cause: i64, arguments: &str)
     }
     if args.offset.is_none() {
         crate::evaluated_grade::attach(tx, run, cause, &found, &mut reply)?;
+    }
+    if args.offset.is_none() || (args.offset == Some(0) && matches!(stream, Stream::Stdout)) {
+        comparison::attach(tx, run, &found, &mut reply)?;
     }
     reply["files"] = found.files();
     reply["redaction"] = json!("patterns");

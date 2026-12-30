@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use super::{STEPS, Step, none_left_out, steps};
 use crate::delegation::bounded;
+use crate::input_queue::STEER_OPERATION_PREFIX;
 use crate::turn_settlement::SteeringPhase;
 
 const HEADING: &str = "\nYou began this request before, and the provider paused before you could answer it. \
@@ -48,15 +49,18 @@ pub(crate) fn of(tx: &Transaction<'_>, run: &str, role: &str, cause: i64) -> Res
         begun.steps.extend(done);
         begun.earlier_steps_left_out += left_out;
         let mut added = tx.prepare(
-            "SELECT message FROM steering WHERE run=? AND id=? AND phase IN (?,?) ORDER BY seq",
+            "SELECT operation,message FROM steering WHERE run=? AND id=? AND phase IN (?,?) ORDER BY seq",
         )?;
         // A claimed steer was in the request that the provider refused: its delivery reads as unknown.
         let added = added.query_map(
             params![run, turn, SteeringPhase::Delivered.as_str(), SteeringPhase::Unknown.as_str()],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
-        for text in added {
-            begun.owner_added.push(bounded(&text?));
+        for row in added {
+            let (operation, text) = row?;
+            // A message from the queue has no other place where the new turn could read it.
+            let queued = operation.starts_with(STEER_OPERATION_PREFIX);
+            begun.owner_added.push(if queued { text } else { bounded(&text) });
         }
     }
     let over = begun.steps.len().saturating_sub(STEPS);

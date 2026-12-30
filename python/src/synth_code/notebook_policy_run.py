@@ -98,6 +98,22 @@ _STACK_MARGIN_SECONDS = LIMITS.notebook_policy_run_stack_margin_seconds
 _DATABASE_TIMEOUT_SECONDS = LIMITS.notebook_policy_run_database_timeout_seconds
 _READ_BYTES_MAX = 65536
 
+# Live output never becomes an accepted result. The finished receipt replaces
+# the tail atomically and only a successful run can feed a plot or comparison.
+_TAIL_BYTES = LIMITS.notebook_policy_run_tail_bytes_max
+_HEARTBEAT_SECONDS = LIMITS.notebook_policy_run_heartbeat_seconds
+_PROGRESS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS dispatch_progress (
+    project_id TEXT NOT NULL,
+    action_id TEXT NOT NULL,
+    observed REAL NOT NULL,
+    elapsed REAL NOT NULL,
+    bytes_seen INTEGER NOT NULL,
+    tail BLOB NOT NULL,
+    PRIMARY KEY (project_id, action_id)
+)
+"""
+
 
 class RunState(StrEnum):
     IN_DOUBT = "in_doubt"
@@ -168,6 +184,7 @@ class DispatchJournal:
             connection.execute(_SCHEMA)
             connection.execute(_OUTPUT_SCHEMA)
             connection.execute(_FAILURE_SCHEMA)
+            connection.execute(_PROGRESS_SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._database, timeout=_DATABASE_TIMEOUT_SECONDS)
@@ -190,6 +207,42 @@ class DispatchJournal:
                 (project_id, action_id),
             ).fetchone()
         return None if row is None else _outcome(row, _outputs(entries), cause)
+
+    def progress(self, project_id: str, action_id: str) -> dict | None:
+        """A single observation scoped to the same reservation as the eventual receipt."""
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """SELECT state, digest, cancel_requested, observed, elapsed, bytes_seen, tail
+                   FROM dispatch LEFT JOIN dispatch_progress USING (project_id, action_id)
+                   WHERE project_id = ? AND action_id = ?""", (project_id, action_id),
+            ).fetchone()
+        if row is None:
+            return None
+        observed = row["observed"]
+        age = None if observed is None else time.time() - observed
+        recent = age is not None and 0 <= age <= 3 * _HEARTBEAT_SECONDS
+        tail = (row["tail"] or b"").decode("utf-8", errors="replace")
+        return {
+            "execution_digest": row["digest"], "status": row["state"],
+            "cancel_requested": bool(row["cancel_requested"]), "recent": recent,
+            "observed": observed, "elapsed_seconds": row["elapsed"], "bytes_seen": row["bytes_seen"],
+            "tail": "".join(c if c.isprintable() or c in "\n\t" else "\ufffd" for c in tail),
+        }
+
+    def _publish(self, request: ExecutionRequest, elapsed: float, output: bytearray) -> None:
+        """A contended diagnostic write must not delay cancellation or fail the worker."""
+        try:
+            with closing(sqlite3.connect(self._database, timeout=0)) as connection, connection:
+                connection.execute(
+                    """INSERT OR REPLACE INTO dispatch_progress
+                       SELECT project_id, action_id, ?, ?, ?, ? FROM dispatch
+                       WHERE project_id = ? AND action_id = ? AND digest = ? AND state = ?""",
+                    (time.time(), elapsed, len(output), bytes(output[-_TAIL_BYTES:]),
+                     request.project_id, request.action_id, request.digest, RunState.IN_DOUBT),
+                )
+        except sqlite3.OperationalError:
+            # Until the next successful heartbeat the reader shows the last observation as stale.
+            return
 
     def cancel(self, project_id: str, action_id: str) -> RunOutcome | None:
         with closing(self._connect()) as connection, connection:
@@ -242,6 +295,7 @@ class DispatchJournal:
             lambda: self._require_outcome(request).cancel_requested,
             environment,
             prepared,
+            lambda elapsed, output: self._publish(request, elapsed, output),
         )
         if result.state == RunState.SUCCEEDED and environment is not None:
             result = self._confirm_environment(result, environment)
@@ -260,6 +314,8 @@ class DispatchJournal:
                 ),
             ).rowcount
             assert changed == 1
+            connection.execute("DELETE FROM dispatch_progress WHERE project_id = ? AND action_id = ?",
+                               (request.project_id, request.action_id))
             connection.executemany(
                 "INSERT INTO dispatch_output VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [
@@ -347,6 +403,7 @@ def _run_python(
     cancelled: Callable[[], bool],
     environment: PythonEnvironment | None,
     prepared: PreparedEnvironment | None,
+    progress: Callable[[float, bytearray], None] | None = None,
 ) -> _WorkerOutcome:
     request = snapshot.request
     if request.tool != Tool.PYTHON or not sandbox.available():
@@ -391,7 +448,7 @@ def _run_python(
             process = sandbox.start(interpreter, folder, program)
         except OSError as exc:
             return _WorkerOutcome(RunState.REFUSED, None, b"", f"sandbox start failed: {exc.errno}")
-        result = _collect(process, request, cancelled, folder)
+        result = _collect(process, request, cancelled, folder, progress)
         return _explain(_keep_outputs(result, folder, owner_directory), folder, interpreter.packages)
 
 
@@ -429,10 +486,13 @@ def _collect(
     request: ExecutionRequest,
     cancelled: Callable[[], bool],
     folder: sandbox.RunFolder,
+    progress: Callable[[float, bytearray], None] | None = None,
 ) -> _WorkerOutcome:
     assert process.stdout is not None
     output, detail = bytearray(), ""
-    deadline = time.monotonic() + request.timeout_seconds
+    started = time.monotonic()
+    next_heartbeat = started
+    deadline = started + request.timeout_seconds
     next_usage = time.monotonic() + _USAGE_SECONDS
     try:
         with process.stdout, selectors.DefaultSelector() as selector:
@@ -442,6 +502,10 @@ def _collect(
                 if cancelled():
                     state = RunState.CANCELLED
                     break
+                now = time.monotonic()
+                if progress is not None and now >= next_heartbeat:
+                    progress(now - started, output)
+                    next_heartbeat = now + _HEARTBEAT_SECONDS
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     state = RunState.TIMED_OUT

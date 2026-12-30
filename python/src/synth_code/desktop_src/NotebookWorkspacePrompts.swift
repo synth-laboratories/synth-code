@@ -61,7 +61,19 @@ final class NotebookPromptField: NSTextField {
 @MainActor
 final class NotebookToggleButton: NSButton {
   override var state: NSControl.StateValue {
-    didSet { bezelColor = state == .on ? NotebookWorkspace.chosenGround : nil }
+    didSet {
+      let isOn = state == .on
+      bezelColor = isOn ? NotebookWorkspace.chosenGround : nil
+      // AppKit writes white on a pressed button of this style, whatever its tint. Only a color in the title holds.
+      let line = NSMutableAttributedString(attributedString: attributedTitle)
+      let whole = NSRange(location: 0, length: line.length)
+      if isOn {
+        line.addAttribute(.foregroundColor, value: NotebookWorkspace.text, range: whole)
+      } else {
+        line.removeAttribute(.foregroundColor, range: whole)
+      }
+      attributedTitle = line
+    }
   }
 }
 

@@ -7,6 +7,7 @@ scopes = ""
 always_show = ["notebook_scope", "notebook_search", "notebook_read_revision", "notebook_propose_edit"]
 
 [policy]
+# Not listed on purpose: notebook_lean_try and notebook_lean_close run Lean, so the person approves the call on a card.
 # A proposal or a request changes no note, no file and starts nothing. It waits in the notebook's
 # review queue, so the owner decides there and not a second time on a card here.
 read_names = [

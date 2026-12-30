@@ -14,7 +14,7 @@
 //!
 //! A result that settles while the parent's turn keeps stepping is delivered at the
 //! parent's next step boundary (`step_inbox`). When that delivery leaves the parent's
-//! mailbox empty, the same request transaction retires the parent's Ready delegation
+//! mailbox empty, the same request transaction retires the parent's pending delegation
 //! wake ([`retire_delivered_wake`]), so no turn opens with nothing to deliver.
 
 use anyhow::{Context, Result, ensure};
@@ -36,6 +36,7 @@ use crate::{
     settlement_cause::{Left, SettlementCause},
     topology::{self, DelegatedBy, NodePhase},
     turn_actor::JobPhase,
+    turn_steps::StepKey,
 };
 
 /// A settled subagent node result and mailbox delivery summary are bounded at 8 KiB.
@@ -58,6 +59,8 @@ pub(crate) struct DelegateArgs {
 struct Assignment {
     id: String,
     goal: String,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -108,7 +111,12 @@ pub(crate) fn delegate(
         // A side agent never delegates: its limit is zero open subagents.
         return capacity_refusal(tx, step, call, CapacityScope::Concurrent, 0, requested, None);
     };
-    let limits = config.delegation(class)?;
+    let base_limits = config.delegation(class)?;
+    let limits = if matches!(class, RoleClass::Core) {
+        crate::capacity::effective_core_delegation(tx, run, base_limits)?
+    } else {
+        base_limits
+    };
     if let Some(max_turns) = limits.max_turns {
         let turns: u64 = tx.query_row(
             "SELECT count(*) FROM module_jobs WHERE run=? AND role=?",
@@ -158,13 +166,21 @@ pub(crate) fn delegate(
         profile: &profile,
         index: 0,
     };
-    tx.execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))?;
+    tx.execute(&format!("SAVEPOINT {SAVEPOINT}"), [])?;
     let mut assignments = Vec::with_capacity(args.assignments.len());
     let mut failure = None;
     for (index, assignment) in args.assignments.iter().enumerate() {
         let by = DelegatedBy { index, ..base_by };
         match topology::delegate(tx, run, step.actor, &assignment.id, &assignment.goal, by) {
-            Ok(opened) => assignments.push(opened),
+            Ok(opened) => {
+                let _ = crate::agent_tools::save_subagent_description(
+                    tx,
+                    run,
+                    &assignment.id,
+                    assignment.description.as_deref(),
+                )?;
+                assignments.push(opened);
+            }
             Err(error) => {
                 failure = Some((index, assignment.id.as_str(), error));
                 break;
@@ -173,12 +189,14 @@ pub(crate) fn delegate(
     }
     match failure {
         None => {
-            tx.execute_batch(&format!("RELEASE {SAVEPOINT}"))?;
+            tx.execute(&format!("RELEASE {SAVEPOINT}"), [])?;
             complete(&DelegateOutput { assignments })
         }
         Some((index, node_id, error)) => {
             // Keep the cause: a failed rollback is context, not the error the caller sees.
-            if let Err(rollback) = tx.execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}")) {
+            let undone = tx.execute(&format!("ROLLBACK TO {SAVEPOINT}"), [])
+                .and_then(|_| tx.execute(&format!("RELEASE {SAVEPOINT}"), []));
+            if let Err(rollback) = undone {
                 return Err(error.context(format!("delegate_rollback_failed: {rollback}")));
             }
             if error
@@ -336,6 +354,26 @@ pub(crate) fn report_settled(
         return Ok(());
     }
     crate::messaging::checked(tx, run, node, seq, || wake_parent(tx, run, &parent, seq, None))
+}
+
+/// The identity of the turn that delegated the turn of KEY. None for a turn that nobody delegated.
+pub(crate) fn started_by(db: &Connection, key: &StepKey<'_>) -> Result<Option<String>> {
+    let turn = opened_by(db, key.run, key.turn)?;
+    turn.map(|turn| StepKey { run: key.run, turn: &turn, step: 0 }.identity(db)).transpose()
+}
+
+/// The turn that delegated TURN.
+pub(crate) fn opened_by(db: &Connection, run: &str, turn: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT json_extract(o.payload,'$.opened_by_turn') FROM node_assignments a
+             JOIN nodes n ON n.run=a.run AND n.id=a.node
+             JOIN events o ON o.run=n.run AND o.seq=n.opened WHERE a.run=? AND a.turn=?",
+            params![run, turn],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 /// Whether `node` was opened by a `delegate_subagents` call.
@@ -524,8 +562,8 @@ fn refused_since(tx: &Transaction, run: &str, parent: &str, seq: i64) -> Result<
     )?)
 }
 
-/// Retire `recipient`'s Ready delegation wake once step `key.step`'s delivery has
-/// left it nothing to deliver (lane:wakefix, SYN-6469). Runs in the step's request
+/// Retire a ready or restart-paused delegation wake once step `key.step`'s
+/// delivery leaves it nothing to deliver (SYN-6469). Runs in the step's request
 /// transaction, after the drained rows are consumed by `requested_seq`, so the
 /// delivery and the retirement commit together or not at all; a resend drains nothing
 /// and so never retires. The wake is kept while any inbox row is still unconsumed
@@ -555,23 +593,27 @@ pub(crate) fn retire_delivered_wake(
     if refused_since(tx, key.run, recipient, started.unwrap_or(0))? {
         return Ok(());
     }
-    let ready: Vec<(String, i64)> = tx
+    let pending: Vec<(String, i64, String)> = tx
         .prepare(
-            "SELECT id,cause FROM module_jobs WHERE run=? AND role=? AND state=? AND substr(id,1,?)=? ORDER BY rowid",
+            "SELECT id,cause,state FROM module_jobs
+             WHERE run=? AND role=? AND state IN (?,?) AND substr(id,1,?)=? ORDER BY rowid",
         )?
         .query_map(
-            params![key.run, recipient, JobLifecycle::Ready.phase(), WAKE_PREFIX.len() as i64, WAKE_PREFIX],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            params![
+                key.run, recipient, JobLifecycle::Ready.phase(), JobLifecycle::Paused.phase(),
+                WAKE_PREFIX.len() as i64, WAKE_PREFIX,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, scheduled) in ready {
+    for (id, scheduled, state) in pending {
         let (completed, pending) = jobs::cancel(
             tx,
             jobs::Queue::Module,
             key.run,
             &id,
             requested_seq,
-            JobLifecycle::Ready.phase(),
+            &state,
             jobs::Cancellation::DeliveredAtStep,
         )?;
         crate::advice::facts::wake_disposition(

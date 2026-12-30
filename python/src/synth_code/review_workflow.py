@@ -293,10 +293,35 @@ def digest(data):
 
 
 def load(path):
-    doc = json.loads(path.read_bytes())
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as error:
+        raise ReviewWorkflowRefused(
+            "workflow_file_unreadable",
+            "load",
+            f"Could not read workflow file {path}: {error.strerror or error}",
+        ) from error
+    try:
+        doc = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ReviewWorkflowRefused(
+            "workflow_file_invalid_json",
+            "load",
+            f"Workflow file {path} is not valid JSON: {error}",
+        ) from error
+    if not isinstance(doc, dict) or "revision" not in doc:
+        raise ReviewWorkflowRefused(
+            "workflow_file_invalid",
+            "load",
+            f"Workflow file {path} must be a JSON object with a revision field.",
+        )
     revision = doc.pop("revision")
     if doc.get("format") != FORMAT or digest(doc) != revision:
-        raise ValueError("Workflow revision does not match its contents")
+        raise ReviewWorkflowRefused(
+            "workflow_revision_mismatch",
+            "load",
+            "Workflow revision does not match its contents",
+        )
     return doc, revision
 
 

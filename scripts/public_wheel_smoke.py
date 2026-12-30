@@ -1,5 +1,11 @@
 """Verify an installed public wheel in an isolated interpreter."""
-import hashlib, importlib.util, json, os, re, subprocess, sys
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
 from importlib.metadata import distribution
 from pathlib import Path
 
@@ -16,7 +22,7 @@ def record(name, passed, detail):
     checks.append({"name": name, "passed": bool(passed), "detail": str(detail)[-400:]})
 
 def run(*args):
-    return subprocess.run([cli, *args], capture_output=True, text=True, timeout=60)
+    return subprocess.run([cli, *args], capture_output=True, text=True, timeout=60, check=False)
 
 def crashed(stderr):
     return any(word in stderr for word in ("Traceback", "ImportError", "ModuleNotFoundError"))
@@ -45,10 +51,14 @@ signin_failures = []
 for name in ("synth_ai", "mcp", "synth_code.account", "synth_code.oauth", "synth_code.shoal"):
     try:
         importlib.import_module(name)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - report every import failure to the producer
         signin_failures.append(f"{name}: {type(error).__name__}: {error}")
 record("base:signin_modules_import", not signin_failures, "; ".join(signin_failures) or "all imported")
-import importlib, pkgutil, synth_code
+import importlib
+import pkgutil
+
+import synth_code
+
 
 def check_base_imports(module_names, requirements):
     failures = []
@@ -56,7 +66,7 @@ def check_base_imports(module_names, requirements):
     for name in module_names:
         try:
             importlib.import_module("synth_code." + name)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - report every import failure to the producer
             if name == "dspy_callback" and isinstance(error, ModuleNotFoundError) and error.name == "dspy":
                 optional_boundary = True
             elif (name == "release_verifier" and isinstance(error, ModuleNotFoundError)
@@ -91,10 +101,12 @@ with TemporaryDirectory(dir=os.environ["HOME"]) as path:
         assert isinstance(trace, BaseCallback)
 """],
     capture_output=True, text=True, timeout=60,
+    check=False,
 )
 record("producer:dspy_callback", producer.returncode == 0,
        f"exit={producer.returncode} {producer.stderr.strip()}")
 from synth_code_plugins._sdk.discovery import bundled_entries
+
 try:
     packs = {entry.name: entry.load().manifest.id
              for entry in bundled_entries("synth_code.bundled_packs")}
@@ -102,7 +114,7 @@ except (ImportError, LookupError, ValueError) as error:
     record("base:bundled_packs", False, f"{type(error).__name__}: {error}")
 else:
     record("base:bundled_packs", packs == {pack: pack for pack in expected_packs}, packs)
-allowed_codex_modules = frozenset(['codex_sub', 'codex_turn_notes'])
+allowed_codex_modules = frozenset(['codex_agent', 'codex_sub', 'codex_talk', 'codex_turn_notes'])
 codex_found = [p.name for p in Path(sys.executable).parent.iterdir() if "codex" in p.name.lower()]
 codex_found += ["synth_code." + item.name for item in pkgutil.iter_modules(synth_code.__path__)
                 if ("codex" in item.name and item.name not in allowed_codex_modules)
@@ -136,6 +148,7 @@ record("base:describe_no_runtime",
        done.returncode == 2 and not crashed(done.stderr) and norun_code == "runtime_not_running",
        f"exit={done.returncode} stderr={done.stderr.strip()}")
 import time
+
 runtime = Path(importlib.util.find_spec("synth_code").origin).parent / "native" / "synth-code-runtime"
 home = Path(os.environ["HOME"])
 with (scratch / "daemon.log").open("wb") as sink:
@@ -186,6 +199,7 @@ except subprocess.TimeoutExpired:
     daemon.wait(timeout=5)
     record("base:daemon_stop", False, "terminate timed out; killed")
 from synth_code.edition import BUILD_EDITION, Edition
+
 record("build_edition_public", BUILD_EDITION is Edition.PUBLIC, BUILD_EDITION.value)
 native = Path(importlib.util.find_spec("synth_code").origin).parent / "native"
 manifest = json.loads((native / "manifest.json").read_text())

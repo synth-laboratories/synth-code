@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from . import notebook_access as access
+from . import notebook_chautauqua as chautauqua
+from . import notebook_decision_cards as decision_cards
+from . import notebook_decision_cards_bridge as decision_cards_bridge
 from . import notebook_jobs as jobs
 from . import notebook_review as review
 from . import notebook_threads as threads
@@ -199,6 +202,20 @@ def _collect_needs_you(
                 project_id=project_id, target_panel="access", target_patch=patch, sort_order=seq,
             )
         )
+    for drifted in chautauqua.drifted_locks(source, owner):
+        seq += 1
+        items.append(
+            AttentionItem(
+                id=f"chautauqua:{drifted['lock_id']}", bucket=AttentionBucket.NEEDS_YOU,
+                kind=AttentionKind.NEEDS_APPROVAL,
+                priority=PRIORITY_ORDER[AttentionKind.NEEDS_APPROVAL],
+                title=_clip(f"Statement drifted · {drifted['name']}"),
+                status_label="Chautauqua Lite", tone="bad", project_id=project_id,
+                target_panel="theory",
+                target_patch={"file": drifted["file"], "name": drifted["name"], "reveal": "chautauqua"},
+                sort_order=seq,
+            )
+        )
     return items, elsewhere_edits
 
 
@@ -307,6 +324,12 @@ def build_summary(
     for item in items:
         by_bucket[item.bucket.value].append(item.to_dict())
 
+    needs_ids = [item.id for item in items if item.bucket is AttentionBucket.NEEDS_YOU]
+    decision_cards_bridge.register_builtin_providers()
+    cards = decision_cards.build_cards(
+        project, owner, all_projects=all_projects, order_ids=needs_ids
+    )
+
     paused_groups = threads.handle(project, owner, "paused_groups", {}).get("groups", [])
     needs_n = len(by_bucket[AttentionBucket.NEEDS_YOU.value])
     run_n = len(by_bucket[AttentionBucket.RUNNING.value])
@@ -321,7 +344,10 @@ def build_summary(
     }
     return {
         "project_id": project_id, "all_projects": all_projects,
-        "counts": counts, "buckets": by_bucket, "paused_groups": paused_groups,
+        "counts": counts, "buckets": by_bucket,
+        "items": [item.to_dict() for item in items],
+        "cards": [card.to_dict() for card in cards],
+        "paused_groups": paused_groups,
         "queue_paused": bool(paused_groups)
         or any(i.paused for i in items if i.bucket is AttentionBucket.QUEUED),
         "jobs_incomplete": jobs_incomplete, "elsewhere_edits": elsewhere_edits,
@@ -430,12 +456,26 @@ def handle(
     project: NotebookProject, owner: Path, action: str, params: dict[str, Any]
 ) -> dict[str, Any]:
     """Handle `attention/*` Studio RPC actions."""
+    decision_cards_bridge.register_builtin_providers()
     if not isinstance(params, dict):
         raise TypeError("invalid_params")
-    if action == "summary":
+    if action in {"summary", "activity", "list"}:
         return build_summary(
             project, owner, all_projects=_boolean(params.get("all_projects", False), "all_projects")
         )
+    if action == "cards":
+        all_projects = _boolean(params.get("all_projects", False), "all_projects")
+        cards = decision_cards.build_cards(project, owner, all_projects=all_projects)
+        return {
+            "project_id": project.read().project_id,
+            "all_projects": all_projects,
+            "cards": [card.to_dict() for card in cards],
+        }
+    if action == "resolve_card":
+        all_projects = _boolean(params.get("all_projects", False), "all_projects")
+        resolved = decision_cards.resolve_card(project, owner, params)
+        summary = build_summary(project, owner, all_projects=all_projects)
+        return {**resolved, "cards": summary["cards"], "summary": summary}
     if action == "pause_queue":
         return _pause_queue(project, owner, params)
     if action == "resume_queue":

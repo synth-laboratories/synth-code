@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
-from .auth_session.schema import AuthProvider, ProviderSnapshot, ReasonCategory
+if TYPE_CHECKING:
+    from .auth_session.schema import ProviderSnapshot
 
 __all__ = [
     "CoreAccountScope",
@@ -52,21 +54,6 @@ class CoreSelection:
     account: CoreAccountScope | None = None
 
 
-_ACCOUNT_PROVIDER = {
-    "inkling-2-mini": AuthProvider.SYNTH,
-    "chatgpt-subscription": AuthProvider.CHATGPT,
-}
-_DENIED_REASONS = frozenset({
-    ReasonCategory.ACCOUNT_ONLY_CONSENT,
-    ReasonCategory.MISSING_SCOPE,
-    ReasonCategory.REVOKED,
-    ReasonCategory.SELECT_ELIGIBLE_ORG,
-    ReasonCategory.UNAVAILABLE_MODEL,
-    ReasonCategory.VERIFY_EMAIL,
-    ReasonCategory.WAIT_FOR_RESET,
-})
-
-
 def decide_core_eligibility(
     expected: CoreSelection,
     current: CoreSelection,
@@ -85,9 +72,18 @@ def decide_core_eligibility(
     if expected != current:
         return CoreEligibility.STALE_SELECTION
 
-    provider = _ACCOUNT_PROVIDER.get(current.provider)
     account = current.account
-    if provider is None or account is None or account_snapshot is None or observed_for is None:
+    if account is None or account_snapshot is None or observed_for is None:
+        return CoreEligibility.DEFER
+
+    # Refusal labels on a saved conversation need no account client.
+    from .auth_session.schema import AuthProvider, ReasonCategory
+
+    provider = {
+        "inkling-2-mini": AuthProvider.SYNTH,
+        "chatgpt-subscription": AuthProvider.CHATGPT,
+    }.get(current.provider)
+    if provider is None:
         return CoreEligibility.DEFER
 
     observed_account = CoreAccountScope(
@@ -103,7 +99,15 @@ def decide_core_eligibility(
     if (
         account_snapshot.account_only_consent
         or account_snapshot.allowance_state == "ineligible"
-        or account_snapshot.reason_category in _DENIED_REASONS
+        or account_snapshot.reason_category in {
+            ReasonCategory.ACCOUNT_ONLY_CONSENT,
+            ReasonCategory.MISSING_SCOPE,
+            ReasonCategory.REVOKED,
+            ReasonCategory.SELECT_ELIGIBLE_ORG,
+            ReasonCategory.UNAVAILABLE_MODEL,
+            ReasonCategory.VERIFY_EMAIL,
+            ReasonCategory.WAIT_FOR_RESET,
+        }
     ):
         return CoreEligibility.DENIED
 
@@ -113,7 +117,7 @@ def decide_core_eligibility(
 def _dispatch_refusal_label(check: str) -> str | None:
     """Label the runtime's explicit Core model refusal checks."""
     if check == "model_dispatch_authorized":
-        return "Account permission unavailable"
+        return "Not available to this account"
     if check == "model_not_shut_down":
         return "Model shut down"
     return None

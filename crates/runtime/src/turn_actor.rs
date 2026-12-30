@@ -153,7 +153,7 @@ impl TurnActor {
         let result = if let Some(role) = stepped {
             let mut transport =
                 |sink| crate::step_surface::adapter_transport(&turn, &directory, sink);
-            match crate::step_surface::run_steps(&turn, &dispatch, role, &mut controls, &mut transport).await {
+            match Box::pin(crate::step_surface::run_steps(&turn, &dispatch, role, &mut controls, &mut transport)).await {
                 Ok(reply) => Ok(reply),
                 Err(error) => settle(&journal, &run, &id, turn.step_failed(error)).await,
             }

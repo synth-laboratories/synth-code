@@ -13,9 +13,10 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 
+from ..owner_file import directory
 from ..temper.local_dag import Authorization, LocalDag, RetryAuthorization, parse_graph
 from .bridge_stream import BridgeProtocolError
-from .storage import canonical, decode, digest, directory, key, read, replace
+from .storage import canonical, decode, digest, key, read, replace
 from .temper_store_lock import store_write_lock
 
 __all__ = ["DAG_OWNER_ACTIONS", "dispatch_dag_owner_rpc"]

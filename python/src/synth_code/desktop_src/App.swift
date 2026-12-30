@@ -6,6 +6,17 @@ import Darwin
 struct Main {
   static func main() {
     signal(SIGPIPE, SIG_IGN)
+    #if SYNTH_MCP_APPS && !SYNTH_RESEARCH_DESK_HELPER
+      if CommandLine.arguments.dropFirst().contains("--mcp-app-stdio") {
+        guard Array(CommandLine.arguments.dropFirst()) == ["--mcp-app-stdio"] else { exit(1) }
+        McpAppWindow.run()
+        return
+      }
+    #endif
+    #if SYNTH_RESEARCH_DESK_HELPER
+      guard CommandLine.arguments.count == 1 || NotebookApplication.verifyingDeskOpen else { exit(1) }
+      NotebookApplication.launchStandalone()
+    #else
     #if SYNTH_NOTEBOOK
       let route = NotebookLaunchRoute.resolve(arguments: CommandLine.arguments)
       switch route {
@@ -32,6 +43,7 @@ struct Main {
     #endif
     application.delegate = delegate
     withExtendedLifetime(delegate) { application.run() }
+    #endif
   }
 }
 
@@ -53,8 +65,11 @@ final class Companion: NSObject, NSApplicationDelegate {
   private var desktop: Desktop? { didSet { if let desktop { draftKeeper.attach(desktop) } } }
   private lazy var draftKeeper = DraftKeeper(pill: pill)
   private var desktopAudio = false
+  private let threadDecoder = ThreadFrameDecoder()
   private var desktopCursor: Int?
+  private var lastCompactFallback = [Destination: (turn: String, revision: Int, queued: Bool)]()
   private var desktopAttempt: DraftAttempt?
+  private var researchAttempt: DraftAttempt?
   private var runtime: Runtime?
   private var visualPanelBridge: VisualPanelBridge?
   private let pushCoordinator = BridgePushCoordinator()
@@ -83,6 +98,8 @@ final class Companion: NSObject, NSApplicationDelegate {
   private var pendingReceipt: (destination: Destination, attempt: DraftAttempt, turn: String)?
   // Briefs stay in memory and never enter the saved connection list.
   private var sessionNames = [Destination: String]()
+  private var branching = Set<Destination>()
+  private var archiveAfterOpen: (source: Destination, copy: Destination)?
   private var visits = [Destination]()
   private var conversationRevision: String?
   private var managerOffer: ManagerOffer?
@@ -100,6 +117,39 @@ final class Companion: NSObject, NSApplicationDelegate {
     }
   }
   private var workerRevision: String?
+  private let threadReader = ThreadReader()
+  private lazy var threadWatch = ThreadWatch(
+    place: { [weak self] in
+      ThreadWatch.Place(open: self?.runtime?.destination, shown: self?.visibleRoutes ?? [], listed: self?.routes ?? [])
+    },
+    request: { [weak self] in
+      guard let self else { throw Refusal("app_unavailable") }
+      return try await self.readThreads($0, ThreadWatch.action, $1)
+    },
+    changed: { [weak self] in self?.syncWorkspace() },
+    news: { [weak self] thread, news in
+      guard let self else { return }
+      self.notifier.tell(thread, title: self.sessionLabel(thread), news)
+    })
+  private lazy var notifier = Notifier(
+    center: SystemNotices.ofThisApp(),
+    place: { [weak self] in Notifier.Place(active: NSApp.isActive, open: self?.runtime?.destination) },
+    open: { [weak self] in self?.openNotified($0) })
+  /// A clicked notification or link started the app, and its thread opens when the client may start.
+  private enum Start { case setUp, notified(String), linked(String), done }
+  private var start = Start.setUp
+  /// The threads of the open project, or without one the conversations, that this app never opened.
+  private lazy var recordedThreads = RecordedThreadWatch(
+    project: { [weak self] in self?.projectFolder },
+    client: { try Setup.usageClient() },
+    request: { [weak self] in
+      guard let self else { throw Refusal("app_unavailable") }
+      return try await self.readThreads($0, RecordedThreadWatch.action, $1)
+    },
+    changed: { [weak self] in
+      self?.syncWorkspace()
+      self?.rebuildMenu()
+    })
   private var recoveryDetail = ""
   private var draftDestination: Destination?
   private var confirmation: (Destination, Object)?
@@ -107,7 +157,11 @@ final class Companion: NSObject, NSApplicationDelegate {
   private var selectedShortcut: Shortcut.Choice?
   private var hidden = false
   private var hiddenPanels = Set<String>()
-  private var refreshing = false
+  /// An outstanding read on the previous pipe must never swallow a new pipe's first frame.
+  private var readingClient: Runtime?
+  private var refreshing: Bool { readingClient != nil && readingClient === runtime }
+  private var reopening = ThreadReopening()
+  private var looking: Task<Void, Never>?
   private var cliState: CliInstallState = CliBootstrap.status()
   private var clientSetup: ClientSetup?
   /// The setup is still open: its window comes instead of one that would start the client.
@@ -119,7 +173,9 @@ final class Companion: NSObject, NSApplicationDelegate {
   private var updateState: AppUpdateState = .disabled
   #if SYNTH_NOTEBOOK
     private var notebookHost: NotebookCodingHost?
+    private var notebookWindows: NotebookWindows?
     private var activeNotebookWorkspace: String?
+    private var threadSearch: Task<Void, Never>?
     /// Read at the start for the last project, then used by the notebook.
     private var notebookService: NotebookService?
     private lazy var unifiedLaunchPolicy: NotebookLaunchPolicy = NotebookLaunchPolicy.evaluate(
@@ -132,6 +188,7 @@ final class Companion: NSObject, NSApplicationDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     _ = draftKeeper
+    _ = notifier  // A click that started the app arrives right after this.
     installKeyboardCommands()
     item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     item.button?.image = NSImage(
@@ -161,6 +218,8 @@ final class Companion: NSObject, NSApplicationDelegate {
     pill.onWorkspace = { [weak self] in self?.showWorkspace() }
     pill.onManagerDraftChange = { [weak self] in self?.refreshManagerDraft() }
     pill.onPanels = { [weak self] in self?.syncWorkspace() }
+    pill.panelMux.pills.onKeepThing = { [weak self] in self?.keepPill($0, name: $1, place: $2) }
+    pill.panelMux.pills.onOpenThing = { [weak self] in self?.openPill($0) }
     pill.panelMux.messageBox = { [weak self] draft in
       self?.addPanelDraft(draft) ?? .refused(.unavailable)
     }
@@ -236,6 +295,7 @@ final class Companion: NSObject, NSApplicationDelegate {
       let currentDelivery = wasDesktop ? "manager" : self.pill.delivery
       let currentRevision = self.nativeManagerTarget?.revision ?? (self.current["epoch"] as? String)
       let existing = self.pill.draft.stringValue
+      let capturedRevision = self.pill.dictationGuard.binding?.targetRevision
       let decision = self.pill.dictationGuard.finish(
         text: text,
         sendToManager: sendToManager,
@@ -266,14 +326,14 @@ final class Companion: NSObject, NSApplicationDelegate {
           }
         }
       case .parkForOriginalTarget(let destination, let delivery, let status):
-        if !wasDesktop && destination == currentDest && delivery == self.pill.delivery {
+        if !wasDesktop && destination == currentDest && delivery == self.pill.delivery && capturedRevision == currentRevision {
           self.pill.draftSource = "dictation"
           self.pill.draft.stringValue = existing.isEmpty ? text : existing + " " + text
           self.pill.updateSend()
           if NSApp.isActive { self.pill.focusDraft() }
           self.pill.setStatus(status)
-        } else if delivery == "manager", let destination, destination.run.hasPrefix("code-") {
-          self.keepSpoken(text, for: destination)
+        } else if delivery == "manager", let destination, destination.codingThread {
+          self.keepSpoken(text, for: destination, revision: capturedRevision)
         } else {
           self.pill.parkTranscript(text, for: destination, recipient: delivery)
           self.pill.setStatus(status)
@@ -347,13 +407,14 @@ final class Companion: NSObject, NSApplicationDelegate {
   /// Everything that may start the client comes after its setup.
   private func begin(workspace: Bool, explicitOffline: Bool) {
     #if SYNTH_NOTEBOOK
-      let allowAutoConnect = !explicitOffline || NotebookSavedSessions.resuming != nil
+      let allowAutoConnect = !CommandLine.arguments.contains("--new-window")
+        && (!explicitOffline || NotebookSavedSessions.resuming != nil)
     #else
       let allowAutoConnect = !explicitOffline
     #endif
     if allowAutoConnect, let last = sessionToConnect() {
       #if SYNTH_NOTEBOOK
-        let reopen = NotebookSavedSessions.resuming == last && last.privateConversation
+        let reopen = last.reopens && (!explicitOffline || NotebookSavedSessions.resuming == last)
         connect(last, restoring: true, inApp: true, reopenSavedThread: reopen)
       #else
         connect(last, restoring: true)
@@ -363,6 +424,111 @@ final class Companion: NSObject, NSApplicationDelegate {
       if !workspace { reveal() }
     }
     if workspace { showWorkspace() }
+    desktop?.readModels()  // The client may have been set up only now.
+    threadWatch.start()
+    recordedThreads.start()
+    let start = start
+    self.start = .done
+    switch start {
+    case .notified(let id): openNotified(id)
+    case .linked(let run): openLinked(run)
+    case .setUp, .done: break
+    }
+  }
+
+  /// The open thread's client answers for all. Without one a client process of its own does.
+  private func readThreads(_ thread: Destination, _ action: String, _ arguments: Object) async throws -> Object {
+    guard let client = runtime, client.isStreamOpen else {
+      return try await threadReader.request(thread, action, arguments)
+    }
+    threadReader.close()
+    return try await client.request(action, arguments)
+  }
+
+  /// What the message box offers. A thread that is not open yet has the files of the project.
+  private func offers(for draft: String, working: Bool) async throws -> [ComposerOffer] {
+    func asking(_ workspace: String, open: Bool) -> Object {
+      ["workspace": workspace, "draft": draft, "open": open, "working": working]
+    }
+    let reply: Object
+    if let client = runtime, desktop?.shows(client.destination) == true {
+      reply = try await client.request(ComposerOffers.action, asking(client.destination.workspace, open: true))
+    } else {
+      guard let project = projectFolder,
+        let reader = try RecordedThreadWatch.reader(of: project, client: Setup.usageClient()) else { return [] }
+      reply = try await readThreads(reader, ComposerOffers.action, asking(project, open: false))
+    }
+    var found = ComposerOffers(reply)
+    #if SYNTH_NOTEBOOK
+      if let query = found.mention?.query, let host = notebookHost { found.add(pages: await host.controller.pages(matching: query)) }
+    #endif
+    return found.offers
+  }
+
+  private func accountReader() throws -> Destination {
+    let folder: String
+    if let projectFolder {
+      folder = projectFolder
+    } else {
+      #if SYNTH_NOTEBOOK && SYNTH_DEVELOPMENT_CONTROL
+      guard let home = try ClientEnvironment.forLaunch()["HOME"] else { throw Refusal("Not_connected") }
+      folder = home
+      #else
+      folder = FileManager.default.homeDirectoryForCurrentUser.path
+      #endif
+    }
+    guard let reader = try RecordedThreadWatch.reader(of: folder, client: Setup.usageClient()) else {
+      throw Refusal("Not_connected")
+    }
+    return reader
+  }
+
+  /// No thread is open, so a client process of its own answers. It starts no runtime.
+  private func newThreadModel() async throws -> Object {
+    let menu = try await readThreads(accountReader(), "desktop-new-thread-model", [:])
+    UserDefaults.standard.set(try? JSONSerialization.data(withJSONObject: menu), forKey: Self.newThreadStore)
+    return menu
+  }
+
+  /// The person connects or disconnects an account that a key opens. The key goes down the pipe and nowhere else.
+  private func keyAccount(_ arguments: Object) async throws -> Object {
+    if let client = runtime { return try await client.request("desktop-key-account", arguments) }
+    return try await readThreads(accountReader(), "desktop-key-account", arguments)
+  }
+  private static let newThreadStore = "newThreadModel"
+
+  private var projectFolder: String? {
+    #if SYNTH_NOTEBOOK
+      if let host = notebookHost { return host.controller.activeWorkingDirectory ?? activeNotebookWorkspace }
+    #endif
+    return runtime?.destination.workspace
+  }
+
+  /// ID is the notification's name for its thread. A thread that has left the list opens the app alone.
+  private func openNotified(_ id: String) {
+    guard case .done = start else { return start = .notified(id) }
+    NSApp.activate(ignoringOtherApps: true)
+    showWorkspace()
+    chooseNotified(id)
+  }
+
+  /// A link names a session of the list and opens it as its row does. It starts nothing new, and it cannot name a folder.
+  private func openLinked(_ run: String) {
+    guard case .done = start else { return start = .linked(run) }
+    NSApp.activate(ignoringOtherApps: true)
+    showWorkspace()
+    let named = routes.filter { $0.run == run }
+    guard let thread = named.first else { desktop?.say("The link names a session that is not in the list"); return }
+    guard named.count == 1 else { desktop?.say("More than one session has the name of the link"); return }
+    desktop?.onChoose(thread)
+  }
+
+  private func chooseNotified(_ id: String) {
+    if let thread = routes.first(where: { Notifier.id($0) == id }) { desktop?.onChoose(thread) }
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    if let open = runtime?.destination { notifier.withdraw(open) }
   }
 
   private func sessionToConnect() -> Destination? {
@@ -449,19 +615,23 @@ final class Companion: NSObject, NSApplicationDelegate {
   }
 
   /// A closed session is asked through a connection of its own, which ends with the request.
-  private lazy var spoken = SpokenOutbox { [weak self] session, action, arguments in
-    if let shown = self?.runtime, shown.destination == session {
-      return try await shown.request(action, arguments)
+  private lazy var spoken = makeSpokenOutbox()
+
+  private func makeSpokenOutbox() -> SpokenOutbox {
+    SpokenOutbox { [weak self] session, action, arguments in
+      if let shown = self?.runtime, shown.destination == session {
+        return try await shown.request(action, arguments)
+      }
+      let own = Runtime(session)
+      defer { own.close() }
+      return try await own.request(action, arguments)
     }
-    let own = Runtime(session)
-    defer { own.close() }
-    return try await own.request(action, arguments)
   }
 
-  private func keepSpoken(_ text: String, for session: Destination) {
+  private func keepSpoken(_ text: String, for session: Destination, revision: String?) {
     Task { @MainActor [weak self] in
       guard let self else { return }
-      let hold = await self.spoken.add(text, to: session)
+      let hold = await self.spoken.add(text, to: session, revision: revision)
       self.showSpoken(hold, for: session)
     }
   }
@@ -573,7 +743,13 @@ final class Companion: NSObject, NSApplicationDelegate {
   }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    guard !draftKeeper.save() else { return .terminateNow }
+    let saved = draftKeeper.save()
+    #if SYNTH_NOTEBOOK
+      let researchSaved = notebookHost?.evidence.prepareToQuit() ?? true
+      if saved && researchSaved { return .terminateNow }
+    #else
+      if saved { return .terminateNow }
+    #endif
     let alert = Dialog()
     alert.messageText = "Unsent messages not saved"
     alert.informativeText = "Quitting now loses them."
@@ -585,7 +761,12 @@ final class Companion: NSObject, NSApplicationDelegate {
   func applicationWillTerminate(_ notification: Notification) {
     draftKeeper.close()
     clientSetup?.stop()
+    threadWatch.stop()
+    recordedThreads.stop()
+    threadReader.close()
     #if SYNTH_NOTEBOOK
+      draftKeeper.onSaved = nil
+      notebookWindows?.close()
       notebookHost?.close()
     #endif
     signInHelper.cancel()
@@ -615,7 +796,8 @@ final class Companion: NSObject, NSApplicationDelegate {
         },
         insertCompanionMenus: { main in
           let threads = NSMenuItem()
-          threads.submenu = NotebookThreadCommand.menu(target: self, action: #selector(Self.performNotebookMenu(_:)))
+          threads.submenu = NotebookThreadCommand.menu(target: self, action: #selector(Self.performNotebookMenu(_:)),
+                                                         panels: { [weak self] in self?.desktop?.panelsMenu() })
           main.addItem(threads)
         }
       )
@@ -687,6 +869,7 @@ final class Companion: NSObject, NSApplicationDelegate {
     if case .updateAvailable(let latest, let address) = updateState { state.update = .init(version: latest, address: address) }
     state.commandLine = .init(words: cliState.isManaged ? cliState.statusLabel : cliState.actionLabel, managed: cliState.isManaged)
     state.remembers = Setup.historyEditable ? !UserDefaults.standard.bool(forKey: "noHistory") : nil
+    state.notifications = notifier.isOn
     return state
   }
 
@@ -713,6 +896,9 @@ final class Companion: NSObject, NSApplicationDelegate {
     case .update: openAppUpdate()
     case .commandLine: installCLI()
     case .connections: forgetConnections()
+    case .notifications:
+      notifier.isOn.toggle()
+      rebuildMenu()
     case .quit: quit()
     }
   }
@@ -779,6 +965,7 @@ final class Companion: NSObject, NSApplicationDelegate {
     saveSessionSnapshot(for: owner)
     pill.parkDraft(for: owner)
     releaseConnection()
+    reopening = ThreadReopening()
     draftDestination = nil
     hidden = restoring && UserDefaults.standard.bool(forKey: "hideReviewPanels")
     let next = Runtime(destination, reopenSavedThread: reopenSavedThread)
@@ -812,16 +999,17 @@ final class Companion: NSObject, NSApplicationDelegate {
     latestAutomationProjection = nil
     pendingPushRefresh = false
     forceDesktopThreadRefresh = false
-    pushCoordinator.onRefreshNeeded = { [weak self] in
-      self?.schedulePushRefresh(for: next, forceThread: true)
+    pushCoordinator.onRefreshNeeded = { [weak self] event in
+      guard let self else { return }
+      let active = desktop?.hasActiveTurns == true
+      let force = event.forcesThreadRefresh(hasActiveTurns: active)
+      // Keep only the need for a snapshot. The delayed read never holds provider text.
+      pushCoordinator.threadReads.request(event, active: active) { [weak self] in
+        self?.schedulePushRefresh(for: next, forceThread: force)
+      }
     }
     pushCoordinator.onResyncNeeded = { [weak self] _ in
-      self?.schedulePushRefresh(for: next, forceThread: true)
-    }
-    pushCoordinator.onLiveChunk = { [weak self] _ in
-      self?.schedulePushRefresh(for: next, forceThread: true)
-    }
-    pushCoordinator.onApprovalSettled = { [weak self] _ in
+      self?.pushCoordinator.threadReads.reset()
       self?.schedulePushRefresh(for: next, forceThread: true)
     }
     pushCoordinator.onPluginsChanged = { [weak self] payload in
@@ -837,13 +1025,19 @@ final class Companion: NSObject, NSApplicationDelegate {
     let stream = SessionStream(
       client: next, coordinator: pushCoordinator,
       refresh: { [weak self] in
-        guard let self else { return }
+        guard let self, self.runtime === next else { return }
         self.forceDesktopThreadRefresh = true
         if self.refreshing { self.pendingPushRefresh = true } else { await self.refresh(next) }
       },
-      lost: { [weak self] in self?.showLink(.reconnecting) })
+      lost: { [weak self] in
+        guard let self, self.runtime === next else { return }
+        self.interrupted(next)
+      })
     sessionStream = stream
     poll = Task { await stream.run() }
+    threadWatch.opened(destination)
+    recordedThreads.opened(destination)
+    notifier.withdraw(destination)
     rebuildMenu()
   }
 
@@ -869,7 +1063,7 @@ final class Companion: NSObject, NSApplicationDelegate {
   }
 
   private func refreshManagerDraft() {
-    guard let client = runtime, client.destination.run.hasPrefix("code-") else { return }
+    guard let client = runtime, client.destination.codingThread else { return }
     schedulePushRefresh(for: client)
   }
 
@@ -882,6 +1076,14 @@ final class Companion: NSObject, NSApplicationDelegate {
     }
     Task { [weak self] in
       await self?.refresh(client)
+    }
+  }
+
+  private func interrupted(_ client: Runtime) {
+    if desktop?.link == .opening {
+      desktop?.failedToReadThread(client.destination, reason: "Connection interrupted")
+    } else {
+      showLink(.reconnecting)
     }
   }
 
@@ -909,6 +1111,10 @@ final class Companion: NSObject, NSApplicationDelegate {
   }
 
   private func releaseConnection() {
+    archiveAfterOpen = nil
+    readingClient = nil
+    looking?.cancel()
+    looking = nil
     desktopCursor = nil
     desktopAttempt = nil
     latestAutomationProjection = nil
@@ -931,6 +1137,7 @@ final class Companion: NSObject, NSApplicationDelegate {
     runtime?.close()
     runtime = nil
     current = [:]
+    syncOpeners()
     conversationRevision = nil
     nativeManagerTarget = nil
     nativeManagerActive = false
@@ -994,6 +1201,7 @@ final class Companion: NSObject, NSApplicationDelegate {
   private func toggleSpeech() {
     switch mic.phase {
     case .idle:
+      guard !pill.needsAccount else { return }
       let binding = captureDictationBinding(desktopSurface: false)
       voiceTarget = binding.voiceTarget
       pill.dictationGuard.begin(binding)
@@ -1021,7 +1229,8 @@ final class Companion: NSObject, NSApplicationDelegate {
     let ready = pending == nil && idle && !contextOpen
     pill.attach.isEnabled = pending == nil && idle && !contextOpen
     pill.record.isEnabled = pending == nil && !contextOpen
-    pill.draft.isEditable = ready
+    pill.needsAccount = pill.delivery == "manager" && pillNeedsAccount
+    pill.draft.isEditable = ready && !pill.needsAccount
     pill.turn.isEnabled = ready
     let outstanding = (current["submissions"] as? [Object] ?? []).contains {
       $0["status"] as? String == "in_doubt"
@@ -1044,6 +1253,12 @@ final class Companion: NSObject, NSApplicationDelegate {
     syncWorkspace()
   }
 
+  /// The open session knows best; without one the main window's accounts say it.
+  private var pillNeedsAccount: Bool {
+    if let target = nativeManagerTarget { return target.reason == "core_sign_in_required" }
+    return desktop?.signInPlace.accounts != nil
+  }
+
   /// The decisions that wait for the owner, by the bridge's count.
   private var waitingCount: Int { (current["waiting"] as? Int ?? 0) + (current["deferred"] as? Int ?? 0) }
   private var decisionCount: Int { waitingCount + (coreApproval ? 1 : 0) }
@@ -1056,14 +1271,111 @@ final class Companion: NSObject, NSApplicationDelegate {
     updateControls()
   }
 
+  private func applyThread(_ decoded: DecodedDesktopThreadFrame, destination: Destination) {
+    let frame = decoded.rawFrame
+    if let desktop {
+      desktop.updateLive(frame, threads: decoded.sideThreads)
+      desktop.setManager(decoded.managerEntries)
+      if desktopCursor == nil && pending == nil && !desktop.input.isHidden { desktop.setSending(false) }
+    }
+    let firstFrame = desktopCursor == nil
+    desktopCursor = decoded.cursor
+    threadWatch.show(destination, frame: frame)
+    if let move = archiveAfterOpen, move.copy == destination {
+      archiveAfterOpen = nil
+      if let title = recordedThreads.titles.title(of: move.source) {
+        recordedThreads.titles.name(destination, title)
+      }
+      Setup.archived.insert(ThreadStates.key(move.source))
+      syncWorkspace()
+      desktop?.say("Moved to " + URL(fileURLWithPath: destination.workspace).lastPathComponent)
+    }
+    if let title = decoded.openingTitle {
+      let name = threadTitle(title)
+      // A provisional name from Send or Fork is not yet in the saved sidebar after relaunch.
+      if sessionNames[destination] != name || firstFrame {
+        sessionNames[destination] = name
+        if Setup.allowsPins {
+          var titles = UserDefaults.standard.dictionary(forKey: "threadTitles") as? [String: String] ?? [:]
+          let keys = Set(routes.map(ThreadStates.key))
+          titles = titles.filter { keys.contains($0.key) }
+          titles[ThreadStates.key(destination)] = name
+          if UserDefaults.standard.dictionary(forKey: "threadTitles") as? [String: String] != titles {
+            UserDefaults.standard.set(titles, forKey: "threadTitles")
+          }
+        }
+        if !UserDefaults.standard.bool(forKey: "noHistory"), Setup.saved.first != destination {
+          Setup.saved = [destination] + Setup.saved.filter { $0 != destination }
+          rebuildMenu()
+        }
+        syncWorkspace()
+      }
+    }
+    let resolved = NativeManagerTarget(frame["manager_target"] as? Object)
+    nativeManagerTarget = resolved
+    pill.nativeManagerTarget = resolved
+    if let resolved {
+      pill.nativeManager = resolved.menuHeading
+    } else {
+      let manager = (frame["side_models"] as? [String: String])?["manager"]
+      pill.nativeManager = manager.flatMap { $0.isEmpty ? nil : "Manager · " + WorkspaceType.modelName($0) }
+    }
+    coreApproval = frame["approval"] is Object
+    let activeTurns = frame["active"] as? [String: String] ?? [:]
+    nativeManagerActive = activeTurns.values.contains("manager")
+    pill.managerWaits(nativeManagerActive ? 0 : (frame["waiting"] as? [String: Int])?["manager"] ?? 0)
+    let managerRows = (frame["items"] as? [Object] ?? []).filter {
+      $0["recipient"] as? String == "manager"
+    }
+    nativeManagerTranscript = decoded.nativeManagerTranscript
+    if let turn = activeTurns.first(where: { $0.value == "manager" })?.key {
+      // A row without a place in the journal is still being written.
+      let live = managerRows.last { $0["seq"] == nil && $0["role"] as? String == "agent" }
+      if let text = live?["text"] as? String, !text.isEmpty {
+        pill.show(partial: text, turn: turn, model: resolved)
+      } else {
+        pill.waitForManager()
+      }
+    } else {
+      pill.busy = false
+      if let lastAgent = managerRows.last(where: { $0["role"] as? String == "agent" }),
+        let replyText = lastAgent["text"] as? String, !replyText.isEmpty
+      {
+        let seq = lastAgent["seq"] as? Int ?? 0
+        let turn = lastAgent["turn"] as? String ?? ""
+        let replyKey = "native-\(seq)-\(turn)-\(replyText.utf8.count)"
+        if lastManagerCard != replyKey {
+          lastManagerCard = replyKey
+          pill.present(
+            .init(
+              heading: "Manager", text: replyText,
+              modelLabel: resolved?.modelDisplayName, modelID: resolved?.model),
+            key: replyKey)
+        }
+      }
+    }
+    saveSessionSnapshot(for: destination)
+    desktop?.setCore(decoded.coreEntries, model: frame["model"] as? String ?? "",
+                     permission: frame["permissions"] as? String ?? "",
+                     agents: decoded.agents,
+                     manager: .init(reported: frame["manager_enabled"] as? Bool),
+                     plan: RunPlan(frame["run_plan"]), planRevision: frame["run_plan_revision"] as? Int)
+    if let projection = decoded.automationProjection {
+      latestAutomationProjection = projection
+      desktop?.setAutomations(projection)
+    }
+  }
+
   private func refresh(_ client: Runtime) async {
     guard !refreshing, runtime === client else { return }
-    refreshing = true
+    readingClient = client
     defer {
-      refreshing = false
-      if pendingPushRefresh && runtime === client {
-        pendingPushRefresh = false
-        Task { [weak self] in await self?.refresh(client) }
+      if readingClient === client {
+        readingClient = nil
+        if pendingPushRefresh && runtime === client {
+          pendingPushRefresh = false
+          Task { [weak self] in await self?.refresh(client) }
+        }
       }
     }
     do {
@@ -1080,13 +1392,28 @@ final class Companion: NSObject, NSApplicationDelegate {
           attempt = nil
         }
       }
-      let result = try await client.request("snapshot", ["surface": "floating"])
+      let firstRead = desktop?.link == .opening && client.destination.codingThread &&
+        current.isEmpty && launchGrant == nil && visualPanelBridge == nil
+      let result = try await client.floatingSnapshot(openingThread: firstRead)
       guard runtime === client else { return }
+      reopening.lives()
       if let authEvent = (result["auth_session"] as? Object) ?? (result["auth_invalidation"] as? Object) {
         desktop?.applyAuthEvent(authEvent)
         standaloneAuth.handlePipeEvent(authEvent)
       }
-      showLink(client.isStreamOpen ? .live : .reconnecting)
+      // The snapshot confirms the session, not its history or the current model and permissions.
+      // Keep a saved draft editable but unsendable until the matching first thread arrives.
+      let openingThread = desktop?.link == .opening && client.destination.codingThread &&
+        ((result["binding"] as? Object)?["status"] as? String) == "unbound"
+      if openingThread {
+        guard result["cursor"] is Int, result["epoch"] is String else {
+          desktop?.failedToReadThread(client.destination, reason: "Missing session revision")
+          return
+        }
+        desktop?.readingThread(client.destination)
+      } else {
+        showLink(client.isStreamOpen ? .live : .reconnecting)
+      }
       syncVisualPanelBridge(result, client: client)
       if let epoch = current["epoch"] as? String, epoch != result["epoch"] as? String {
         let next = result["binding"] as? Object
@@ -1103,6 +1430,7 @@ final class Companion: NSObject, NSApplicationDelegate {
       }
       let before = managesAgents
       current = result
+      syncOpeners()
       if before != managesAgents { rebuildMenu() }
       if !UserDefaults.standard.bool(forKey: "noHistory"),
         !isBlankPrivateThread(client.destination),
@@ -1150,7 +1478,7 @@ final class Companion: NSObject, NSApplicationDelegate {
       } else {
         pill.recovery.stringValue = ""
       }
-      let isNative = client.destination.run.hasPrefix("code-") && status == "unbound"
+      let isNative = client.destination.codingThread && status == "unbound"
       if let snapshotCursor = result["cursor"] as? Int {
         pushCoordinator.syncSnapshotCursor(snapshotCursor)
         if pushCoordinator.pendingResyncAck && client.isPushStreamConnected {
@@ -1159,6 +1487,7 @@ final class Companion: NSObject, NSApplicationDelegate {
         }
       }
       if isNative { offerSpoken(to: client.destination) }
+      if status != "unbound" { leaveCodingSide(of: client.destination) }
       if isNative, let epoch = result["epoch"] as? String {
         let route = client.destination
         let workspace = desktop?.managerDraftRequest(for: route, epoch: epoch)
@@ -1183,15 +1512,29 @@ final class Companion: NSObject, NSApplicationDelegate {
       let shouldRefreshThread = forceDesktopThreadRefresh
       if isNative, let epoch = result["epoch"] as? String,
         let cursor = result["cursor"] as? Int,
-        cursor != desktopCursor || shouldRefreshThread || desktop?.hasActiveTurns == true
+        openingThread || cursor != desktopCursor || shouldRefreshThread || desktop?.hasActiveTurns == true
           || nativeManagerActive || nativeManagerTarget == nil
       {
         forceDesktopThreadRefresh = false
         do {
           let frame = try await client.request("desktop-thread", ["epoch": epoch])
-          guard runtime === client else { return }
-          // A long record is added up over several frames, also while nothing else happens.
-          forceDesktopThreadRefresh = frame["agents_reading"] as? Bool == true
+          guard runtime === client, current["epoch"] as? String == epoch else { return }
+          let destination = client.destination
+          let seen = desktopCursor
+          let decoded = await threadDecoder.decode(
+            frame: frame, destinationKey: destination.workspace + "\u{0}" + destination.run + "\u{0}" + epoch,
+            force: openingThread || seen == nil || shouldRefreshThread)
+          guard runtime === client, current["epoch"] as? String == epoch else { return }
+          // A local mutation or a stream reset can invalidate even a matching cursor during the read.
+          guard seen == desktopCursor else {
+            forceDesktopThreadRefresh = true
+            return
+          }
+          if openingThread, decoded.cursor == nil || !(frame["items"] is [Object]) {
+            desktop?.failedToReadThread(destination, reason: "Incomplete conversation")
+            return
+          }
+          forceDesktopThreadRefresh = forceDesktopThreadRefresh || decoded.agentsReading
           if let frameCursor = frame["cursor"] as? Int {
             pushCoordinator.syncSnapshotCursor(frameCursor)
             if pushCoordinator.pendingResyncAck && client.isPushStreamConnected {
@@ -1199,105 +1542,31 @@ final class Companion: NSObject, NSApplicationDelegate {
               Task { _ = try? await client.acknowledgeResync(cursor: frameCursor) }
             }
           }
-          func messages(_ target: String) -> [Desktop.Message] {
-            (frame["items"] as? [Object] ?? []).compactMap { row -> Desktop.Message? in
-              row["recipient"] as? String == target ? Desktop.Message(row) : nil
+          if openingThread { showLink(client.isStreamOpen ? .live : .reconnecting) }
+          noteSent(frame["items"] as? [Object] ?? [], in: destination)
+          if decoded.unchanged {
+            // A successful poll still confirms a running Manager while the event pipe reconnects.
+            // Restore only the indicator. Replaying a partial card would reopen a dismissed reply.
+            if (frame["active"] as? [String: String])?.values.contains("manager") == true {
+              pill.busy = true
             }
-          }
-          noteSent(frame["items"] as? [Object] ?? [], in: client.destination)
-          let entries = messages("core")
-          let managerMessages = messages("manager")
-          if let desktop {
-            let side = (frame["agents"] as? [Object] ?? []).filter { $0["group"] as? String == "side" }
-              .compactMap { $0["id"] as? String }
-            desktop.updateLive(frame, threads: Dictionary(
-              uniqueKeysWithValues: Set(side + ["manager", "side", "visualizer"]).map { ($0, messages($0)) }))
-            desktop.setManager(managerMessages)
-            if desktopCursor == nil && pending == nil && !desktop.input.isHidden { desktop.setSending(false) }
-          }
-          desktopCursor = frame["cursor"] as? Int
-          let opening = frame["opening"] as? Object
-          let legacy = frame["opening"] == nil ? (frame["items"] as? [Object])?.first { $0["role"] as? String == "user" } : nil
-          if let title = (opening ?? legacy)?["text"] as? String, !title.isEmpty {
-            let name = threadTitle(title)
-            if sessionNames[client.destination] != name {
-              sessionNames[client.destination] = name
-              if Setup.allowsPins {
-                var titles = UserDefaults.standard.dictionary(forKey: "threadTitles") as? [String: String] ?? [:]
-                let keys = Set(routes.map { $0.workspace + "\n" + $0.run })
-                titles = titles.filter { keys.contains($0.key) }
-                titles[client.destination.workspace + "\n" + client.destination.run] = name
-                UserDefaults.standard.set(titles, forKey: "threadTitles")
-              }
-              if !UserDefaults.standard.bool(forKey: "noHistory"), Setup.saved.first != client.destination {
-                Setup.saved = [client.destination] + Setup.saved.filter { $0 != client.destination }
-                rebuildMenu()
-              }
-              syncWorkspace()
-            }
-          }
-          let resolved = NativeManagerTarget(frame["manager_target"] as? Object)
-          nativeManagerTarget = resolved
-          pill.nativeManagerTarget = resolved
-          if let resolved {
-            pill.nativeManager = resolved.menuHeading
+            desktop?.updateStream(frame["stream_activity"])
           } else {
-            let manager = (frame["side_models"] as? [String: String])?["manager"]
-            pill.nativeManager = manager.flatMap { $0.isEmpty ? nil : "Manager · " + WorkspaceType.modelName($0) }
+            applyThread(decoded, destination: destination)
           }
-          coreApproval = frame["approval"] is Object
-          let activeTurns = frame["active"] as? [String: String] ?? [:]
-          nativeManagerActive = activeTurns.values.contains("manager")
-          pill.managerWaits(nativeManagerActive ? 0 : (frame["waiting"] as? [String: Int])?["manager"] ?? 0)
-          let managerRows = (frame["items"] as? [Object] ?? []).filter {
-            $0["recipient"] as? String == "manager"
-          }
-          nativeManagerTranscript = managerRows.compactMap { row in
-            guard let role = row["role"] as? String, let text = row["text"] as? String,
-              ["user", "agent", "activity"].contains(role)
-            else { return nil }
-            return (role: role, text: text)
-          }
-          if let turn = activeTurns.first(where: { $0.value == "manager" })?.key {
-            // A row without a place in the journal is still being written.
-            let live = managerRows.last { $0["seq"] == nil && $0["role"] as? String == "agent" }
-            if let text = live?["text"] as? String, !text.isEmpty {
-              pill.show(partial: text, turn: turn, model: resolved)
-            } else {
-              pill.waitForManager()
-            }
-          } else {
-            pill.busy = false
-            if let lastAgent = managerRows.last(where: { $0["role"] as? String == "agent" }),
-              let replyText = lastAgent["text"] as? String, !replyText.isEmpty
-            {
-              let seq = lastAgent["seq"] as? Int ?? 0
-              let turn = lastAgent["turn"] as? String ?? ""
-              let replyKey = "native-\(seq)-\(turn)-\(replyText.utf8.count)"
-              if lastManagerCard != replyKey {
-                lastManagerCard = replyKey
-                pill.present(
-                  .init(
-                    heading: "Manager", text: replyText,
-                    modelLabel: resolved?.modelDisplayName, modelID: resolved?.model),
-                  key: replyKey)
-              }
-            }
-          }
-          saveSessionSnapshot(for: client.destination)
-          desktop?.setCore(entries, model: frame["model"] as? String ?? "",
-                           permission: frame["permissions"] as? String ?? "",
-                           agents: (frame["agents"] as? [Object] ?? []).compactMap(Desktop.Agent.init),
-                           manager: .init(reported: frame["manager_enabled"] as? Bool))
-          if BridgePushCoordinator.hasAutomationPayload(frame),
-            let projection = try? BridgePushCoordinator.decodeAutomationProjection(from: frame)
-          {
-            latestAutomationProjection = projection
-            desktop?.setAutomations(projection)
+          finishPendingCompaction(frame, destination: destination)
+          // Never publish a later panel read over a different thread. The same refresh
+          // loop coalesces this with any change received while decoding the conversation.
+          if firstRead && openingThread && result["panel_state"] as? String == "deferred" {
+            pendingPushRefresh = true
           }
         } catch {
           guard runtime === client else { return }
-          if pending == nil { desktop?.setSending(false, error: error.localizedDescription) }
+          if openingThread {
+            desktop?.failedToReadThread(client.destination, reason: error.localizedDescription)
+          } else if pending == nil {
+            desktop?.setSending(false, error: error.localizedDescription)
+          }
         }
       } else if !active && status != "unbound" {
         desktop?.setManager([])
@@ -1309,8 +1578,8 @@ final class Companion: NSObject, NSApplicationDelegate {
       if isNative, pill.delivery == "manager", let target = nativeManagerTarget, !target.available,
         pill.recovery.stringValue.isEmpty
       {
-        pill.recovery.stringValue = target.reason == "chatgpt_sign_in_required"
-          ? "ChatGPT sign-in required" : "Manager provider unavailable"
+        pill.recovery.stringValue = target.reason == "core_sign_in_required" ? ""
+          : target.reason == "chatgpt_sign_in_required" ? "ChatGPT sign-in required" : "Manager provider unavailable"
       }
       if direct && active {
         try await conversation(client)
@@ -1339,7 +1608,19 @@ final class Companion: NSObject, NSApplicationDelegate {
     } catch {
       guard runtime === client else { return }
       // The stream ended under this request. `SessionStream` opens the next one and reads again.
-      if (error as? Refusal)?.code == "detached" { return showLink(.reconnecting) }
+      if (error as? Refusal)?.code == "detached" { return interrupted(client) }
+      let gone = (error as? Refusal)?.code == "local_unavailable"
+      var (error, offline) = (error, gone && client.destination.port == nil && client.destination.codingThread)
+      if gone, client.destination.reopens, reopening.begins() {
+        if desktop?.link != .opening { showLink(.reconnecting) }
+        do {
+          _ = try await client.request("desktop-resume")
+          guard runtime === client else { return }
+          (forceDesktopThreadRefresh, pendingPushRefresh) = (true, true)
+          return
+        } catch let cause { (error, offline) = (cause, false) }
+        guard runtime === client else { return }
+      }
       saveSessionSnapshot(for: client.destination)
       current = [:]
       desktopCursor = nil
@@ -1348,14 +1629,13 @@ final class Companion: NSObject, NSApplicationDelegate {
       coreApproval = false
       pill.nativeManagerTarget = nil
       let destination = client.destination
-      let offline = (error as? Refusal)?.code == "local_unavailable" && destination.port == nil
-        && destination.run.hasPrefix("code-")
-      if !offline && !destination.run.hasPrefix("code-") && !destination.run.hasPrefix("mgr-") {
+      if !offline && !destination.codingThread && !destination.run.hasPrefix("mgr-") {
         desktop?.setManager([])
         desktop?.setCore([], model: "", permission: "")
       }
-      if pending == nil && !offline { desktop?.setSending(false, error: error.localizedDescription) }
       showLink(offline ? .offline : .unavailable)
+      // After the link, whose word would take the place of the cause.
+      if pending == nil && !offline { desktop?.setSending(false, error: error.localizedDescription) }
       stopVisualPanelBridge()
       voiceTarget = nil
       clearConversation(keepCard: true)
@@ -1363,13 +1643,28 @@ final class Companion: NSObject, NSApplicationDelegate {
       pill.busy = false
       conversationRevision = nil
       updatingState("Unavailable · " + error.localizedDescription)
+      if gone { lookAgain(client) }
+    }
+  }
+
+  /// Nothing tells the app when a runtime that it did not start is back.
+  private func lookAgain(_ client: Runtime) {
+    looking?.cancel()
+    looking = Task { [weak self] in
+      while self?.runtime === client, self?.desktopCursor == nil {
+        try? await Task.sleep(for: ReconnectPause.longest)
+        guard !Task.isCancelled else { return }
+        guard (try? await client.request("snapshot")) != nil else { continue }
+        return await self?.refresh(client) ?? ()
+      }
     }
   }
 
   static func cost(_ data: Object?, manager: Bool = false) -> String {
     guard let data else { return "Voice on this Mac" }
     if data["basis"] as? String == "subscription" {
-      return "Subscription · unpriced · \(data["remaining_steps"] as? Int ?? 0) steps left"
+      let remaining = (data["remaining_steps"] as? Int).map { "\($0) steps left" } ?? "steps not reported"
+      return "Subscription · unpriced · \(remaining)"
     }
     func usd(_ key: String) -> String {
       guard let value = data[key] as? Int else { return "Not reported" }
@@ -1557,7 +1852,7 @@ extension Companion {
     let settings = Settings(
       shortcut: selectedShortcut, availability: mic.availability,
       preferences: current["preferences"] as? Object, draft: pill.draft.stringValue,
-      authSnapshots: snapshots, cliState: cliState, updateState: updateState)
+      authSnapshots: snapshots, keyAccounts: desktop?.keyAccounts ?? [], cliState: cliState, updateState: updateState)
     guard let change = settings.run() else { return }
     if change.openPlugins {
       openPlugins()
@@ -1657,6 +1952,66 @@ extension Companion {
 }
 
 extension Companion {
+  private func syncOpeners() {
+    desktop?.panelOpeners = runtime == nil ? [] : PanelOpener.list(current) { floating[$0] != nil }
+  }
+
+  /// Chosen in the list of panels: an open one closes, a closed one comes back, and a missing one is made.
+  private func togglePanel(_ block: String) {
+    let thing = PillThing(of: .panel, id: block)
+    if pill.panelMux.pills.holds(thing) { return pill.panelMux.pills.open(thing.key) }
+    guard let client = runtime, let opener = desktop?.panelOpeners.first(where: { $0.block == block }) else { return }
+    if floating[block] != nil { return hidePanel(block, client: client) }
+    Task {
+      do {
+        if !opener.placed {
+          guard let epoch = current["epoch"] as? String else { throw Refusal("detached") }
+          _ = try await client.request("panels", [
+            "action": "open", "target": "floating", "block": block, "epoch": epoch, "panel": PanelKind.excerpt.rawValue])
+        }
+        guard runtime === client else { return }
+        hiddenPanels.remove(block)
+        hidden = false
+        rebuildMenu()
+        await refresh(client)
+      } catch { Setup.warn("Panel unavailable", detail: error.localizedDescription) }
+    }
+  }
+
+  /// The runtime keeps the pill, or drops it when it has no name. A refusal ends the choice that the app shows already.
+  private func keepPill(_ thing: PillThing, name: String?, place: PillPlace?) {
+    guard let client = runtime else { return }
+    var args: Object = ["of": thing.of.rawValue, "id": thing.id]
+    if let name {
+      args["name"] = name
+      args["place"] = place.map { ["display": $0.display, "x": $0.x, "y": $0.y] as Object } ?? NSNull()
+    } else { args["hide"] = true }
+    Task {
+      do { _ = try await client.request("pill", args) }
+      catch {
+        guard runtime === client else { return }
+        pill.panelMux.pills.refused(thing)
+        pill.setStatus(error.localizedDescription)
+      }
+      if runtime === client { await refresh(client) }
+    }
+  }
+
+  private func openPill(_ thing: PillThing) {
+    switch thing.of {
+    case .panel:
+      hiddenPanels.remove(thing.id)
+      hidden = false
+      rebuildMenu()
+      if let client = runtime { Task { await refresh(client) } }
+    case .view:
+      if desktop?.openView(thing.id) != true { showWorkspace() }
+    case .automation:
+      showWorkspace()
+      desktop?.openAutomationDetail(thing.id)
+    }
+  }
+
   // Hiding is local and reversible, even if the owner is busy or a frame changed.
   // Withdraw the visibility receipt only. Never dismiss the underlying block.
   private func hidePanel(_ name: String, client: Runtime) {
@@ -1666,6 +2021,7 @@ extension Companion {
     let displayed = panel.frame
     panel.hide()
     rebuildMenu()
+    syncOpeners()
     let frames = Set([previous, displayed].compactMap { $0 })
     Task {
       for frame in frames {
@@ -1685,6 +2041,7 @@ extension Companion {
     for panel in floating.values { panel.hide() }
     floating.removeAll()
     observations.removeAll()
+    syncOpeners()
   }
 
   @objc private func togglePanels() {
@@ -1711,6 +2068,7 @@ extension Companion {
   }
 
   private func mirror(_ reports: [Object], client: Runtime) async {
+    defer { syncOpeners() }
     let names = Set(reports.compactMap { $0["block"] as? String })
     if !hiddenPanels.isSubset(of: names) {
       hiddenPanels.formIntersection(names)
@@ -1726,11 +2084,21 @@ extension Companion {
         continue
       }
       guard !hiddenPanels.contains(name) else { continue }
+      let thing = PillThing(of: .panel, id: name)
+      if pill.panelMux.pills.holds(thing) {
+        if floating[name] != nil { hidePanel(name, client: client) }
+        continue
+      }
       let window = floating[name] ?? Floating(name)
       floating[name] = window
       window.onHide = { [weak self, weak client] in
         guard let self, let client else { return }
         self.hidePanel(name, client: client)
+      }
+      window.onKeepAsPill = { [weak self, weak window] face, over in
+        guard let self else { return }
+        self.pill.panelMux.pills.keep(thing, as: face, at: over ? .over(window?.window) : nil)
+        window?.onHide()
       }
       window.invoke = { [weak self, weak client] action, fields in
         guard let self, let client, self.runtime === client else { return }
@@ -1843,16 +2211,31 @@ extension Companion {
     let disabled = UserDefaults.standard.bool(forKey: "noHistory")
     if !disabled {
       Setup.pinned = []
-      UserDefaults.standard.removeObject(forKey: "threadLabels")
+      Setup.archived = []
+      SavedPairView.forgetAll()
+      recordedThreads.titles.forgetAll()
       UserDefaults.standard.removeObject(forKey: "threadTitles")
       pill.forgetParkedDrafts()
       sessionCache.clear()
+      threadWatch.forget()
       desktop?.forgetHistory()
       UserDefaults.standard.removeObject(forKey: "connections")
       visits.removeAll()
       sessionNames.removeAll()
     }
+    recordedThreads.forget()
     UserDefaults.standard.set(!disabled, forKey: "noHistory")
+    #if SYNTH_NOTEBOOK
+    desktop?.publishEvidence()
+    if !disabled { notebookWindows?.forget() }
+    if !disabled, let owner = notebookHost?.controller.service.owner {
+      let folder = owner.appendingPathComponent("follow-ups")
+      if FileManager.default.fileExists(atPath: folder.path) {
+        do { try FileManager.default.removeItem(at: folder) }
+        catch { desktop?.say("Evidence history retained · removal failed") }
+      }
+    }
+    #endif
     draftKeeper.save()
     syncWorkspace()
     rebuildMenu()
@@ -2051,16 +2434,21 @@ extension Companion {
 
 extension Companion {
   private var direct: Bool { binding["host"] as? String == "manager" }
+  /// A session that is bound to Codex has its coding side there. Words that were begun for it stay where they are,
+  /// and nothing sends them. Without words the keyboard leaves the field, which is Manager's from now on.
+  private func leaveCodingSide(of thread: Destination) {
+    guard !thread.run.hasPrefix("code-"), let desktop, !desktop.toManager else { return }
+    let begun = desktop.input.currentEditor()?.string ?? desktop.input.stringValue
+    if begun.isEmpty { desktop.showChat(manager: true, takingKeys: false) }
+  }
   private var nativeSession: Bool {
-    runtime?.destination.run.hasPrefix("code-") == true && binding["status"] as? String == "unbound"
+    runtime?.destination.codingThread == true && binding["status"] as? String == "unbound"
   }
   private var routes: [Destination] {
-    var seen = [Destination]()
-    for destination in [runtime?.destination].compactMap({ $0 }) + visits + Setup.saved {
-      if !seen.contains(destination) { seen.append(destination) }
-    }
-    let recent = Array(seen.prefix(60))
-    return recent + Setup.pinned.filter { !recent.contains($0) }
+    let active = [runtime?.destination].compactMap { $0 }
+    let recent = ThreadStates.unique(active + visits + Setup.saved)
+    let known = ThreadStates.unique(Array(recent.prefix(60)) + Setup.pinned)
+    return known + recordedThreads.missing(from: known)
   }
 
   private func isBlankPrivateThread(_ route: Destination) -> Bool {
@@ -2068,19 +2456,25 @@ extension Companion {
     guard route.run.hasPrefix("code-") else { return false }
     let folder = URL(fileURLWithPath: route.workspace).lastPathComponent
     guard folder == route.run else { return false }
-    if sessionNames[route] != nil { return false }
+    if sessionNames[route] != nil || recordedThreads.opening(of: route) != nil { return false }
     if Setup.allowsPins {
-      let key = route.workspace + "\n" + route.run
-      if UserDefaults.standard.dictionary(forKey: "threadLabels")?[key] as? String != nil { return false }
+      let key = ThreadStates.key(route)
+      if recordedThreads.titles.title(of: route) != nil { return false }
       if UserDefaults.standard.dictionary(forKey: "threadTitles")?[key] as? String != nil { return false }
     }
     return true
   }
 
   private var visibleRoutes: [Destination] {
-    let pinned = Set(Setup.pinned)
+    let archived = Setup.archived
+    return findableRoutes.filter { $0 == runtime?.destination || !archived.contains(ThreadStates.key($0)) }
+  }
+
+  /// The threads of the lists, and the archived ones that only the search has.
+  private var findableRoutes: [Destination] {
+    let pinned = Set(Setup.pinned.map(ThreadStates.key))
     return routes.filter { route in
-      !isBlankPrivateThread(route) || route == runtime?.destination || pinned.contains(route)
+      !isBlankPrivateThread(route) || route == runtime?.destination || pinned.contains(ThreadStates.key(route))
     }
   }
 
@@ -2109,22 +2503,23 @@ extension Companion {
       }
       return duplicate ? folder + " · " + route.run : folder
     }
-    if Setup.allowsPins, let label = UserDefaults.standard.dictionary(forKey: "threadLabels")?[route.workspace + "\n" + route.run] as? String {
-      return label
+    if Setup.allowsPins, let title = recordedThreads.titles.title(of: route) {
+      return title
     }
     let folder = URL(fileURLWithPath: route.workspace).lastPathComponent
-    if route.run.hasPrefix("code-") {
+    if route.codingThread {
       if let name = sessionNames[route] { return name }
-      if Setup.allowsPins, let saved = UserDefaults.standard.dictionary(forKey: "threadTitles")?[route.workspace + "\n" + route.run] as? String {
+      if Setup.allowsPins, let saved = UserDefaults.standard.dictionary(forKey: "threadTitles")?[ThreadStates.key(route)] as? String {
         return saved
       }
-      // A thread is named by its first message; until then it is a new thread.
-      return "New thread"
+      if let opening = recordedThreads.opening(of: route) { return threadTitle(opening) }
+      // A thread is named by its first message; until then it is a new thread, or a session with a name of its own.
+      return route.run.hasPrefix("code-") ? "New thread" : folder + "  ·  " + route.run
     }
     guard route.run.hasPrefix("mgr-") else { return folder + "  ·  " + route.run }
-    if route.run.hasPrefix("mgr-"), folder.hasPrefix("code-"), sessionNames[route] == nil {
+    if folder.hasPrefix("code-"), sessionNames[route] == nil {
       guard Setup.allowsPins else { return "Manager" }
-      let parent = UserDefaults.standard.dictionary(forKey: "threadTitles")?[route.workspace + "\n" + folder] as? String
+      let parent = UserDefaults.standard.dictionary(forKey: "threadTitles")?[route.sessionKey(for: folder)] as? String
       return parent.map { "Manager · " + $0 } ?? "Manager"
     }
     let name = sessionNames[route] ?? "Manager"
@@ -2136,7 +2531,8 @@ extension Companion {
   /// The project of a thread. Other sessions have it in their name, and a private thread has none.
   private func managerProject(_ route: Destination) -> String {
     let folder = URL(fileURLWithPath: route.workspace).lastPathComponent
-    return route.run.hasPrefix("code-") && folder != route.run && !isDualLaunchRoute(route) ? folder : ""
+    let named = route.run.hasPrefix("code-") || route.codingThread && !sessionLabel(route).hasPrefix(folder)
+    return named && folder != route.run && !isDualLaunchRoute(route) ? folder : ""
   }
 
   private func managerDraftOwnerLabel(_ route: Destination) -> String {
@@ -2239,12 +2635,14 @@ extension Companion {
         guard runtime === client else { return }
         if action == "disconnect" {
           visits.removeAll { $0 == client.destination }
+          recordedThreads.takeOut(client.destination)
           sessionNames.removeValue(forKey: client.destination)
           sessionCache.remove(for: client.destination)
           pill.forgetParkedDraft(for: client.destination)
           if pendingReceipt?.destination == client.destination { pendingReceipt = nil }
           if Setup.historyEditable {
-            Setup.pinned = Setup.pinned.filter { $0 != client.destination }
+            Setup.pinned = Setup.pinned.filter { $0.place != client.destination.place }
+            Setup.archived.remove(ThreadStates.key(client.destination))
             Setup.saved = Setup.saved.filter { $0 != client.destination }
           }
           pending = nil
@@ -2349,7 +2747,7 @@ extension Companion {
     let mode = metered ? "metered" : proposal != nil ? "proposal" : (isNative ? "desktop-manager" : "manager")
     let attemptEpoch = isNative ? (epoch ?? "") : (binding["generation"] as? String ?? "")
     let candidate = DraftAttempt(
-      text: text, thread: client?.destination.run ?? "manager-entry",
+      text: text, thread: client?.destination.run ?? Destination.managerEntry,
       epoch: attemptEpoch, route: mode, expected: resolvedNative?.revision)
     if managerAttempt?.fingerprint != candidate.fingerprint { managerAttempt = candidate }
     guard let operation = managerAttempt?.operation else { return }
@@ -2521,6 +2919,9 @@ extension Companion {
           "manager_provider_unavailable": "Manager provider unavailable · Draft kept",
           "manager_target_changed": "Manager target changed · Draft kept",
           "chatgpt_sign_in_required": "ChatGPT sign-in required · Draft kept",
+          "core_sign_in_required": "Sign in required · Draft kept",
+          "model_closed": "This project's rule keeps its text from this model · /security · Draft kept",
+          "model_access_required": "Allow this model in the main window · Draft kept",
           "delivery_unconfirmed": "Delivery unconfirmed · Draft kept",
           "manager_model_unverified": "Manager model unverified · Draft kept",
           "manager_panel_not_stored": "Panel not stored · Draft kept",
@@ -2536,7 +2937,7 @@ extension Companion {
         ]
         let message = detail[code ?? ""] ?? error.localizedDescription
         if isNative, ["manager_unavailable", "manager_provider_unavailable",
-                      "manager_model_unverified", "chatgpt_sign_in_required"].contains(code ?? "") {
+                      "manager_model_unverified", "chatgpt_sign_in_required", "core_sign_in_required", "model_access_required", "model_closed"].contains(code ?? "") {
           if runtime === client && current["epoch"] as? String == epoch {
             pill.showManagerDraftRefusal(message, expectedDraft: text)
           }
@@ -2818,21 +3219,46 @@ extension Companion {
     guard let desktop else { return }
     desktop.isUnconnected = runtime == nil && pending == nil && (!Setup.hasClient || clientSetup?.isRefused == true)
     desktop.setUsage(binding["budget"] as? Object)
-    let items = visibleRoutes.map { Desktop.Item(title: sessionLabel($0), destination: $0) }
+    let archived = Setup.archived
+    var items = findableRoutes.map { Desktop.Item(title: sessionLabel($0), destination: $0, archived: archived.contains(ThreadStates.key($0))) }
+    // Repeated research questions often produce identical titles. Reuse the
+    // current journal listing without any additional I/O or polling.
+    if Setup.allowsPins && items.count > 1 {
+      let groups = Dictionary(grouping: items.indices, by: { items[$0].displayTitle })
+      let repeated = groups.values.filter { $0.count > 1 }
+      let activity = repeated.isEmpty ? [:] : Dictionary(
+        recordedThreads.recorded.threads.map { (ThreadStates.listingKey($0.destination), $0) },
+        uniquingKeysWith: { first, _ in first })
+      for indices in repeated {
+        for index in indices {
+          let route = items[index].destination
+          if let entry = activity[ThreadStates.listingKey(route)], entry.isSame(as: route) {
+            let minute = (entry.at.timeIntervalSince1970 / 60).rounded(.down)
+            items[index].lastEvent = Date(timeIntervalSince1970: minute * 60)
+          }
+        }
+      }
+    }
+    let marks = threadWatch.states.marks
+    desktop.threadMarks = marks
     desktop.update(
       current: runtime?.destination,
       recent: items,
-      workers: managesAgents ? workers : [], panels: pill.panelMux.chipItems)
+      workers: managesAgents ? workers : [], panels: pill.panelMux.chipItems,
+      opening: runtime?.destination.codingThread == true && current["epoch"] == nil)
     #if SYNTH_NOTEBOOK
       let waitingCount = (current["waiting"] as? Int ?? 0) + (current["deferred"] as? Int ?? 0)
       notebookHost?.desktopDidUpdateRoutes(
         current: runtime?.destination,
         recent: items,
         pins: Setup.pinned,
+        marks: marks,
         approvalPending: desktop.pendingApprovalCount > 0,
         busy: desktop.hasBusyTurnOrWorker,
-        waitingQuestions: waitingCount
+        waitingQuestions: waitingCount,
+        older: recordedThreads.older
       )
+      checkpointWindow()
     #endif
   }
 
@@ -2856,6 +3282,112 @@ extension Companion {
     }
   #endif
 
+  /// Copy settled exchanges inside the project's journal. A late answer must not switch another tab.
+  private func forkThread(_ target: Destination) {
+    guard let client = runtime, client.destination == target, target.reopens, !target.privateConversation,
+      let epoch = current["epoch"] as? String, binding["status"] as? String == "unbound"
+    else { desktop?.say("Open project thread required"); return }
+    guard pending == nil, mic.phase == .idle, !contextOpen, branching.insert(target).inserted
+    else { desktop?.say("Thread busy"); return }
+    let into = "code-" + UUID().uuidString.lowercased()
+    let branch = Destination(workspace: target.workspace, state: nil, run: into,
+      executable: target.executable, digest: target.digest, port: nil)
+    Task {
+      defer { branching.remove(target) }
+      do {
+        let receipt = try await client.request("desktop-fork", ["epoch": epoch, "into": into])
+        guard receipt["run"] as? String == into, receipt["source"] as? String == target.run
+        else { throw Refusal("fork_identity_changed") }
+        guard runtime === client, current["epoch"] as? String == epoch else { return }
+        sessionNames[branch] = "Branch · " + sessionLabel(target)
+        guard pending == nil, mic.phase == .idle, !contextOpen, NSApp.modalWindow == nil
+        else { desktop?.say("Branch saved"); return }
+        choose(branch)
+      } catch {
+        guard runtime === client, current["epoch"] as? String == epoch else { return }
+        desktop?.say((error as? Refusal)?.code == "fork_history_empty"
+          ? "No finished turns to fork" : error.localizedDescription)
+      }
+    }
+  }
+
+  /// Confirm the exact source and folder. Archive only after the copy has opened successfully.
+  private func moveThread(_ target: Destination, to path: String) {
+    guard let client = runtime, client.destination == target, target.reopens, Setup.allowsPins,
+      let epoch = current["epoch"] as? String, binding["status"] as? String == "unbound"
+    else { desktop?.say("Open thread required"); return }
+    guard pending == nil, mic.phase == .idle, !contextOpen, decisionCount == 0, branching.insert(target).inserted
+    else { desktop?.say("Thread busy"); return }
+    let folder = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+    let into = "code-" + UUID().uuidString.lowercased()
+    let copy = Destination(workspace: folder.path, state: nil, run: into,
+      executable: target.executable, digest: target.digest, port: nil)
+    Task {
+      defer { branching.remove(target) }
+      @MainActor func ready() -> Bool {
+        runtime === client && current["epoch"] as? String == epoch && pending == nil && mic.phase == .idle
+          && !contextOpen && decisionCount == 0 && NSApp.modalWindow == nil && Setup.allowsPins
+      }
+      do {
+        var args: Object = ["epoch": epoch, "target": folder.path, "into": into]
+        let preview = try await client.request("desktop-move-preview", args)
+        guard ready() else { return }
+        guard preview["source"] as? String == target.run, preview["target"] as? String == folder.path,
+          preview["into"] as? String == into, let count = preview["exchanges"] as? Int, count > 0,
+          let confirmation = preview["confirmation"] as? String else { throw Refusal("move_history_changed") }
+        let alert = Dialog()
+        alert.messageText = "Move to \(folder.lastPathComponent)?"
+        let turns = count == 1 ? "1 finished turn" : "\(count) finished turns"
+        alert.informativeText = "\(folder.path)\n\n\(turns) · Manual permissions\nOriginal archived · Tasks and grants stay behind"
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Move")
+        guard alert.runModal() == .alertSecondButtonReturn, ready() else { return }
+        args["confirmation"] = confirmation
+        let receipt = try await client.request("desktop-move", args)
+        guard receipt["source"] as? String == target.run, receipt["target"] as? String == folder.path,
+          receipt["into"] as? String == into, receipt["exchanges"] as? Int == count,
+          let archive = receipt["archive_source"] as? Bool else { throw Refusal("move_receipt_changed") }
+        guard ready() else { return }
+        sessionNames[copy] = sessionLabel(target)
+        choose(copy)
+        guard runtime?.destination == copy, archive else {
+          desktop?.say("Copy saved · Original still visible")
+          return
+        }
+        archiveAfterOpen = (target, copy)
+      } catch {
+        guard runtime === client else { return }
+        let reason: String
+        switch (error as? Refusal)?.code {
+        case "project_history_busy": reason = "Turn running or queued"
+        case "fork_history_empty": reason = "No finished turns to move"
+        case "move_project_required": reason = "Different project required"
+        case "move_project_closed": reason = "Project closed by privacy settings"
+        case "move_history_changed", "desktop_session_changed": reason = "Thread or project changed"
+        case "project_history_limit": reason = "Thread too large to move"
+        case "project_history_invalid": reason = "Thread history could not be verified"
+        case "move_receipt_changed", "move_upload_failed": reason = "Copy unverified · Original still visible"
+        default: reason = error.localizedDescription
+        }
+        desktop?.say(reason)
+      }
+    }
+  }
+
+  /// The person chose ROUTE in a list, a menu, a search or a notification. It may be the one that is open.
+  private func choose(_ route: Destination) {
+    let switching = runtime?.destination != route
+    let reopen = route.reopens && (switching || desktopCursor == nil)
+    if switching || reopen { connect(route, inApp: true, reopenSavedThread: reopen) }
+    guard runtime?.destination == route, pending == nil, mic.phase == .idle else { return }
+    syncWorkspace()
+    pill.window.orderOut(nil)
+    desktop?.showChosen(route)
+    #if SYNTH_NOTEBOOK
+      notebookHost?.desktopDidChooseRoute(route)
+    #endif
+  }
+
   @objc private func showWorkspace() {
     guard !presentsSetup, pending == nil, mic.phase == .idle, !contextOpen, NSApp.modalWindow == nil else { return }
     if desktop == nil {
@@ -2872,28 +3404,7 @@ extension Companion {
           self.reveal()
         }
       }
-      view.onResume = { [weak self] route in
-        guard let self, let client = self.runtime, client.destination == route,
-          self.pending == nil, self.mic.phase == .idle, !self.contextOpen, route.port == nil
-        else { throw Refusal("session_changed") }
-        _ = try await client.request("desktop-resume")
-        guard self.runtime === client else { return }
-        await self.refresh(client)
-      }
-      view.onChoose = { [weak self] route in
-        guard let self else { return }
-        let switching = self.runtime?.destination != route
-        let reopen = route.privateConversation && (switching || self.desktopCursor == nil)
-        if switching || reopen { self.connect(route, inApp: true, reopenSavedThread: reopen) }
-        guard self.runtime?.destination == route, self.pending == nil,
-          self.mic.phase == .idle else { return }
-        self.syncWorkspace()
-        self.pill.window.orderOut(nil)
-        self.desktop?.showChat(manager: !route.run.hasPrefix("code-") || (!switching && self.desktop?.toManager == true))
-        #if SYNTH_NOTEBOOK
-          self.notebookHost?.desktopDidChooseRoute(route)
-        #endif
-      }
+      view.onChoose = { [weak self] in self?.choose($0) }
       view.onNewThread = { [weak self] in
         guard let self, self.pending == nil, self.mic.phase == .idle,
           !self.contextOpen else { return }
@@ -2907,9 +3418,14 @@ extension Companion {
         self?.chooseProjectDestination { view?.onChoose($0) }
       }
       view.onSettings = { [weak self] in self?.preferences() }
+      view.onPanelOpener = { [weak self] in self?.togglePanel($0) }
       view.onAuthRPC = { [weak self] action, args in
         guard let self else { throw Refusal("app_unavailable") }
         return try await self.runAuthSessionRPC(action, args) { [weak self] in self?.desktop?.applyAuthEvent($0) }
+      }
+      view.onKeyAccount = { [weak self] arguments in
+        guard let self else { throw Refusal("app_unavailable") }
+        return try await self.keyAccount(arguments)
       }
       view.onAuthStateChanged = { [weak self] in
         guard let self, let client = self.runtime else { return }
@@ -2930,11 +3446,101 @@ extension Companion {
       view.onSessions = { [weak self] in self?.showRoster() }
       view.onRename = { [weak self] target, title in
         guard let self, Setup.allowsPins, self.routes.contains(target) else { return }
-        var names = UserDefaults.standard.dictionary(forKey: "threadLabels") as? [String: String] ?? [:]
-        names = names.filter { pair in self.routes.contains { $0.workspace + "\n" + $0.run == pair.key } }
-        names[target.workspace + "\n" + target.run] = title.isEmpty ? nil : title
-        UserDefaults.standard.set(names, forKey: "threadLabels")
+        self.recordedThreads.titles.name(target, title)
         self.syncWorkspace()
+      }
+      view.onUnread = { [weak self] thread, unread in self?.threadWatch.set(unread: unread, thread) ?? false }
+      view.onArchive = { [weak self] thread, archive in
+        let key = ThreadStates.key(thread)
+        if archive { Setup.archived.insert(key) } else { Setup.archived.remove(key) }
+        self?.syncWorkspace()
+      }
+      view.onOpenInNewWindow = { [weak self] thread in
+        #if SYNTH_NOTEBOOK
+        guard let self, let windows = self.notebookWindows, self.routes.contains(thread) else { return }
+        guard self.draftKeeper.save() else { self.desktop?.say("Draft not saved"); return }
+        self.checkpointWindow()
+        windows.open(thread, offline: self.windowOffline)
+        #else
+        guard let url = URL(string: SessionCopy.link(to: thread)) else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.open([url], withApplicationAt: Bundle.main.bundleURL, configuration: config) { _, error in
+          guard error != nil else { return }
+          Task { @MainActor in self?.desktop?.say("Could not open window") }
+        }
+        #endif
+      }
+      view.onFork = { [weak self, weak view] target in
+        guard let self, let view, view.shows(target) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Branch from the last finished turn?"
+        alert.informativeText = self.sessionLabel(target)
+        alert.addButton(withTitle: "Create branch")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: view.window) { [weak self] response in
+          if response == .alertFirstButtonReturn { self?.forkThread(target) }
+        }
+      }
+      view.onMoveToProject = { [weak self] target, path in self?.moveThread(target, to: path) }
+      view.onDelete = { [weak self] target in
+        guard let self else { return }
+        if self.runtime?.destination == target {
+          guard self.pending == nil, self.mic.phase == .idle else {
+            self.desktop?.say("Thread busy")
+            return
+          }
+          self.detach()
+        }
+        self.visits.removeAll { $0 == target }
+        self.recordedThreads.takeOut(target)
+        self.sessionNames.removeValue(forKey: target)
+        self.sessionCache.remove(for: target)
+        self.pill.forgetParkedDraft(for: target)
+        if Setup.historyEditable {
+          Setup.pinned = Setup.pinned.filter { $0.place != target.place }
+          Setup.archived.remove(ThreadStates.key(target))
+          Setup.saved = Setup.saved.filter { $0 != target }
+        }
+        #if SYNTH_NOTEBOOK
+        SessionThreadFlags.remove(target)
+        #endif
+        self.syncWorkspace()
+        self.desktop?.say("Thread removed")
+      }
+      view.onSwarm = { [weak self] id, stop in
+        guard let self, let client = runtime, let epoch = current["epoch"] as? String else { throw Refusal("Not_connected") }
+        return try await client.request(stop ? "desktop-swarm-cancel" : "desktop-swarm-detail", ["epoch": epoch, "swarm": id])
+      }
+      view.onBoxWorkflow = { [weak self] id, stop in
+        guard let self, let client = runtime, let epoch = current["epoch"] as? String else { throw Refusal("Not_connected") }
+        return try await client.request(
+          stop ? "desktop-box-workflow-stop" : "desktop-box-workflow-detail",
+          ["epoch": epoch, "workflow": id]
+        )
+      }
+      view.onBoxWorkflowChanges = { [weak self] id, path in
+        guard let self, let client = runtime, let epoch = current["epoch"] as? String else { throw Refusal("Not_connected") }
+        var args: Object = ["epoch": epoch, "workflow": id]
+        if let path { args["path"] = path }
+        return try await client.request("desktop-box-workflow-changes", args)
+      }
+      view.onThreadLinksAction = { [weak self] owner, action, args in
+        guard let self, let client = runtime, client.destination == owner, let epoch = current["epoch"] as? String
+        else { throw Refusal("Not_connected") }
+        var payload = args
+        payload["epoch"] = epoch
+        return try await client.request(action, payload)
+      }
+      view.onReadReply = { [weak self] thread, selection in
+        guard let self, let client = runtime, client.destination == thread, let epoch = current["epoch"] as? String
+        else { throw Refusal("Not_connected") }
+        return try await client.wholeThread(epoch: epoch, title: "", reply: selection)
+      }
+      view.onExport = { [weak self] thread, title in
+        guard let self, let client = runtime, client.destination == thread, let epoch = current["epoch"] as? String
+        else { throw Refusal("Not_connected") }
+        return try await client.wholeThread(epoch: epoch, title: title)
       }
       view.onSideSend = { [weak self] id, text in
         self?.sendDesktop(text, manager: false, side: id)
@@ -2950,12 +3556,20 @@ extension Companion {
               self.binding["status"] as? String == "unbound" else { throw Refusal("thread_changed") }
         return result
       }
+      view.onReadThread = { [weak self] route in
+        guard let self, let client = runtime, client.destination == route else { return }
+        schedulePushRefresh(for: client, forceThread: true)
+      }
       view.onReconnect = { [weak self] in
         guard let self else { return }
         if let setup = self.clientSetup, setup.isRefused { setup.again() }
         self.syncWorkspace()
       }
-      view.onStartThread = { [weak self] field in self?.startConversation(.choose(field), manager: false) }
+      view.onStartThread = { [weak self] setting in self?.startConversation(.choose(setting), manager: false) }
+      view.onNewThreadModel = { [weak self] in
+        guard let self else { throw Refusal("thread_unavailable") }
+        return try await self.newThreadModel()
+      }
       view.onOptions = { [weak self] field in
         guard let self, let client = self.runtime, let epoch = self.current["epoch"] as? String,
               self.binding["status"] as? String == "unbound", self.pending == nil
@@ -2965,6 +3579,44 @@ extension Companion {
               self.binding["status"] as? String == "unbound", self.pending == nil
         else { throw Refusal("thread_changed") }
         return result
+      }
+      view.readCommand = { [weak self] seq, turn in
+        guard let self, let client = self.runtime, let epoch = self.current["epoch"] as? String,
+              self.binding["status"] as? String == "unbound", self.pending == nil
+        else { throw Refusal("thread_unavailable") }
+        let reply = try await client.request("desktop-command-preview", [
+          "epoch": epoch, "seq": seq, "turn": turn,
+        ])
+        guard self.runtime === client, self.current["epoch"] as? String == epoch,
+              self.binding["status"] as? String == "unbound", self.pending == nil,
+              reply["turn"] as? String == turn, reply["seq"] as? Int == seq,
+              let text = reply["preview"] as? String, !text.isEmpty, text.utf8.count <= 16_000
+        else { throw Refusal("command_unavailable") }
+        return text
+      }
+      view.readComparisonPairs = { [weak self] seq, result in
+        guard let self, let client = self.runtime, let epoch = self.current["epoch"] as? String,
+              self.binding["status"] as? String == "unbound", self.pending == nil
+        else { throw Refusal("thread_unavailable") }
+        let reply = try await client.request("desktop-comparison-pairs", [
+          "epoch": epoch, "seq": seq, "job": result.job, "stdout_sha256": result.stdoutSHA,
+        ])
+        guard self.runtime === client, self.current["epoch"] as? String == epoch,
+              self.binding["status"] as? String == "unbound", self.pending == nil
+        else { throw Refusal("thread_changed") }
+        return reply
+      }
+      view.planMenu.investigate = { [weak self] goal, revision, sample in
+        guard let self else { throw Refusal("thread_unavailable") }
+        try await self.runResearch(goal, revision: revision, sample: sample)
+      }
+      view.planMenu.change = { [weak self] goal, revision in
+        guard let self, let client = self.runtime, let epoch = self.current["epoch"] as? String,
+              self.binding["status"] as? String == "unbound" else { throw Refusal("thread_unavailable") }
+        _ = try await client.request("desktop-set-goal", ["epoch": epoch, "goal": goal, "revision": revision])
+        guard self.runtime === client, self.current["epoch"] as? String == epoch else { throw Refusal("thread_changed") }
+        self.desktopCursor = nil
+        await self.refresh(client)
       }
       view.onMemory = { [weak self] command, note in
         guard let self, let client = self.runtime, let epoch = self.current["epoch"] as? String,
@@ -2981,11 +3633,37 @@ extension Companion {
         return result
       }
       view.onControl = { [weak self] action, args in self?.controlDesktop(action, args) }
+      view.onMoveToDraft = { [weak self] target, item in
+        guard let self, let client = self.runtime, client.destination == target, self.pending == nil,
+              self.mic.phase == .idle, self.binding["status"] as? String == "unbound",
+              let epoch = self.current["epoch"] as? String else { return }
+        self.pending = item.id
+        self.updateControls()
+        Task {
+          let removed: Bool
+          do {
+            _ = try await client.request("desktop-queue-withdraw", ["epoch": epoch, "id": item.id])
+            removed = true
+          } catch { removed = false }
+          if self.pending == item.id { self.pending = nil; self.updateControls() }
+          if removed { self.desktop?.putBack(item, in: target) }
+          else if self.runtime === client { self.desktop?.say("Withdrawal unconfirmed") }
+          if self.runtime === client { self.desktopCursor = nil; await self.refresh(client) }
+        }
+      }
+      view.onOffers = { [weak self] draft, working in try await self?.offers(for: draft, working: working) ?? [] }
+      view.onInlineViews = { [weak self] in
+        guard let self, let client = self.runtime, let epoch = self.current["epoch"] as? String,
+          let answer = try? await client.request("desktop-inline", ["epoch": epoch]), self.runtime === client,
+          self.current["epoch"] as? String == epoch else { return [] }
+        return InlineView.list(answer["views"]).map(\.content)
+      }
+      view.onResultAct = { [weak self] card, act in await self?.resultAct(card: card, act: act) ?? false }
       view.onAutomationControl = { [weak self] id, action in self?.controlAutomation(id: id, action: action) }
       view.onManagerDraftChange = { [weak self] in self?.refreshManagerDraft() }
       view.onCompose = { [weak self] text, manager in self?.sendDesktop(text, manager: manager) }
       view.onDictate = { [weak self] in
-        guard let self, self.pending == nil, !self.contextOpen else { return }
+        guard let self, self.pending == nil, !self.contextOpen, self.desktop?.needsAccount != true else { return }
         if self.mic.phase == .idle {
           self.desktopAudio = true
           self.voiceTarget = nil
@@ -3003,6 +3681,10 @@ extension Companion {
       view.setAutomations(latestAutomationProjection)
       view.restorePlace(from: .standard)
       desktop = view
+      if let kept = UserDefaults.standard.data(forKey: Self.newThreadStore),
+        let menu = (try? JSONSerialization.jsonObject(with: kept)) as? Object { view.applyModelPickerSnapshot(menu) } else { view.awaitAccounts() }
+      view.onAccounts = { [weak self] in self?.updateControls() }
+      view.readModels()
       #if SYNTH_NOTEBOOK
         view.setAccountlessOffline(unifiedLaunchPolicy.accountlessOrOffline)
         attachUnifiedNotebookHost(to: view)
@@ -3079,6 +3761,7 @@ extension Companion {
         await self.standaloneAuth.signOut(provider: provider)
       case .recover(let provider, let reason):
         await self.standaloneAuth.begin(provider: provider, mode: .auto, reasonCategory: reason)
+      case .connectKey, .disconnectKey: return  // Only the workspace shows these accounts.
       }
       if let client = self.runtime {
         self.schedulePushRefresh(for: client, forceThread: true)
@@ -3109,14 +3792,62 @@ extension Companion {
     }
   }
 
+  /// What a person pressed on a result. The bridge approves only what is free; the rest comes back as an approval card.
+  private func resultAct(card: String, act: String) async -> Bool {
+    guard let client = runtime, let epoch = current["epoch"] as? String, binding["status"] as? String == "unbound" else { return false }
+    let taken: Bool
+    do { _ = try await client.request("desktop-result", ["epoch": epoch, "card": card, "act": act]); taken = true }
+    catch { if runtime === client { pill.setStatus(error.localizedDescription) }; taken = false }
+    guard runtime === client else { return taken }
+    desktopCursor = nil
+    await refresh(client)
+    return taken
+  }
+
+  /// A final answer may arrive before the next tool step. Only a durable, unconsumed owner
+  /// request on that same normally completed turn can fall back to the idle recap path.
+  private func finishPendingCompaction(_ frame: Object, destination: Destination) {
+    guard let reading = ContextReading(frame["compaction"]), reading.phase == "complete",
+          reading.requested, !reading.summarizing, runtime?.destination == destination else { return }
+    if let tried = lastCompactFallback[destination], tried.turn == reading.turn,
+       tried.revision == reading.revision, tried.queued == (reading.pending != nil) {
+      return
+    }
+    guard pending == nil, mic.phase == .idle else {
+      forceDesktopThreadRefresh = true
+      return
+    }
+    lastCompactFallback[destination] = (reading.turn, reading.revision, reading.pending != nil)
+    controlDesktop("desktop-compact", reading.action)
+  }
+
   private func controlDesktop(_ action: String, _ values: Object) {
+    let folderChange = action.hasPrefix("desktop-grant-")
     guard let desktop, let client = runtime, let epoch = current["epoch"] as? String,
-      binding["status"] as? String == "unbound" else { return }
+      binding["status"] as? String == "unbound" else {
+      if folderChange { self.desktop?.say("Folder access unchanged · Thread unavailable") }
+      return
+    }
     var args = values
     args["epoch"] = epoch
     let busy = pending != nil || mic.phase != .idle
-    if busy && action == "desktop-cancel" {
-      // A person can always stop Core. The request that runs keeps `pending` and its own notice.
+    if action == "desktop-model-access" {
+      Task { await showsModelAccess(client) }
+      return
+    }
+    if ["desktop-security", "desktop-sites", "desktop-box", "desktop-auto-approve"].contains(action) {
+      Task { await changesSecurity(client, action, values["words"] as? String ?? "") }
+      return
+    }
+    if action == "desktop-leak" {
+      Task { await showsLeak(client, values["words"] as? String ?? "") }
+      return
+    }
+    if action == "desktop-compact" {
+      args["operation"] = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+    }
+    if action == "desktop-inline" || busy && ["desktop-cancel", "desktop-queue-steer", "desktop-queue-withdraw"].contains(action) {
+      // A person can always stop Core, change what waits for it, and open or close a view. The request that runs keeps `pending` and its own notice.
       Task {
         do { _ = try await client.request(action, args) }
         catch { if runtime === client { pill.setStatus(error.localizedDescription) } }
@@ -3126,10 +3857,13 @@ extension Companion {
       }
       return
     }
-    guard !busy else { return }
+    guard !busy else {
+      if folderChange { desktop.say("Folder access unchanged · Busy") }
+      return
+    }
     let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
     if action == "desktop-steer" {
-      guard client.destination.run.hasPrefix("code-"),
+      guard client.destination.codingThread,
             let turn = values["turn"] as? String, let text = values["text"] as? String,
             desktop.beginSteering(destination: client.destination, operation: id, turn: turn,
                                    text: text) else { return }
@@ -3157,8 +3891,40 @@ extension Companion {
       }
       return
     }
+    if action == "desktop-decision" || action == "desktop-decision-all" {
+      let isAll = action == "desktop-decision-all"
+      let head = isAll ? (args["requests"] as? [Object])?.first : args
+      let effect = head?["effect"] as? String
+      let digest = head?["digest"] as? String
+      Task {
+        do {
+          let receipt = try await client.request(action, args)
+          guard runtime === client else { return }
+          let status = receipt["status"] as? String ?? ""
+          let recorded = isAll ? (receipt["ok"] as? Bool == true) : (receipt["recorded"] as? Bool == true)
+          if !recorded {
+            desktop.revertOptimisticApprovalDismissal(effect: effect, digest: digest, all: isAll)
+            if !status.isEmpty { desktop.setSending(false, error: status) }
+          } else if isAll && !status.isEmpty {
+            desktop.setSending(false, error: "")
+          }
+          desktopCursor = nil
+          await refresh(client)
+        } catch {
+          if runtime === client {
+            desktop.revertOptimisticApprovalDismissal(effect: effect, digest: digest, all: isAll)
+            desktop.setSending(false, error: error.localizedDescription)
+          }
+        }
+      }
+      return
+    }
     pending = id
     desktop.setSending(true)
+    if action == "desktop-compact" {
+      desktop.say(values["turn"] == nil ? "Saving checkpoint…" : "Requesting compaction…")
+    }
+    if action == "desktop-wake-now" { desktop.say("Waking…") }
     Task {
       defer { pending = nil; updateControls() }
       do {
@@ -3197,26 +3963,146 @@ extension Companion {
     }
   }
 
+  /// `/model-access`: which models may get the project's code. The person allows the ones that wait, or takes a yes back.
+  private func showsModelAccess(_ client: Runtime) async {
+    guard let epoch = current["epoch"] as? String else { return }
+    do {
+      let reply = try await client.request("desktop-model-access", ["epoch": epoch])
+      switch SecurityDialogs.modelAccess(reply).pick() {
+      case SecurityDialogs.allow: _ = await allowsModels(client)
+      case SecurityDialogs.takeBack:
+        let done = try await client.request("desktop-model-access", ["epoch": epoch, "remove": true])
+        desktop?.say((done["status"] as? String ?? "").replacingOccurrences(of: "\n", with: " · "))
+      default: return
+      }
+    } catch { desktop?.say(error.localizedDescription) }
+  }
+
+  /// Ask whether the companies behind this session's models may get the project's code. True once they may.
+  private func allowsModels(_ client: Runtime) async -> Bool {
+    guard let epoch = current["epoch"] as? String,
+      let reply = try? await client.request("desktop-model-access", ["epoch": epoch]),
+      let asked = reply["question"] as? Object else { return false }
+    guard let question = SecurityDialogs.Question(asked, yes: "Allow for this project") else {
+      desktop?.say("Every model here may get this project's code")
+      return true
+    }
+    guard question.isAllowed() else { return false }
+    do { _ = try await client.request("desktop-model-access", ["epoch": epoch, "allow": question.shown]) }
+    catch { desktop?.say(error.localizedDescription); return false }
+    desktop?.say("Allowed for this project")
+    return true
+  }
+
+  /// `/security`: who may get the project's text, and `/sites`: what its commands may reach. Without WORDS it
+  /// shows the state, and the presets of `/security`.
+  private func changesSecurity(_ client: Runtime, _ action: String, _ words: String) async {
+    guard let epoch = current["epoch"] as? String else { return }
+    do {
+      let args: Object = words.isEmpty ? ["epoch": epoch] : ["epoch": epoch, "words": words]
+      var reply = try await client.request(action, args)
+      if let presets = reply["presets"] as? [Object] {
+        let choice = SecurityDialogs.presets(presets, current: reply["current"] as? String, text: reply["text"] as? String ?? "")
+        guard let chosen = choice.pick(.alertFirstButtonReturn) else { return }
+        return await changesSecurity(client, action, chosen)
+      }
+      if let asked = reply["question"] as? Object {
+        guard let question = SecurityDialogs.Question(asked, yes: "Allow"), question.isAllowed() else { return }
+        reply = try await client.request(action, ["epoch": epoch, "words": words, "allow": question.shown])
+      }
+      SecurityDialogs.answer(reply).runModal()
+      if action == "desktop-box", runtime === client {
+        desktopCursor = nil
+        await refresh(client)
+      }
+    } catch { desktop?.say(error.localizedDescription) }
+  }
+
+  /// `/leak`: who got what from every project. The next steps are buttons, and one that lets more happen asks first.
+  private func showsLeak(_ client: Runtime, _ words: String) async {
+    guard let epoch = current["epoch"] as? String else { return }
+    var next: String? = words
+    while let words = next {
+      next = nil
+      do {
+        let args: Object = words.isEmpty ? ["epoch": epoch] : ["epoch": epoch, "words": words]
+        var reply = try await client.request("desktop-leak", args)
+        if let asked = reply["question"] as? Object {
+          guard let question = SecurityDialogs.Question(asked, yes: "Do it"), question.isAllowed() else { return }
+          reply = try await client.request("desktop-leak", ["epoch": epoch, "words": words, "allow": question.shown])
+        }
+        next = SecurityDialogs.leak(reply).pick()
+      } catch { desktop?.say(error.localizedDescription) }
+    }
+  }
+
+  /// The goal field owns this submission. A composer draft in the same thread
+  /// must survive both an accepted goal and a refused one.
+  private func runResearch(_ goal: String, revision: Int, sample: ResearchSampleChoice?) async throws {
+    guard let desktop, let client = runtime, client.destination.codingThread,
+          let epoch = current["epoch"] as? String,
+          binding["status"] as? String == "unbound" else { throw Refusal("thread_unavailable") }
+    guard pending == nil, mic.phase == .idle, !contextOpen else { throw Refusal("thread_busy") }
+    guard !desktop.needsAccount else { throw Refusal("sign_in_required") }
+    let scope = String(revision) + (sample.map { "/" + $0.fingerprint } ?? "")
+    let attempt = DraftAttempt(text: goal, thread: client.destination.run, epoch: epoch,
+                               route: "research", expected: scope)
+    if researchAttempt?.fingerprint != attempt.fingerprint { researchAttempt = attempt }
+    guard let pendingID = researchAttempt?.operation else { throw Refusal("thread_changed") }
+    let id = pendingID.lowercased().replacingOccurrences(of: "-", with: "")
+    pending = pendingID
+    updateControls()
+    defer {
+      if pending == pendingID { pending = nil }
+      updateControls()
+    }
+    var request: Object = [
+      "epoch": epoch, "text": goal, "research_revision": revision, "operation": id,
+    ]
+    if let sample { request["research_sample"] = sample.request }
+    let result = try await client.request("desktop-send", request)
+    guard runtime === client, current["epoch"] as? String == epoch else { throw Refusal("thread_changed") }
+    guard result["seq"] is Int, result["operation"] as? String == id, result["recipient"] as? String == "core"
+    else { throw Refusal("delivery_unconfirmed") }
+    researchAttempt = nil
+    desktopCursor = nil
+    await refresh(client)
+  }
+
   private func sendDesktop(_ text: String, manager: Bool, side: String? = nil) {
-    guard let desktop, pending == nil, mic.phase == .idle, !contextOpen else { return }
+    guard let desktop, pending == nil, mic.phase == .idle, !contextOpen, !desktop.needsAccount,
+          desktop.link != .opening else { return }
     if runtime == nil {
       guard side == nil else { return }
       startConversation(.send(text), manager: manager)
       return
     }
-    guard let client = runtime, let epoch = current["epoch"] as? String else {
+    guard desktop.link == .live, let client = runtime, let epoch = current["epoch"] as? String else {
       desktop.setSending(false, error: "Connecting…")
       return
     }
-    guard manager || (client.destination.run.hasPrefix("code-") && binding["status"] as? String == "unbound")
+    guard manager || (client.destination.codingThread && binding["status"] as? String == "unbound")
     else { desktop.setSending(false, error: "Coding thread unavailable"); return }
     let attempt = DraftAttempt(text: text, thread: client.destination.run, epoch: epoch,
                                route: side ?? (manager ? "manager" : "core"), expected: nil)
     if desktopAttempt?.fingerprint != attempt.fingerprint { desktopAttempt = attempt }
-    guard let id = desktopAttempt?.operation else { return }
-    var args: Object = ["epoch": epoch, "operation": id, "text": text]
+    guard var id = desktopAttempt?.operation else { return }
+    if side == nil && !manager {
+      do { id = try draftKeeper.reserveCore(text, in: client.destination, proposed: id) }
+      catch {
+        desktop.setSending(false, error: "Draft changed or unavailable · message held")
+        return
+      }
+    }
+    let attachments = !manager && side == nil ? desktop.outgoingFiles : []
+    let question = attachments.isEmpty ? text : desktop.input.stringValue
+    guard (question + DraftAttachment.body(attachments)).utf8.elementsEqual(text.utf8) else {
+      desktop.setSending(false, error: "Attachments changed · message held")
+      return
+    }
+    var args: Object = ["epoch": epoch, "operation": id, "text": question]
     if manager && managesAgents { args["team_revision"] = teamRevision }
-    let native = client.destination.run.hasPrefix("code-") && binding["status"] as? String == "unbound"
+    let native = client.destination.codingThread && binding["status"] as? String == "unbound"
     if side != nil, !native { return }
     let action = side.map { $0 == "manager" ? "desktop-manager" : "desktop-agent-send" }
       ?? (native ? (manager ? "desktop-manager" : "desktop-send") : "manager-send")
@@ -3235,6 +4121,15 @@ extension Companion {
         updateControls()
       }
       do {
+        if !attachments.isEmpty {
+          guard action == "desktop-send", let operation = args["operation"] as? String else {
+            throw Refusal("invalid_attachments")
+          }
+          args["attachment_sha256"] = try await DraftAttachment.stage(attachments, client: client,
+                                                                      operation: operation, epoch: epoch)
+          guard runtime === client, current["epoch"] as? String == epoch, pending == id,
+                desktop.outgoingDraft.utf8.elementsEqual(text.utf8) else { throw Refusal("draft_changed") }
+        }
         let result = try await client.request(action, args)
         guard runtime === client else { return }
         var response: String?
@@ -3262,7 +4157,7 @@ extension Companion {
         }
         desktopAttempt = nil
         if let side { desktop.settleSide(side, text: text, .taken(nil)) }
-        else { desktop.accepted(text, response: response) }
+        else { desktop.accepted(text, response: response, starts: native) }
         draftSent(text, in: client.destination)
         if manager || side == "manager", let recipient = result["recipient"] as? String,
            ["side", "visualizer"].contains(recipient) {
@@ -3271,30 +4166,40 @@ extension Companion {
         await refresh(client)
       } catch {
         guard runtime === client else { return }
+        if (error as? Refusal)?.code == "core_sign_in_required" { desktop.readModels() }
+        if (error as? Refusal)?.code == "model_access_required", await allowsModels(client) {
+          // After this request has given `pending` back.
+          Task { if runtime === client { sendDesktop(text, manager: manager, side: side) } }
+          return
+        }
         if let side { desktop.settleSide(side, text: text, SendOutcome(error)) }
         else { desktop.setSending(false, error: error.localizedDescription) }
+        if (error as? Refusal)?.code == "local_unavailable" { await refresh(client) }
       }
     }
   }
 
   /// What a new thread is started for: its first message, or a setting chosen before that message.
   private enum ThreadStart {
-    case send(String), choose(String)
+    case send(String), choose(ThreadSetting)
 
     /// A message is sent only as it was submitted; a draft may be edited while a setting is chosen.
-    func keeps(_ draft: String) -> Bool {
-      if case .send(let message) = self { return message == draft }
+    @MainActor func keeps(_ view: Desktop) -> Bool {
+      if case .send(let message) = self { return message.utf8.elementsEqual(view.outgoingDraft.utf8) }
+      let draft = view.input.stringValue
+      if case .choose(.goal(_, let original)) = self { return original == draft }
       return true
     }
 
     var unfinished: String {
       if case .send = self { return "Message unsent · draft kept" }
+      if case .choose(.goal) = self { return "Goal unsaved · draft kept" }
       return "Settings unavailable · draft kept"
     }
   }
 
   private func startConversation(_ start: ThreadStart, manager: Bool) {
-    guard let desktop, runtime == nil, pending == nil else { return }
+    guard let desktop, runtime == nil, pending == nil, !desktop.needsAccount else { return }
     guard pill.draft.stringValue.isEmpty else {
       desktop.setSending(false, error: "Pill draft open · message kept")
       return
@@ -3302,7 +4207,7 @@ extension Companion {
     do {
       let project: Destination
       #if SYNTH_NOTEBOOK
-        if let workspace = activeNotebookWorkspace {
+        if let workspace = projectFolder {
           var isDir = ObjCBool(false)
           guard FileManager.default.fileExists(atPath: workspace, isDirectory: &isDir), isDir.boolValue else {
             throw Refusal("workspace_unavailable")
@@ -3325,7 +4230,7 @@ extension Companion {
         project = try Setup.conversation()
       #endif
       let startup = try project.launch()
-      startup.arguments = Array((startup.arguments ?? []).dropLast(2)) + ["start"]
+      startup.arguments = project.sessionArguments(startup.arguments ?? []) + ["start"]
       startup.standardInput = FileHandle.nullDevice
       startup.standardOutput = FileHandle.nullDevice
       pending = project.run
@@ -3333,41 +4238,45 @@ extension Companion {
       case .send(let message): desktop.presentSubmission(message)
       case .choose: desktop.setStarting()
       }
-      startup.terminationHandler = { [weak self] process in
-        Task { @MainActor in
-          guard let self, self.pending == project.run, let view = self.desktop else { return }
-          self.pending = nil
-          view.setSending(false)
-          guard process.terminationStatus == 0, self.runtime == nil,
-            start.keeps(view.input.stringValue), view.toManager == manager else {
-            view.setSending(false, error: "Could not start thread · draft kept")
-            return
-          }
-          self.connect(project, inApp: true)
-          guard let client = self.runtime, client.destination == project else { return }
-          if case .send(let message) = start { self.sessionNames[project] = self.threadTitle(message) }
-          self.syncWorkspace()
-          view.moveInitialDraft(toManager: manager)
-          if case .send(let message) = start { view.presentSubmission(message) }
-          // Wait for the owner snapshot. Never replay into a changed thread or role.
-          for _ in 0..<80 {
-            guard self.runtime === client else { return }
-            if self.desktopCursor != nil || !view.visible { break }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-          }
+      let finish: @MainActor @Sendable (Process) async -> Void = { [weak self] process in
+        guard let self, self.pending == project.run, let view = self.desktop else { return }
+        self.pending = nil
+        view.setSending(false)
+        guard process.terminationStatus == 0, self.runtime == nil,
+          start.keeps(view), view.toManager == manager else {
+          view.setSending(false, error: "Could not start thread · draft kept")
+          view.readModels()  // The accounts may be the cause.
+          return
+        }
+        view.keepModel(for: project)
+        self.connect(project, inApp: true)
+        guard let client = self.runtime, client.destination == project else { return }
+        if case .send(let message) = start { self.sessionNames[project] = self.threadTitle(message) }
+        self.syncWorkspace()
+        view.moveInitialDraft(toManager: manager)
+        if case .send(let message) = start { view.presentSubmission(message) }
+        // Wait for the owner snapshot. Never replay into a changed thread or role.
+        for _ in 0..<80 {
           guard self.runtime === client else { return }
-          guard self.desktopCursor != nil, view.visible, start.keeps(view.input.stringValue),
-            view.toManager == manager, self.pending == nil, self.mic.phase == .idle,
-            !self.contextOpen else {
-            view.setSending(false, error: start.unfinished)
-            return
-          }
-          switch start {
-          case .send(let message): self.sendDesktop(message, manager: manager)
-          case .choose(let field): view.openSettings(field)
-          }
+          if self.desktopCursor != nil || !view.visible { break }
+          try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard self.runtime === client else { return }
+        guard self.desktopCursor != nil, view.visible, start.keeps(view),
+          view.toManager == manager, self.pending == nil, self.mic.phase == .idle,
+          !self.contextOpen else {
+          view.setSending(false, error: start.unfinished)
+          return
+        }
+        switch start {
+        case .send(let message): self.sendDesktop(message, manager: manager)
+        case .choose(.open(let field)): view.openSettings(field)
+        case .choose(.pick(let setting)): view.choose(setting)
+        case .choose(.goal(let words, let draft)):
+          view.pinGoal(words, draft: draft)
         }
       }
+      startup.terminationHandler = { process in Task { await finish(process) } }
       try startup.run()
     } catch {
       pending = nil
@@ -3464,7 +4373,7 @@ extension Companion {
         notebookHost?.desktopDidChooseRoute(project)
       #endif
       let startup = try project.launch()
-      startup.arguments = Array((startup.arguments ?? []).dropLast(2)) + ["start"]
+      startup.arguments = project.sessionArguments(startup.arguments ?? []) + ["start"]
       startup.standardInput = FileHandle.nullDevice
       startup.standardOutput = FileHandle.nullDevice
       startup.terminationHandler = { [weak self] process in
@@ -3482,6 +4391,99 @@ extension Companion {
   }
 
   #if SYNTH_NOTEBOOK
+    /// Asks the journals when the person pauses. The threads of the list are found at once, without them.
+    private func findThreads(_ words: String) {
+      threadSearch?.cancel()
+      guard !words.isEmpty else { return }
+      threadSearch = Task { [weak self] in
+        do { try await Task.sleep(for: .milliseconds(200)) } catch { return }  // Other words came.
+        guard let self else { return }
+        let found = await recordedThreads.find(words)
+        guard !Task.isCancelled else { return }
+        let items = found.threads.map { Desktop.Item(title: self.sessionLabel($0.destination), destination: $0.destination, lastEvent: $0.at) }
+        notebookHost?.showFound(items, rest: found.rest, for: words)
+      }
+    }
+
+    private func bindEvidence(_ evidence: NotebookEvidenceInspector, desktop: Desktop) {
+      desktop.readThreadOpening = { [weak self] route in self?.recordedThreads.opening(of: route) }
+      desktop.evidenceUpdated = { [weak self, weak evidence] destination, sources, estimates in
+        guard let self else { return }
+        evidence?.receive(destination, sources, account: draftKeeper.account, reported: estimates)
+      }
+      desktop.onBuildExplorer = { [weak self, weak evidence] destination, source in
+        guard let self, self.runtime?.destination == destination, self.draftKeeper.account == evidence?.profile else { return }
+        evidence?.explore(source, in: destination)
+      }
+      draftKeeper.onAccountChange = { [weak desktop] in
+        desktop?.leaveInlineViews()
+        desktop?.publishEvidence()
+      }
+      desktop.onEvidenceStatus = { [weak evidence] in evidence?.replyStatus = $0 }
+      evidence.readInbox = { [weak self, weak evidence] routes in
+        guard let self, let evidence, let first = routes.first, routes.count <= ThreadWatch.most,
+              DraftKeeper.isAllowed, draftKeeper.account == evidence.profile,
+              routes.allSatisfy({ $0.port == nil && evidence.isKnownThread?($0) == true }) else {
+          throw EvidenceError.unavailable
+        }
+        let account = draftKeeper.account
+        let reply = try await readThreads(first, ThreadWatch.action, [
+          "threads": routes.map(EvidenceInbox.location), "comparisons": true
+        ])
+        guard DraftKeeper.isAllowed, draftKeeper.account == account, evidence.profile == account else {
+          throw EvidenceError.unavailable
+        }
+        return try EvidenceInbox.pages(reply, for: routes)
+      }
+      evidence.available = { [weak self, weak evidence] destination in
+        guard let self, !windowOffline, DraftKeeper.isAllowed, draftKeeper.account == evidence?.profile,
+              evidence?.access.current.preparesComparison == true
+        else { return false }
+        return runtime?.destination == destination && binding["status"] as? String == "unbound"
+          && pending == nil && mic.phase == .idle && !contextOpen && self.desktop?.link == .live
+          && self.desktop?.needsAccount == false && !coreApproval && decisionCount == 0
+      }
+      evidence.read = { [weak self] destination, source in
+        guard let self, let client = runtime, client.destination == destination,
+              let epoch = current["epoch"] as? String, binding["status"] as? String == "unbound"
+        else { throw EvidenceError.unavailable }
+        let reply = try await client.request("desktop-comparison-pairs", [
+          "epoch": epoch, "seq": source.sequence, "job": source.job, "stdout_sha256": source.digest
+        ])
+        guard runtime === client, current["epoch"] as? String == epoch,
+              reply["job"] as? String == source.job, reply["stdout_sha256"] as? String == source.digest
+        else { throw EvidenceError.changed }
+        guard reply["state"] as? String == "available", let raw = reply["points"] as? [Object],
+              raw.count == source.count else { throw EvidenceError.unavailable }
+        let bytes = try JSONSerialization.data(withJSONObject: raw)
+        let verified = try await Task.detached(priority: .userInitiated) {
+          let points = try JSONDecoder().decode([EvidenceSample.Row].self, from: bytes)
+          return try EvidenceSample(source: source, rows: points)
+        }.value
+        guard runtime === client, current["epoch"] as? String == epoch else { throw EvidenceError.changed }
+        return verified
+      }
+      evidence.send = { [weak self, weak evidence] destination, request in
+        guard let self, evidence?.available?(destination) == true, let client = runtime,
+              let epoch = current["epoch"] as? String else { throw EvidenceError.offline }
+        pending = request.operation
+        updateControls()
+        defer {
+          if pending == request.operation { pending = nil }
+          updateControls()
+        }
+        let receipt = try await client.request("desktop-send", [
+          "epoch": epoch, "operation": request.operation, "text": request.body
+        ])
+        if runtime === client, current["epoch"] as? String == epoch {
+          desktopCursor = nil
+          await refresh(client)
+        }
+        return receipt
+      }
+      desktop.publishEvidence()
+    }
+
     private func attachUnifiedNotebookHost(to view: Desktop) {
       view.setAccountlessOffline(unifiedLaunchPolicy.accountlessOrOffline)
       guard notebookHost == nil else { return }
@@ -3492,14 +4494,32 @@ extension Companion {
           service: notebookService ?? NotebookService(),
           policy: unifiedLaunchPolicy
         )
+        host.draftSnapshot = { [weak self] in self?.draftKeeper.recovery }
+        bindEvidence(host.evidence, desktop: view)
+        host.controller.canBindWorkspace = { [weak self] folder in
+          guard let self, folder.hasPrefix("/") else { return false }
+          if let attached = self.runtime?.destination,
+             ChautauquaLoader.canonical(attached.workspace) == ChautauquaLoader.canonical(folder) { return true }
+          guard self.pending == nil, self.mic.phase == .idle, !self.contextOpen else { return false }
+          // Park the current draft and leave its run alive. The normal terminal
+          // confirmation may keep the old project open instead.
+          if self.runtime != nil { self.detach() }
+          return self.runtime == nil
+        }
         host.onWorkspaceSelectedFromNotebook = { [weak self] workingDirectory, _, _ in
           guard let self else { return }
           self.activeNotebookWorkspace = workingDirectory
           self.desktop?.setActiveNotebookWorkspace(workingDirectory)
+          self.syncWorkspace()
+          self.recordedThreads.projectChanged()
         }
         host.onSelectCodingRoute = { [weak self] route in
           self?.desktop?.onChoose(route)
         }
+        host.onOlderThreads = { [weak self] in
+          Task { await self?.recordedThreads.loadOlder() }
+        }
+        host.onFindThreads = { [weak self] in self?.findThreads($0) }
         host.onNewCodingThread = { [weak self] workingDirectory in
           guard let self else { return }
           if let workingDirectory {
@@ -3517,6 +4537,33 @@ extension Companion {
         host.onOpenSavedSessions = { [weak host] in
           if let controller = host?.controller { NotebookSavedSessions.choose(controller: controller) }
         }
+        host.computeRequest = { [weak self] route in
+          guard let self, let client = self.runtime, client.destination == route,
+                let epoch = self.current["epoch"] as? String, self.binding["status"] as? String == "unbound"
+          else { return nil }
+          let profile = self.draftKeeper.account
+          return { [weak self, weak client] payload in
+            guard let self, let client, self.runtime === client, self.draftKeeper.account == profile,
+                  self.current["epoch"] as? String == epoch, self.binding["status"] as? String == "unbound",
+                  self.desktop?.link == .live, self.desktop?.openThread == route,
+                  self.desktop?.computeAvailable == true, !self.windowOffline else { throw Refusal("thread_changed") }
+            let operation = str(payload, "operation")
+            if operation == "launch" || operation == "propose" {
+              guard self.desktop?.needsAccount == false, self.pending == nil, self.mic.phase == .idle,
+                    !self.contextOpen, !self.coreApproval, self.decisionCount == 0 else {
+                throw Refusal("review_unavailable")
+              }
+            }
+            var input = payload
+            input["epoch"] = epoch
+            let reply = try await client.request("desktop-compute", input)
+            guard self.runtime === client, self.draftKeeper.account == profile,
+                  self.current["epoch"] as? String == epoch, self.binding["status"] as? String == "unbound",
+                  self.desktop?.openThread == route else { throw Refusal("thread_changed") }
+            if operation == "propose" { self.desktopCursor = nil }
+            return reply
+          }
+        }
         host.onRunRPC = { [weak self] action, arguments in
           guard let self, let client = self.runtime else { throw Refusal("notebook_run_unattached") }
           let reply = try await client.request(action, arguments)
@@ -3524,12 +4571,53 @@ extension Companion {
           return reply
         }
         notebookHost = host
-        host.start(initialRoute: runtime?.destination ?? Setup.saved.first, connected: runtime != nil)
+        let windows = NotebookWindows(host: host, drafts: draftKeeper)
+        notebookWindows = windows
+        windows.restoreRoute = { [weak self] route in
+          guard let self, self.runtime == nil, self.routes.contains(route) else { return }
+          self.desktop?.onChoose(route)
+        }
+        draftKeeper.onSaved = { [weak self] in self?.checkpointWindow() }
+        let bound = host.controller.onProjectBound
+        host.controller.onProjectBound = { [weak self] in
+          bound?()
+          DispatchQueue.main.async { [weak self] in self?.checkpointWindow() }
+        }
+        if !windows.beginRestore(arguments: CommandLine.arguments, offline: windowOffline) {
+          host.start(initialRoute: runtime?.destination ?? Setup.saved.first, connected: runtime != nil)
+        }
+        checkpointWindow()
       }
+    }
+
+    private var windowOffline: Bool {
+      CommandLine.arguments.contains("--offline") || ProcessInfo.processInfo.environment["SYNTH_CODE_OFFLINE"] == "1"
+    }
+
+    private func checkpointWindow() {
+      notebookWindows?.update(session: runtime?.destination, attached: current["epoch"] is String, known: routes)
+    }
+
+    private var windowThreads: [String: (String, Destination)] {
+      Dictionary(routes.map { ($0.place, (sessionLabel($0), $0)) }, uniquingKeysWith: { first, _ in first })
     }
 
     @objc private func performNotebookMenu(_ sender: NSMenuItem) {
       guard let code = sender.representedObject as? String else { return }
+      if ["studio-shortcuts", "studio-switch", "studio-window", "studio-restore-windows"].contains(code) {
+        if desktop?.window.isVisible != true { showWorkspace() }
+        guard let window = desktop?.window else { return }
+        guard code != "studio-shortcuts" else { return NotebookApplication.showShortcuts(in: window) }
+        guard let notebookWindows else { desktop?.say("Notebook unavailable"); return }
+        guard draftKeeper.save() else { desktop?.say("Draft not saved"); return }
+        checkpointWindow()
+        switch code {
+        case "studio-switch": notebookWindows.choose(known: windowThreads)
+        case "studio-restore-windows": notebookWindows.recover(known: windowThreads, offline: windowOffline)
+        default: notebookWindows.open(offline: windowOffline)
+        }
+        return
+      }
       if let command = NotebookThreadCommand(code: code) {
         if desktop?.window.isKeyWindow != true { showWorkspace() }
         guard let desktop, desktop.window.isKeyWindow else { return }
@@ -3539,9 +4627,12 @@ extension Companion {
       }
       notebookHost?.performMenuCommand(code)
     }
-
-    func application(_ application: NSApplication, open urls: [URL]) {
-      if let link = NotebookApplication.parsePublicRevision(urls) { NotebookCodingHost.openPublicRelease(link) }
-    }
   #endif
+
+  func application(_ application: NSApplication, open urls: [URL]) {
+    if urls.count == 1, let run = SessionCopy.run(in: urls[0]) { return openLinked(run) }
+    #if SYNTH_NOTEBOOK
+      if let link = NotebookApplication.parsePublicRevision(urls) { NotebookCodingHost.openPublicRelease(link) }
+    #endif
+  }
 }

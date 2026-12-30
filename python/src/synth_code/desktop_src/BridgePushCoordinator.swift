@@ -1,9 +1,65 @@
 import Foundation
 
+extension BridgePushEvent {
+  /// Live data can change without advancing the durable cursor.
+  func forcesThreadRefresh(hasActiveTurns: Bool) -> Bool {
+    kind != .live || !hasActiveTurns
+  }
+}
+
+/// A text fragment asks for a current snapshot. It does not itself supply transcript rows.
+/// Read the first fragment immediately, then share one trailing read among fragments of
+/// that same message. A new message, a progress label or a durable event never waits.
+@MainActor
+final class LiveThreadReads {
+  private struct Message: Equatable {
+    let attachment, turn, stream: String
+  }
+
+  static let interval = Duration.milliseconds(80)
+  private var message: Message?
+  private var next = ContinuousClock.Instant.now
+  private var trailing: Task<Void, Never>?
+
+  func reset() {
+    trailing?.cancel()
+    trailing = nil
+    message = nil
+  }
+
+  func request(_ event: BridgePushEvent, active: Bool, at now: ContinuousClock.Instant = .now,
+               read: @escaping @MainActor () -> Void) {
+    guard active, event.kind == .live, let turn = event.turn, !turn.isEmpty,
+          let stream = event.message, !stream.isEmpty, let offset = event.offset, offset >= 0 else {
+      reset()
+      read()
+      return
+    }
+    let target = Message(attachment: event.attachment, turn: turn, stream: stream)
+    if offset == 0 || target != message || now >= next {
+      reset()
+      message = target
+      next = now + Self.interval
+      read()
+      return
+    }
+    guard trailing == nil else { return }
+    let deadline = next
+    trailing = Task { [weak self] in
+      do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+      guard let self, !Task.isCancelled else { return }
+      trailing = nil
+      next = .now + Self.interval
+      read()
+    }
+  }
+}
+
 /// Main-actor coordinator translating `push.v1` events (`changes`, `live`, `approval.settled`,
 /// `plugins.changed`, `automations.changed`, `portal.changed`, `resync`) into immediate UI refresh / resync actions with cursor tracking.
 @MainActor
 final class BridgePushCoordinator {
+  let threadReads = LiveThreadReads()
   private(set) var tracker = BridgeCursorTracker(cursor: 0)
   private(set) var isConnected = false
   private(set) var pendingResyncAck = false
@@ -14,10 +70,8 @@ final class BridgePushCoordinator {
   private(set) var lastPortalEvent: Object?
   private(set) var lastAutomationProjection: AutomationDrawerProjection?
 
-  var onRefreshNeeded: (() -> Void)?
+  var onRefreshNeeded: ((BridgePushEvent) -> Void)?
   var onResyncNeeded: ((String) -> Void)?
-  var onLiveChunk: ((BridgePushEvent) -> Void)?
-  var onApprovalSettled: ((BridgePushEvent) -> Void)?
   var onPluginsChanged: ((Object) -> Void)?
   var onAutomationsChanged: ((AutomationDrawerProjection) -> Void)?
   var onPortalChanged: ((Object) -> Void)?
@@ -41,10 +95,12 @@ final class BridgePushCoordinator {
   }
 
   func markDisconnected() {
+    threadReads.reset()
     isConnected = false
   }
 
   func reset(cursor: Int = 0) {
+    threadReads.reset()
     tracker.reset(cursor: cursor)
     pendingResyncAck = false
     lastLiveText = nil
@@ -71,12 +127,11 @@ final class BridgePushCoordinator {
     case .live:
       guard tracker.canApplyLive else { return }
       if let text = event.text { lastLiveText = text }
-      onLiveChunk?(event)
-      onRefreshNeeded?()
+      onRefreshNeeded?(event)
 
     case .changes:
       guard let after = event.after, let through = event.through else {
-        onRefreshNeeded?()
+        onRefreshNeeded?(event)
         return
       }
       switch tracker.evaluateChanges(after: after, through: through) {
@@ -94,7 +149,7 @@ final class BridgePushCoordinator {
           lastPortalEvent = portalPayload
           onPortalChanged?(portalPayload)
         }
-        onRefreshNeeded?()
+        onRefreshNeeded?(event)
       case .ignoreDuplicate:
         break
       case .resyncRequired(let reason):
@@ -111,8 +166,7 @@ final class BridgePushCoordinator {
       }
       switch action {
       case .apply:
-        onApprovalSettled?(event)
-        onRefreshNeeded?()
+        onRefreshNeeded?(event)
       case .ignoreDuplicate:
         break
       case .resyncRequired(let reason):

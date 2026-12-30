@@ -88,7 +88,8 @@ def _paragraph(mark: Mark, pins: Sequence[EvidencePin], keys: Mapping[_File, str
 
 
 def _cite(pins: Iterable[EvidencePin], keys: Mapping[_File, str]) -> str:
-    return rf"\cite{{{','.join(dict.fromkeys(keys[pin.source_path, pin.source_digest] for pin in pins))}}}"
+    citations = ",".join(dict.fromkeys(keys[pin.source_path, pin.source_digest] for pin in pins))
+    return rf"\cite{{{citations}}}" if citations else ""
 
 
 def _reference(pin: EvidencePin, key: str) -> str:
@@ -114,6 +115,7 @@ _ALIGN = {CellStyle.TEXT: "l", CellStyle.NUMBER: "r", CellStyle.CODE: "l"}
 
 
 def _table(table: Table, cite: str) -> str:
+    suffix = "~" + cite if cite else ""
     align = [_ALIGN[style] for _, style in table.columns]
     if table.name == "proofs":
         align = [rf">{{\raggedright\arraybackslash}}p{{{width}\textwidth}}" for width in ("0.36", "0.27", "0.27")]
@@ -124,7 +126,7 @@ def _table(table: Table, cite: str) -> str:
     ]
     return "\n".join([
         r"\begin{table}[ht]", r"\centering\small",
-        rf"\caption{{{_inline(table.caption).removesuffix('.')}~{cite}.}}\label{{tab:{table.name}}}",
+        rf"\caption{{{_inline(table.caption).removesuffix('.')}{suffix}.}}\label{{tab:{table.name}}}",
         rf"\begin{{tabular}}{{@{{}}{''.join(align)}@{{}}}}", r"\toprule",
         " & ".join(_inline(title) for title, _ in table.columns) + r" \\", r"\midrule",
         *(f"{row} " + r"\\" for row in cells), r"\bottomrule", r"\end{tabular}", r"\end{table}",
@@ -134,13 +136,14 @@ def _table(table: Table, cite: str) -> str:
 def _places(pins: Sequence[EvidencePin], keys: Mapping[_File, str]) -> list[str]:
     """Where a reader finds each number, one line for each place."""
     places = dict.fromkeys(
-        (*place.split(": ", 1), keys[pin.source_path, pin.source_digest])
+        (number if separator else "", location if separator else place, keys[pin.source_path, pin.source_digest])
         for pin in pins if pin.locator != NO_NUMBER for place in pin.locator.split("; ")
+        for number, separator, location in [place.partition(": ")]
     )
     if not places:
         return []
     if len(places) <= _FEW_PLACES:
-        listed = "; ".join(rf"{_inline(number)}, {_inline(place)} \cite{{{key}}}" for number, place, key in places)
+        listed = "; ".join(rf"{_inline(number) + ', ' if number else ''}{_inline(place)} \cite{{{key}}}" for number, place, key in places)
         return [rf"Where each number was read: {listed}."]
     return [
         "", r"\appendix", r"\section{Where each number was read}", "",

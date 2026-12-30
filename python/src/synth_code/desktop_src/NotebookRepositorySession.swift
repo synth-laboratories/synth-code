@@ -16,6 +16,7 @@ final class NotebookRepositorySession {
   private var approved = false
   private var selected: NotebookObject = [:]
   private var source = ""
+  private var project = ""
   private var upstream = ""
   private(set) var lastReceipt: NotebookObject?
   private(set) var browser: URL?
@@ -27,9 +28,7 @@ final class NotebookRepositorySession {
 
   func offline(_ request: NotebookObject) async throws -> NotebookObject {
     let service = service
-    return try await Task.detached(priority:.userInitiated) {
-      try service.repository(request)
-    }.value
+    return try await NotebookService.background(request) { try service.repository($0) }
   }
 
   private func same(_ response: NotebookObject) -> Bool {
@@ -50,21 +49,23 @@ final class NotebookRepositorySession {
     approved = false
     selected = [:]
     source = ""
+    project = ""
     upstream = ""
     browser = nil
     lastReceipt = nil
   }
 
-  func select(_ path: String, project: String, digest: String) async throws -> NotebookObject {
+  func select(_ path: String, project: String, folder: String, digest: String) async throws -> NotebookObject {
     guard pair.isEmpty else { throw RepositoryRefusal(code:"transfer_in_progress") }
     resetTransfer()
-    let value = try await offline(["action":"selection","source":path,"project_id":project])
+    let value = try await offline(["action":"selection","source":path,"project_id":project,"project":folder])
     guard let item = value["selection"] as? NotebookObject, let count = item["total"] as? Int,
       count > 0, count <= Wire.archiveLimit, digest == item["archive_sha256"] as? String,
       let parent = value["upstream"] as? String, parent.isEmpty || Wire.match(parent,"rev_[0-9a-f]{32}") else {
       throw RepositoryRefusal(code:"export_changed")
     }
     source = path
+    self.project = folder
     upstream = parent
     selected = item
     return value
@@ -146,7 +147,7 @@ final class NotebookRepositorySession {
 
   // Explicit approval applies only to the target shown to the owner. Retry
   // obtains the next authoritative offset before reading the selected file.
-  func send(_ displayed: NotebookObject, progress: (Int,Int) -> Void) async throws -> NotebookObject {
+  func send(_ displayed: NotebookObject, agreed: String, progress: (Int,Int) -> Void) async throws -> NotebookObject {
     let current = try await check()
     for key in ["publisher","repository","head","slug","name","handle","parent","candidate"] {
       guard let confirmed = displayed[key] as? String, confirmed == current[key] as? String else {
@@ -157,7 +158,8 @@ final class NotebookRepositorySession {
       let total = current["total"] as? Int, var offset = current["received"] as? Int else {
       throw RepositoryRefusal(code:"transfer_unavailable")
     }
-    let local = try await offline(["action":"selection","source":source,"expected":selected])
+    let local = try await offline(["action":"selection","source":source,"expected":selected,
+      "project":project,"agreed":agreed])
     guard let base64 = local["bytes"] as? String, let bytes = Data(base64Encoded:base64),
       bytes.count == total, Wire.hash(bytes) == selected["archive_sha256"] as? String else {
       throw RepositoryRefusal(code:"export_changed")

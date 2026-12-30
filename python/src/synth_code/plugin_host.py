@@ -5,18 +5,10 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from synth_code_plugins._sdk.contracts import JsonObject
-from synth_code_plugins._sdk.discovery import bundled_entries
-from synth_code_plugins._sdk.pack import Pack
-from synth_code_plugins._sdk.schemas import SchemaCatalog
-from synth_code_plugins._sdk.tools import PackLoadError
-from synth_code_plugins._sdk.tools import packs as bundled_packs
-
-from . import downloaded_packs, wire
+from . import downloaded_extensions, wire
 from .answer_clock import AnswerClock
-from .declared_source import DeclaredSource
 from .job_surface import JOB_PACKS, project_job
 from .job_tray import TERMINAL
 from .limits import LIMITS
@@ -51,6 +43,22 @@ from .views import (
 )
 from .views.engine import BADGE_JOIN, STALE_BADGE
 from .views.primitives import Payload, render_content
+
+if TYPE_CHECKING:
+    from synth_code_plugins._sdk.contracts import JsonObject
+    from synth_code_plugins._sdk.pack import Pack
+    from synth_code_plugins._sdk.schemas import SchemaCatalog
+    from synth_code_plugins._sdk.tools import PackLoadError
+
+    from .declared_source import DeclaredSource
+
+
+def bundled_packs(*, include: Collection[str], failed: list[PackLoadError]) -> dict[str, Pack]:
+    """Keep pack loading and its typed failures behind an actual registration."""
+    from synth_code_plugins._sdk.tools import packs
+
+    return packs(include=include, failed=failed)
+
 
 _STALE_LEAD = STALE_BADGE + BADGE_JOIN
 
@@ -323,18 +331,16 @@ class SurfaceHost:
         self.receipt_pins_evicted = 0
         self.sources_refused = 0
         self.last_refused: SourceRefused | None = None
-        self._unloaded = (
-            {entry.name for entry in bundled_entries("synth_code.bundled_packs")} | set(downloaded_packs.installed())
-            if packs is None else set()
-        )
+        # Keep the startup inventory bound. Only the first source needs the SDK,
+        # its reviewed download catalog and distribution entry points.
+        self._downloaded = downloaded_extensions.names("pack") if packs is None else ()
+        self._unloaded: set[str] | None = None if packs is None else set()
         self.packs: dict[str, Pack] = {}
         for pack in packs or ():
             if len(self.packs) < _MAX_PACKS:
                 self.packs[pack.manifest.id] = pack
                 continue
-            self.failures.append(
-                PackLoadError(pack.manifest.id, "plugin_host", f"plugin_host_packs_max: host loads at most {_MAX_PACKS} packs")
-            )
+            self._pack_limit_failure(pack.manifest.id)
         self._renderers = {
             view.id: self._render(pack, view.id)
             for pack in self.packs.values()
@@ -472,12 +478,31 @@ class SurfaceHost:
             self.receipt_pins_evicted += 1
         self.generation += 1
 
+    def _pack_limit_failure(self, plugin: str) -> None:
+        from synth_code_plugins._sdk.tools import PackLoadError
+
+        self.failures.append(
+            PackLoadError(plugin, "plugin_host", f"plugin_host_packs_max: host loads at most {_MAX_PACKS} packs")
+        )
+
     def registration(self, payload: dict[str, Any]) -> Source | SourceRefused | None:
         """None: not a source this host renders. SourceRefused: at the source cap with nothing evictable."""
         identity = _identity(payload["source"])
         plugin = _identity(payload["plugin"])
+        if self._unloaded is None:
+            from synth_code_plugins._sdk.discovery import bundled_entries
+
+            catalog = {entry.name for entry in bundled_entries("synth_code.bundled_packs")}
+            if self._downloaded:
+                from .downloaded_packs import CATALOG
+
+                catalog.update(name for name in self._downloaded if name in CATALOG)
+            self._unloaded = catalog
         if plugin in self._unloaded:
             self._unloaded.remove(plugin)
+            if len(self.packs) >= _MAX_PACKS:
+                self._pack_limit_failure(plugin)
+                return self._declare(identity, payload)
             loaded = bundled_packs(include={plugin}, failed=self.failures)
             self.packs.update(loaded)
             for pack in loaded.values():
@@ -515,6 +540,8 @@ class SurfaceHost:
                 self.last_refused = SourceRefused(identity)
                 return self.last_refused
             del self.sources[evict]
+        from synth_code_plugins._sdk.schemas import SchemaCatalog
+
         source = Source(
             pack,
             SchemaCatalog(pack.manifest.id, pack.schemas),
@@ -530,6 +557,8 @@ class SurfaceHost:
         """Keep a registered source no pack renders, by its declared views; ``None`` stays "not a pack source"."""
         if identity in self.declared:
             return None
+        from .declared_source import DeclaredSource
+
         declared = DeclaredSource.from_registration(payload)
         if declared is None:
             return None

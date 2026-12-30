@@ -7,11 +7,16 @@
 //! journal. Nothing here redispatches a settled effect: a resumed turn re-reads
 //! every settled call output from `turn_step_calls`.
 
-use std::{future::Future, pin::Pin};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::value::RawValue;
+use tokio::sync::watch;
 
 use crate::{
     adapter_stream::AdapterStream,
@@ -21,7 +26,7 @@ use crate::{
     step_receipt::StepsTurnReceipt,
     step_wake::StepTurnWaker,
     tool_registry::ToolRegistry,
-    turn_actor::JobPhase,
+    turn_actor::{JobPhase, TurnMsg},
     turn_steps::CallState,
     worker::AdapterOutcome,
 };
@@ -138,7 +143,7 @@ pub(crate) struct StepResume<T> {
 
 /// Where a resume stopped.
 #[derive(Debug)]
-#[expect(dead_code, reason = "payloads are read by tests; the waker only logs failures")]
+#[cfg_attr(not(test), expect(dead_code, reason = "payloads are read by tests; the waker only logs failures"))]
 pub(crate) enum StepResumed {
     /// The job was not parked (a duplicate wake, or already settled): no-op.
     NotParked,
@@ -203,8 +208,9 @@ async fn settle_resume_failed<J: StepJournal>(journal: &J, run: &str, turn: &str
 }
 
 /// Continue a parked stepped turn. The `awaiting_approval → running` move is a
-/// compare-and-set, so two wakes never drive the same turn; the rebuild runs
-/// before it, so a rebuild failure leaves the turn parked.
+/// compare-and-set. Claim, first start and rebuild share a transaction, so a
+/// rebuild failure leaves the turn parked without a partial start.
+#[cfg(test)]
 pub(crate) async fn resume_step_turn<J: StepJournal, T: StepTransport>(
     journal: &J,
     resume: &StepResume<T>,
@@ -212,14 +218,44 @@ pub(crate) async fn resume_step_turn<J: StepJournal, T: StepTransport>(
     turn: &str,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<StepResumed> {
+    resume_step_turn_with_controls(journal, resume, run, turn, cancelled, None).await
+}
+
+/// Continue a parked stepped turn while observing turn/run control commits (`Command::Cancel`,
+/// `Command::End { cancel: true }`, `Command::Close { cancel: true }`) and wiring each step's
+/// [`crate::step_transport::StepCancel`] handle.
+pub(crate) async fn resume_step_turn_with_controls<J: StepJournal, T: StepTransport>(
+    journal: &J,
+    resume: &StepResume<T>,
+    run: &str,
+    turn: &str,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    mut controls: Option<watch::Receiver<TurnMsg>>,
+) -> Result<StepResumed> {
     let owned = loop {
+        if cancelled() {
+            return Ok(StepResumed::NotParked);
+        }
         match claim_resume(journal, resume.rebuild, run, turn).await? {
             ResumeClaim::NotParked => return Ok(StepResumed::NotParked),
-            ResumeClaim::AtCapacity => tokio::time::sleep(RESUME_CAPACITY_POLL).await,
+            ResumeClaim::AtCapacity => {
+                if let Some(rx) = controls.as_mut() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(RESUME_CAPACITY_POLL) => {}
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                controls = None;
+                            }
+                        }
+                    }
+                } else {
+                    tokio::time::sleep(RESUME_CAPACITY_POLL).await;
+                }
+            }
             ResumeClaim::Moved(owned) => break owned,
         }
     };
-    match drive_resumed(journal, resume, &owned, run, turn, cancelled).await {
+    match drive_resumed(journal, resume, &owned, run, turn, cancelled, controls).await {
         Ok(resumed) => Ok(resumed),
         Err(error) => {
             // The turn is `running` now: a failed resume settles it with a typed
@@ -242,8 +278,7 @@ enum ResumeClaim {
 }
 
 /// Move a parked turn to `running` if it is still parked and a worker slot is
-/// free, in one transaction; the rebuild runs first, so a rebuild failure
-/// leaves the turn parked.
+/// free. The claim, any first start and the rebuild commit together.
 async fn claim_resume<J: StepJournal>(
     journal: &J,
     rebuild: RebuildStepTurn,
@@ -265,7 +300,8 @@ async fn claim_resume<J: StepJournal>(
                 return Ok(ResumeClaim::NotParked);
             }
             let slot_class = crate::roles::turn_slot_class(&tx, &owned_run, &owned_turn)?;
-            let worker_limit = crate::temper_config::load(&tx)?.limits().worker_limit_for(slot_class);
+            let base_limits = crate::temper_config::load(&tx)?.limits();
+            let worker_limit = crate::capacity::effective_worker_limits(&tx, base_limits)?.worker_limit_for(slot_class);
             let active_workers: u32 = tx.query_row(
                 &format!(
                     "SELECT count(*) FROM jobs WHERE phase IN ({})",
@@ -277,7 +313,6 @@ async fn claim_resume<J: StepJournal>(
             if active_workers >= worker_limit {
                 return Ok(ResumeClaim::AtCapacity);
             }
-            let owned = rebuild(&tx, &owned_run, &owned_turn)?;
             let moved = tx.execute(
                 "UPDATE jobs SET phase=?3 WHERE run=?1 AND id=?2 AND phase=?4",
                 params![
@@ -287,16 +322,40 @@ async fn claim_resume<J: StepJournal>(
                     JobPhase::AwaitingApproval.as_str()
                 ],
             )?;
-            tx.commit()?;
             if moved != 1 {
                 return Ok(ResumeClaim::NotParked);
             }
-            // A turn restart parked before its first step was saved never started
-            // stepped: start it now, as dispatch would have (turn.started, version).
-            if !crate::turn_settlement::started_stepped(db, &owned_run, &owned_turn)? {
-                crate::turn_settlement::step_turn_started(db, &owned_run, &owned_turn)?;
+            // A crash before the first start leaves no pinned role documents.
+            // Record them before rendering even the first recovered request.
+            if crate::turn_settlement::needs_step_start(&tx, &owned_run, &owned_turn)? {
+                // Preserve the rebuild diagnostic before start reads the reservation.
+                tx.query_row(
+                    "SELECT 1 FROM turns WHERE run=? AND id=?",
+                    params![owned_run, owned_turn], |_| Ok(()),
+                ).optional()?.with_context(|| {
+                    format!("step_turn_rebuild_missing_turn: {owned_run}/{owned_turn}")
+                })?;
+                crate::turn_settlement::start_step_in(&tx, &owned_run, &owned_turn)?;
             }
+            let owned = rebuild(&tx, &owned_run, &owned_turn)?;
+            tx.commit()?;
             Ok(ResumeClaim::Moved(owned))
+        })
+        .await
+}
+
+async fn job_is_running<J: StepJournal>(journal: &J, run: &str, turn: &str) -> Result<bool> {
+    let (owned_run, owned_turn) = (run.to_owned(), turn.to_owned());
+    journal
+        .transact(move |db| {
+            let phase: Option<String> = db
+                .query_row(
+                    "SELECT phase FROM jobs WHERE run=?1 AND id=?2",
+                    params![owned_run, owned_turn],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(phase.as_deref().is_none_or(|phase| phase == JobPhase::Running.as_str()))
         })
         .await
 }
@@ -310,16 +369,33 @@ async fn drive_resumed<J: StepJournal, T: StepTransport>(
     run: &str,
     turn: &str,
     cancelled: &(dyn Fn() -> bool + Sync),
+    controls: Option<watch::Receiver<TurnMsg>>,
 ) -> Result<StepResumed> {
     let after = u64::try_from(owned.view().cause).context("step_turn_negative_reservation")?;
     resume.surface.begin(run, turn, after)?;
-    let driven = drive_resumed_steps(journal, resume, owned, run, turn, after, cancelled).await;
+    let driven = Box::pin(drive_resumed_steps(journal, resume, owned, run, turn, after, cancelled, controls)).await;
     let ended = resume.surface.end(run, turn);
-    let resumed = driven?;
-    ended?;
-    Ok(resumed)
+    match driven {
+        Ok(resumed) => {
+            if let Err(error) = ended {
+                eprintln!("step_resume_surface_end_failed: {run}/{turn}: {error:#}");
+            }
+            Ok(resumed)
+        }
+        Err(error) => {
+            if let Err(end_error) = ended {
+                eprintln!("step_resume_surface_end_failed: {run}/{turn}: {end_error:#}");
+            }
+            Err(error)
+        }
+    }
 }
 
+/// Explicit fixed upper bound on re-drive iterations in [`drive_resumed_steps`] when
+/// `park_step_turn` repeatedly returns `StepPark::DriveAgain` instead of parking or settling.
+const DRIVE_RESUMED_STEPS_MAX: usize = engine_core::limits::DRIVE_RESUMED_STEPS_MAX;
+
+#[allow(clippy::too_many_arguments)]
 async fn drive_resumed_steps<J: StepJournal, T: StepTransport>(
     journal: &J,
     resume: &StepResume<T>,
@@ -328,20 +404,54 @@ async fn drive_resumed_steps<J: StepJournal, T: StepTransport>(
     turn: &str,
     after: u64,
     cancelled: &(dyn Fn() -> bool + Sync),
+    mut controls: Option<watch::Receiver<TurnMsg>>,
 ) -> Result<StepResumed> {
+    let cancel_flag = AtomicBool::new(false);
     let mut stream = AdapterStream::default();
     stream.after = after;
-    loop {
+    let mut watching = controls.is_some();
+    for _ in 0..DRIVE_RESUMED_STEPS_MAX {
         let (sink, surface) = crate::step_surface::channel(stream);
         let transport = (resume.transport)(owned, sink)?;
+        let step_cancel = transport.step_cancel();
+        if cancelled() || cancel_flag.load(Ordering::Acquire) || !job_is_running(journal, run, turn).await? {
+            cancel_flag.store(true, Ordering::Release);
+            if let Some(cancel) = &step_cancel {
+                cancel.cancel();
+            }
+        }
         let view = owned.view();
+        let check = || cancelled() || cancel_flag.load(Ordering::Acquire);
         // The transport (and with it the sink) drops when its step ends, which
         // closes the channel and ends forwarding.
         let drive = async {
             let mut transport = transport;
-            drive_cancellable(journal, &resume.registry, &view, &mut transport, cancelled).await
+            drive_cancellable(journal, &resume.registry, &view, &mut transport, &check).await
         };
-        let (outcome, forwarded) = tokio::join!(drive, resume.surface.forward(run, turn, surface));
+        let work = async { tokio::join!(drive, resume.surface.forward(run, turn, surface)) };
+        tokio::pin!(work);
+        let (outcome, forwarded) = loop {
+            tokio::select! {
+                done = &mut work => break done,
+                changed = async {
+                    match controls.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                }, if watching => {
+                    if changed.is_err() {
+                        watching = false;
+                        continue;
+                    }
+                    if !job_is_running(journal, run, turn).await? {
+                        cancel_flag.store(true, Ordering::Release);
+                        if let Some(cancel) = &step_cancel {
+                            cancel.cancel();
+                        }
+                    }
+                }
+            }
+        };
         stream = forwarded?;
         match outcome? {
             StepLoopOutcome::Finished(receipt) => {
@@ -358,6 +468,9 @@ async fn drive_resumed_steps<J: StepJournal, T: StepTransport>(
             }
         }
     }
+    anyhow::bail!(
+        "step_resume_iteration_limit_exceeded: run={run} turn={turn} max={DRIVE_RESUMED_STEPS_MAX}"
+    );
 }
 
 /// Settle a stepped turn the owner cancelled between steps.
@@ -443,11 +556,13 @@ impl ResumeSurface for LiveResumeSurface {
 pub(crate) type AfterResume = Box<dyn Fn() + Send + Sync>;
 
 /// Install the process-wide step waker at node start, resuming woken turns on
-/// `journal` and streaming their steps to the node's live surface.
+/// `journal`, registering each resumed turn with `runs` for live cancellation,
+/// and streaming their steps to the node's live surface.
 pub(crate) fn install_node_waker(
     journal: crate::journal_actor::Journal,
     custody: std::path::PathBuf,
     live: crate::turn_live::LiveRetries,
+    runs: crate::run_supervisor::RunSupervisors,
     after_resume: AfterResume,
 ) -> Result<()> {
     let after_resume = std::sync::Arc::new(after_resume);
@@ -466,20 +581,34 @@ pub(crate) fn install_node_waker(
                 sink,
             )
             .with_provider(view.provider)
-            .with_dispatch_journal(dispatch_journal.clone(), view.run.to_owned()))
+            .with_dispatch_journal(dispatch_journal.clone(), view.run.to_owned())
+            .with_ready_adapter())
         }),
         surface: Box::new(LiveResumeSurface { journal: journal.clone(), live }),
     });
     crate::step_wake::install(Box::new(RuntimeStepWaker::current(Box::new(move |run, turn| {
         let journal = journal.clone();
         let resume = std::sync::Arc::clone(&resume);
+        let runs = runs.clone();
         let after_resume = std::sync::Arc::clone(&after_resume);
-        Box::pin(async move { resume_woken(&journal, &resume, &run, &turn, &**after_resume).await })
+        Box::pin(async move {
+            let (controls, _route) = runs.register_resumed(&run, &turn);
+            Box::pin(resume_woken_with_controls(
+                &journal,
+                &resume,
+                &run,
+                &turn,
+                &**after_resume,
+                Some(controls),
+            ))
+            .await;
+        })
     }))))
 }
 
 /// One woken turn's resume as the node waker runs it: resume, log a failure, then
 /// always wake the claim loop so the work the resume committed is admitted.
+#[cfg(test)]
 pub(crate) async fn resume_woken<J: StepJournal, T: StepTransport>(
     journal: &J,
     resume: &StepResume<T>,
@@ -487,7 +616,19 @@ pub(crate) async fn resume_woken<J: StepJournal, T: StepTransport>(
     turn: &str,
     after_resume: &(dyn Fn() + Send + Sync),
 ) {
-    if let Err(error) = resume_step_turn(journal, resume, run, turn, &|| false).await {
+    resume_woken_with_controls(journal, resume, run, turn, after_resume, None).await;
+}
+
+/// One woken turn's resume with live control-commit notifications for cancellation.
+pub(crate) async fn resume_woken_with_controls<J: StepJournal, T: StepTransport>(
+    journal: &J,
+    resume: &StepResume<T>,
+    run: &str,
+    turn: &str,
+    after_resume: &(dyn Fn() + Send + Sync),
+    controls: Option<watch::Receiver<TurnMsg>>,
+) {
+    if let Err(error) = resume_step_turn_with_controls(journal, resume, run, turn, &|| false, controls).await {
         eprintln!("step_turn_resume_failed: {run}/{turn}: {error:#}");
     }
     after_resume();

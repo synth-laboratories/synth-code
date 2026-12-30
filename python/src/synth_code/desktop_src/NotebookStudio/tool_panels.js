@@ -48,21 +48,26 @@ const NotebookToolPanels = (() => {
     const whole = look.open.whole || chosen >= FIRST_ROWS || panel.rows.length <= FIRST_ROWS + 1;
     const shown = whole ? panel.rows : panel.rows.slice(0, FIRST_ROWS);
     const bar = value => {
-      const track = h("span", { class: "track" }), zero = h("span", { class: "zero" });
+      const track = h("span", { class: "track" + (signed ? " signed" : "") }), zero = h("span", { class: "zero" });
       zero.style.left = line.zero + "%";
       if (finite(value) && value !== 0) {
         const mark = h("span", { class: "bar" + (signed ? value < 0 ? " loss" : " gain" : "") }), { left, width } = line.bar(value);
-        mark.style.left = left + "%"; mark.style.width = width + "%";
+        mark.style.left = left + "%";
+        mark.style.width = Math.max(width, 1.5) + "%";
         track.append(mark);
       }
       if (line.zero > 0) track.append(zero);
       return track;
     };
-    const rows = shown.map(row => {
-      const selected = row.id === view.selected, cells = [h("span", { class: "name", title: row.label }, row.label), bars ? bar(row.value) : null,
-        h("span", { class: "value" + (finite(row.value) ? "" : " warn"), title: finite(row.value) ? String(row.value) : null }, text(row.value))];
-      if (!look.act) return h("div", { class: "tool-row" }, cells);
-      const control = ui.button("", () => look.act(...(selected ? ["clear_selection", {}] : ["select", { row: row.id }])), "tool-row" + (selected ? " selected" : ""));
+    const rows = shown.map((row, index) => {
+      const selected = row.id === view.selected;
+      const valueTone = !finite(row.value) ? " warn" : signed && row.value !== 0 ? (row.value > 0 ? " good" : " bad") : "";
+      const cells = [h("span", { class: "name", title: row.label }, row.label), bars ? bar(row.value) : null,
+        h("span", { class: "value" + valueTone, title: finite(row.value) ? String(row.value) : null }, text(row.value))];
+      const stripe = index % 2 === 1 ? " row-alt" : "";
+      if (!look.act) return h("div", { class: "tool-row" + stripe }, cells);
+      const control = ui.button("", () => look.act(...(selected ? ["clear_selection", {}] : ["select", { row: row.id }])),
+        "tool-row" + stripe + (selected ? " selected" : ""));
       control.append(...cells.filter(Boolean));
       control.setAttribute("aria-pressed", String(selected));
       control.dataset.focus = `${panel.id}/${row.id}`;
@@ -87,11 +92,12 @@ const NotebookToolPanels = (() => {
     const { h } = ui, write = scoreText(panel.rows.map(row => row.value).filter(finite));
     return h("div", { class: "metrics" }, panel.rows.map(row => {
       const selected = row.id === panel.view.selected;
-      const content = [h("span", { class: "status" }, row.label),
+      const content = [h("span", { class: "status metric-label" }, row.label),
         h("strong", { class: finite(row.value) ? "metric lead" : "warn", title: finite(row.value) ? String(row.value) : null },
           finite(row.value) ? write(row.value) : NotebookViews.word(row.value))];
-      if (!look.act) return h("div", { class: "stack" }, content);
-      const control = ui.button("", () => look.act(...(selected ? ["clear_selection", {}] : ["select", { row: row.id }])), "item" + (selected ? " selected" : ""));
+      if (!look.act) return h("div", { class: "stack metric-card" }, content);
+      const control = ui.button("", () => look.act(...(selected ? ["clear_selection", {}] : ["select", { row: row.id }])),
+        "item metric-card" + (selected ? " selected" : ""));
       control.append(h("span", { class: "stack" }, content));
       control.setAttribute("aria-pressed", String(selected));
       control.dataset.focus = `${panel.id}/${row.id}`;

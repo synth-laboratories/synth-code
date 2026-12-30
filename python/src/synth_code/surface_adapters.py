@@ -24,6 +24,7 @@ from .block_store import is_core_panel
 from .block_view import card_lines
 from .labels import code_label, said_words
 from .limits import LIMITS
+from .redact import redact as _redact_secrets
 from .rex_glyph_floating import (
     DEFAULT_GLYPH_PANEL_BOUNDS,
     FallbackMode,
@@ -484,6 +485,19 @@ def _apply_action_to_store(
     raise SurfaceValidationError("unsupported_action", "adapter", f"Unsupported action: {kind!r}.")
 
 
+def _redact_panel_value(value: Any) -> Any:
+    """Recursively redact secrets from strings inside VisualPanel payloads before IPC/write."""
+    if isinstance(value, str):
+        return _redact_secrets(value)[0]
+    if isinstance(value, list):
+        return [_redact_panel_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_panel_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {k: _redact_panel_value(v) for k, v in value.items()}
+    return value
+
+
 class MacPillHostAdapter:
     """Projects ``SurfaceGraph`` into the Mac Pill chip-strip and ``VisualPanelWindow`` JSON contract.
 
@@ -624,21 +638,28 @@ class MacPillHostAdapter:
                 badged_ids.append(rec.surface_id)
 
             shortcut = idx if idx <= _MAX_PILL_SHORTCUTS else None
+            safe_title = _redact_secrets(rec.title)[0]
+            safe_badge_reason = _redact_secrets(rec.badge_reason)[0] if isinstance(rec.badge_reason, str) else rec.badge_reason
+            safe_invalidated_reason = (
+                _redact_secrets(rec.invalidated_reason)[0]
+                if isinstance(rec.invalidated_reason, str)
+                else rec.invalidated_reason
+            )
             chips.append(
                 {
                     "surface_id": rec.surface_id,
-                    "title": rec.title,
+                    "title": safe_title,
                     "kind": rec.kind.value,
                     "role": rec.intent.role.value,
                     "visibility": rec.intent.visibility.value,
                     "visible_on_pill": visible_here,
                     "dot": dot,
                     "badged": rec.badged,
-                    "badge_reason": rec.badge_reason,
+                    "badge_reason": safe_badge_reason,
                     "trust_state": rec.trust_state.value,
                     "trust_badge": trust_badge,
                     "stale": rec.stale,
-                    "invalidated_reason": rec.invalidated_reason,
+                    "invalidated_reason": safe_invalidated_reason,
                     "shortcut_index": shortcut,
                     "active_host": rec.active_host,
                 }
@@ -650,7 +671,7 @@ class MacPillHostAdapter:
             if visible_here:
                 layout = self._layout_for_surface(rec)
                 bounds = (rec.intent.bounds or DEFAULT_GLYPH_PANEL_BOUNDS).to_dict()
-                payload_dict = rec.to_dict()["payload"]
+                payload_dict = _redact_panel_value(rec.to_dict()["payload"])
                 raw_shm_path = (
                     payload_dict.get("shm_path")
                     if isinstance(payload_dict, Mapping)
@@ -673,26 +694,26 @@ class MacPillHostAdapter:
                         # Host-rendered provenance header: never delegated to guest content.
                         "header": {
                             "host_rendered": True,
-                            "title": rec.title,
+                            "title": safe_title,
                             "owner_role": rec.owner_role,
                             "kind": rec.kind.value,
                             "trust_state": rec.trust_state.value,
                             "trust_badge": trust_badge,
                             "stale": rec.stale,
-                            "invalidated_reason": rec.invalidated_reason,
+                            "invalidated_reason": safe_invalidated_reason,
                             "freshness": "stale" if rec.stale else "fresh",
                             "controls": ["dock", "hide", "retire"],
                         },
                         "content": {
                             "kind": rec.kind.value,
-                            "summary": rec.summary,
-                            "diagnostics": list(rec.diagnostics),
+                            "summary": _redact_secrets(rec.summary)[0] if isinstance(rec.summary, str) else rec.summary,
+                            "diagnostics": [_redact_secrets(d)[0] if isinstance(d, str) else d for d in rec.diagnostics],
                             "payload": payload_dict,
                             "local_url": rec.local_url,
                             "shm_path": shm_path,
-                            "command": list(rec.command),
+                            "command": [_redact_secrets(c)[0] if isinstance(c, str) else c for c in rec.command],
                         },
-                        "evidence": rec.evidence.to_dict() if rec.evidence is not None else None,
+                        "evidence": _redact_panel_value(rec.evidence.to_dict()) if rec.evidence is not None else None,
                         "version": rec.version,
                     }
                 )

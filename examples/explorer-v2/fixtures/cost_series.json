@@ -1,0 +1,40 @@
+{
+  "basis": "sampled",
+  "metric": "reward",
+  "units": "ratio",
+  "cost": "cumulative_usd_micros",
+  "rows": [
+    {
+      "run_id": "A",
+      "attempt_id": "A1",
+      "revision": 1,
+      "step": 1,
+      "cumulative_cost_usd_micros": 0,
+      "reward": 0.2
+    },
+    {
+      "run_id": "A",
+      "attempt_id": "A1",
+      "revision": 1,
+      "step": 2,
+      "cumulative_cost_usd_micros": 1100000,
+      "reward": 0.61
+    },
+    {
+      "run_id": "B",
+      "attempt_id": "B1",
+      "revision": 1,
+      "step": 1,
+      "cumulative_cost_usd_micros": null,
+      "reward": 0.3
+    },
+    {
+      "run_id": "B",
+      "attempt_id": "B1",
+      "revision": 1,
+      "step": 2,
+      "cumulative_cost_usd_micros": 1240000,
+      "reward": 0.73
+    }
+  ]
+}

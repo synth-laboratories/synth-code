@@ -27,13 +27,27 @@ final class PanelReportHost: NSHostingView<PanelReport> {
 private enum PanelInk {
   /// The resize grip covers the bottom right corner of a floating panel.
   static let gripWidth: CGFloat = 36
-  static let accent = Color(red: 0.26, green: 0.53, blue: 0.49)
+  @MainActor static var accent: Color { Color(nsColor: StateTone.accent.color) }
 
   /// The ground of the conversation and of evidence.
   static let paper = Color(nsColor: .textBackgroundColor)
   @MainActor static var bad: Color { Color(nsColor: StateTone.err.color) }
 
-  static func track(_ scheme: ColorScheme) -> Color { Color(white: scheme == .dark ? 0.25 : 0.92) }
+  static func track(_ scheme: ColorScheme) -> Color {
+    Color(white: scheme == .dark ? 0.24 : 0.91)
+  }
+
+  static func trackBorder(_ scheme: ColorScheme) -> Color {
+    Color(white: scheme == .dark ? 0.34 : 0.84)
+  }
+
+  static func cardSurface(_ scheme: ColorScheme) -> Color {
+    Color(white: scheme == .dark ? 0.16 : 0.975)
+  }
+
+  static func cardBorder(_ scheme: ColorScheme) -> Color {
+    Color(white: scheme == .dark ? 0.27 : 0.88)
+  }
 }
 
 /// What a short panel gives up beside a draft so that three rows stay on screen, with a refusal or without.
@@ -80,12 +94,28 @@ struct PanelReport: SwiftUI.View {
 
 private struct RefusedReport: SwiftUI.View {
   let refusal: BlockDecodeRefusal
+  @Environment(\.colorScheme) private var scheme
 
   var body: some SwiftUI.View {
-    VStack(alignment: .leading, spacing: 6) {
-      Text(verbatim: refusal.label).font(.system(size: 14, weight: .medium))
+    HStack(alignment: .center, spacing: 8) {
+      Image(systemName: "exclamationmark.triangle.fill")
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(PanelInk.bad)
+      Text(verbatim: refusal.label)
+        .font(.system(size: 13.5, weight: .medium))
+        .foregroundStyle(Color.primary)
     }
-    .padding(20)
+    .padding(.horizontal, 14)
+    .padding(.vertical, 10)
+    .background(
+      RoundedRectangle(cornerRadius: 9, style: .continuous)
+        .fill(PanelInk.cardSurface(scheme))
+        .overlay(
+          RoundedRectangle(cornerRadius: 9, style: .continuous)
+            .strokeBorder(PanelInk.bad.opacity(0.35), lineWidth: 0.85)
+        )
+    )
+    .padding(18)
     .help(refusal.details)
     .accessibilityElement(children: .combine)
   }
@@ -93,29 +123,43 @@ private struct RefusedReport: SwiftUI.View {
 
 private struct PlainReport: SwiftUI.View {
   let panel: NativeDataPanel
+  @Environment(\.colorScheme) private var scheme
 
   var body: some SwiftUI.View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 16) {
+      VStack(alignment: .leading, spacing: 14) {
         PanelHeading(panel: panel)
         switch panel.style {
         case .metrics:
-          LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 18)], spacing: 20) {
+          LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 10)], spacing: 10) {
             ForEach(panel.rows.indices, id: \.self) { index in
-              VStack(alignment: .leading, spacing: 6) {
-                Divider()
-                MetricLabel(row: panel.rows[index])
-                MetricValue(row: panel.rows[index])
+              let row = panel.rows[index]
+              VStack(alignment: .leading, spacing: 5) {
+                MetricLabel(row: row)
+                MetricValue(row: row)
               }
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 12)
+              .padding(.vertical, 10)
+              .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                  .fill(PanelInk.cardSurface(scheme))
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                      .strokeBorder(
+                        row.failed ? PanelInk.bad.opacity(0.45) : PanelInk.cardBorder(scheme),
+                        lineWidth: 0.85)
+                  )
+              )
               .accessibilityElement(children: .ignore)
-              .accessibilityLabel(panel.rows[index].label)
-              .accessibilityValue(panel.spoken(panel.rows[index]))
+              .accessibilityLabel(row.label)
+              .accessibilityValue(panel.spoken(row))
             }
           }
         case .bars, .table:
           ColumnHeadings(panel: panel)
           ForEach(panel.rows.indices, id: \.self) { index in
-            VStack(spacing: 8) {
+            VStack(spacing: 7) {
               RowText(row: panel.rows[index], columns: panel.columns)
               RowRule(panel: panel, row: panel.rows[index], last: index + 1 == panel.rows.count)
             }
@@ -126,7 +170,7 @@ private struct PlainReport: SwiftUI.View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(20)
+      .padding(18)
     }
   }
 }
@@ -141,9 +185,14 @@ private struct PanelHeading: SwiftUI.View {
       HStack(alignment: .firstTextBaseline, spacing: 12) {
         Text(verbatim: panel.subtitle)
         Spacer(minLength: 0)
-        Text(verbatim: unit).fixedSize().accessibilityLabel("Unit").accessibilityValue(unit)
+        Text(verbatim: unit)
+          .fontWeight(.medium)
+          .monospacedDigit()
+          .fixedSize()
+          .accessibilityLabel("Unit")
+          .accessibilityValue(unit)
       }
-      .font(.system(size: 13))
+      .font(.system(size: 12.5))
       .foregroundStyle(.secondary)
     }
   }
@@ -152,13 +201,24 @@ private struct PanelHeading: SwiftUI.View {
 private struct MetricLabel: SwiftUI.View {
   let row: NativeDataPanel.Row
   var body: some SwiftUI.View {
-    Text(verbatim: row.label).font(.system(size: 13)).foregroundStyle(.secondary)
+    HStack(spacing: 5) {
+      if row.failed {
+        Circle()
+          .fill(PanelInk.bad)
+          .frame(width: 5.5, height: 5.5)
+      }
+      Text(verbatim: row.label)
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .truncationMode(.tail)
+    }
   }
 }
 
 private struct MetricValue: SwiftUI.View {
   let row: NativeDataPanel.Row
-  var size: CGFloat = 24
+  var size: CGFloat = 23
   var body: some SwiftUI.View {
     Text(verbatim: row.value)
       .font(.system(size: size, weight: .semibold))
@@ -173,16 +233,21 @@ private struct ColumnHeadings: SwiftUI.View {
   private var columns: [BlockColumn] { panel.columns }
   var body: some SwiftUI.View {
     if !columns.isEmpty {
-      HStack(alignment: .lastTextBaseline, spacing: 12) {
-        Color.clear.frame(maxWidth: .infinity).frame(height: 1)
-        Text(verbatim: panel.unit.isEmpty ? "Value" : "Value (\(panel.unit))").frame(maxWidth: .infinity, alignment: .trailing)
-        ForEach(columns, id: \.name) { column in
-          Text(verbatim: column.heading).multilineTextAlignment(column.isNumber ? .trailing : .leading)
-            .frame(maxWidth: .infinity, alignment: column.isNumber ? .trailing : .leading)
+      VStack(spacing: 6) {
+        HStack(alignment: .lastTextBaseline, spacing: 12) {
+          Color.clear.frame(maxWidth: .infinity).frame(height: 1)
+          Text(verbatim: panel.unit.isEmpty ? "Value" : "Value (\(panel.unit))")
+            .frame(maxWidth: .infinity, alignment: .trailing)
+          ForEach(columns, id: \.name) { column in
+            Text(verbatim: column.heading).multilineTextAlignment(column.isNumber ? .trailing : .leading)
+              .frame(maxWidth: .infinity, alignment: column.isNumber ? .trailing : .leading)
+          }
         }
+        .font(.system(size: 12, weight: .medium))
+        .monospacedDigit()
+        .foregroundStyle(.secondary)
+        Divider().opacity(0.7)
       }
-      .font(.system(size: 12))
-      .foregroundStyle(.secondary)
       // Each row is read with the names of its columns.
       .accessibilityHidden(true)
     }
@@ -246,17 +311,23 @@ private struct RowRule: SwiftUI.View {
       if let value = row.number {
         let ratio = max(0, min(1, value / panel.scale))
         GeometryReader { area in
-          Capsule().fill(PanelInk.track(scheme))
+          let barWidth = ratio > 0 ? max(3, area.size.width * ratio) : 0
+          Capsule()
+            .fill(PanelInk.track(scheme))
+            .overlay(Capsule().strokeBorder(PanelInk.trackBorder(scheme), lineWidth: 0.5))
             .overlay(alignment: .leading) {
-              Capsule().fill(row.failed ? PanelInk.bad : PanelInk.accent)
-                .frame(width: area.size.width * ratio)
+              if barWidth > 0 {
+                Capsule()
+                  .fill(row.failed ? PanelInk.bad : PanelInk.accent)
+                  .frame(width: min(area.size.width, barWidth))
+              }
             }
         }.frame(height: barHeight)
       } else if row.failed {
-        Capsule().fill(PanelInk.bad.opacity(0.22)).frame(height: 4)
+        Capsule().fill(PanelInk.bad.opacity(0.24)).frame(height: 4)
       }
     case .table, .metrics:
-      if !last { Divider() }
+      if !last { Divider().opacity(0.6) }
     }
   }
 }
@@ -265,6 +336,7 @@ private struct BlockReport: SwiftUI.View {
   @ObservedObject var model: BlockPanelModel
   let rows: BlockRows
   @FocusState private var focus: Field?
+  @Environment(\.colorScheme) private var scheme
 
   private enum Field: Hashable { case filter, rows }
 
@@ -363,10 +435,11 @@ private struct BlockReport: SwiftUI.View {
       }
       switch rows.panel.style {
       case .metrics where !fit.isTight:
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 8, alignment: .top)], spacing: 8) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 8, alignment: .top)], spacing: 8) {
           ForEach(rows.drawn) { item in
-            selectable(item, padding: 9) {
-              VStack(alignment: .leading, spacing: 6) {
+            let highlighted = model.highlight(item.id) != .none
+            selectable(item, padding: 10) {
+              VStack(alignment: .leading, spacing: 5) {
                 MetricLabel(row: item.row)
                 // A long word gets smaller type before it breaks.
                 ViewThatFits(in: .horizontal) {
@@ -376,19 +449,31 @@ private struct BlockReport: SwiftUI.View {
               }
               .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .background(
+              RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(highlighted ? Color.clear : PanelInk.cardSurface(scheme))
+                .overlay(
+                  RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                      highlighted
+                        ? Color.clear
+                        : item.row.failed ? PanelInk.bad.opacity(0.45) : PanelInk.cardBorder(scheme),
+                      lineWidth: 0.85)
+                )
+            )
           }
         }
       case .bars, .table, .metrics:
         if !rows.drawn.isEmpty { ColumnHeadings(panel: rows.panel).padding(.horizontal, 10) }
         ForEach(rows.drawn) { item in
           selectable(item, padding: fit.isTight ? (rows.panel.style == .bars ? 3 : 5) : 9) {
-            VStack(spacing: fit.isTight ? 2 : 8) {
+            VStack(spacing: fit.isTight ? 2 : 7) {
               RowText(row: item.row, columns: rows.panel.columns)
               RowRule(panel: rows.panel, row: item.row, last: true, barHeight: fit.isTight ? 4 : 7)
             }
           }
           if rows.panel.style != .bars && item.id != rows.drawn.last?.id {
-            Divider().padding(.horizontal, 10).opacity(touchesHighlight(item.id) ? 0 : 1)
+            Divider().padding(.horizontal, 10).opacity(touchesHighlight(item.id) ? 0 : 0.6)
           }
         }
       }
@@ -463,12 +548,19 @@ private struct HighlightShape: SwiftUI.View {
   let highlight: RowHighlight
 
   var body: some SwiftUI.View {
-    let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
     switch highlight {
     case .none: Color.clear
-    case .saved: shape.fill(PanelInk.accent.opacity(0.18)).strokeBorder(PanelInk.accent.opacity(0.55))
-    case .waiting: shape.strokeBorder(PanelInk.accent.opacity(0.55))
-    case .refused: shape.strokeBorder(PanelInk.bad.opacity(0.6))
+    case .saved:
+      shape
+        .fill(PanelInk.accent.opacity(0.15))
+        .strokeBorder(PanelInk.accent.opacity(0.58), lineWidth: 1)
+    case .waiting:
+      shape.strokeBorder(PanelInk.accent.opacity(0.58), lineWidth: 1)
+    case .refused:
+      shape
+        .fill(PanelInk.bad.opacity(0.08))
+        .strokeBorder(PanelInk.bad.opacity(0.62), lineWidth: 1)
     }
   }
 }
@@ -496,6 +588,7 @@ private struct DraftCard: SwiftUI.View {
   @ObservedObject var model: BlockPanelModel
   let folds: Bool
   @State private var unfolded: String?
+  @Environment(\.colorScheme) private var scheme
 
   var body: some SwiftUI.View {
     switch model.draft {
@@ -541,6 +634,7 @@ private struct DraftCard: SwiftUI.View {
       .padding(.trailing, PanelInk.gripWidth)
       .padding(.vertical, 4)
     }
+    .background(PanelInk.cardSurface(scheme))
     .font(.system(size: 13))
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Proposed message")
@@ -572,6 +666,7 @@ private struct DraftCard: SwiftUI.View {
       .padding(.leading, 20)
       .padding(.bottom, 10)
     }
+    .background(PanelInk.cardSurface(scheme))
     .font(.system(size: 13))
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Proposed message")

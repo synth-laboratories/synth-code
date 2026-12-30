@@ -88,11 +88,19 @@ pub(crate) fn record_evaluation(
         return fault(tx, run, effect, cause, operation, GlyphFault::ProducerMissing, &detail);
     }
     // The follow either commits whole or not at all; its refusal is the fault's detail.
-    tx.execute_batch(&format!("SAVEPOINT {FOLLOW_SAVEPOINT}"))?;
+    tx.execute(&format!("SAVEPOINT {FOLLOW_SAVEPOINT}"), [])?;
     match crate::glyph_bridge::register_op::follow_mounted(tx, run, STREAM, &root) {
-        Ok(()) => tx.execute_batch(&format!("RELEASE {FOLLOW_SAVEPOINT}"))?,
+        Ok(()) => {
+            tx.execute(&format!("RELEASE {FOLLOW_SAVEPOINT}"), [])?;
+        }
         Err(refused) => {
-            tx.execute_batch(&format!("ROLLBACK TO {FOLLOW_SAVEPOINT}; RELEASE {FOLLOW_SAVEPOINT}"))?;
+            // Propagate SQLite/storage failures instead of swallowing them into a domain refusal,
+            // preserving transaction-abort semantics.
+            if refused.chain().any(|cause| cause.is::<rusqlite::Error>()) {
+                return Err(refused);
+            }
+            tx.execute(&format!("ROLLBACK TO {FOLLOW_SAVEPOINT}"), [])?;
+            tx.execute(&format!("RELEASE {FOLLOW_SAVEPOINT}"), [])?;
             return fault(tx, run, effect, cause, operation, GlyphFault::StreamRefused, &format!("{refused:#}"));
         }
     }
@@ -217,4 +225,90 @@ fn fault(
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_evaluation_propagates_sqlite_error_and_records_domain_refusal() -> Result<()> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sc-research-eval-r23-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let mut db = crate::journal::open(&dir)?;
+        let run = "eval-r23";
+        db.execute("INSERT INTO runs(run) VALUES(?1)", [run])?;
+        db.execute("INSERT INTO run_state(run,phase) VALUES(?1,'active')", [run])?;
+        db.execute(
+            "INSERT INTO events(run,seq,kind,cause,payload) VALUES(?1,1,'run.started',0,'{}')",
+            [run],
+        )?;
+
+        let op = OperationId("op-1".to_owned());
+        let producer_dir = glyph_root(&dir, run).join(PRODUCERS_DIR).join(&op.0);
+        std::fs::create_dir_all(&producer_dir)?;
+        let output = RawValue::from_string(
+            json!({
+                "effect": "eff-1",
+                "evaluation": {
+                    "policy_sha256": "deadbeef",
+                    "result": { "mean_reward": 1.0 }
+                }
+            })
+            .to_string(),
+        )?;
+
+        // SQLite errors from `follow_mounted` must propagate instead of becoming `GlyphFault::StreamRefused`.
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_glyph_sources BEFORE INSERT ON glyph_sources
+             BEGIN SELECT RAISE(ABORT, 'simulated_sqlite_failure'); END;",
+        )?;
+        {
+            let tx = db.transaction()?;
+            let err = record_evaluation(&tx, run, "eff-1", 1, &op, &output)
+                .err()
+                .context("sqlite failure must propagate")?;
+            assert!(
+                err.chain().any(|cause| cause.is::<rusqlite::Error>()),
+                "expected rusqlite::Error in chain, got: {err:#}"
+            );
+        }
+        let missing_after_sqlite_err: i64 = db.query_row(
+            "SELECT count(*) FROM events WHERE run=?1 AND kind=?2",
+            params![run, GLYPH_MISSING],
+            |row| row.get(0),
+        )?;
+        assert_eq!(missing_after_sqlite_err, 0);
+
+        // Domain refusals (e.g. `GlyphSourcePathConflict`) still roll back the savepoint and record `GLYPH_MISSING`.
+        db.execute_batch("DROP TRIGGER temp.fail_glyph_sources;")?;
+        let other = dir.join("other-glyph");
+        std::fs::create_dir_all(&other)?;
+        {
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO glyph_sources(run,stream,endpoint,window_ms,stall_ms,seq,state)
+                 VALUES(?1,?2,?3,1000,1000,1,'active')",
+                params![run, STREAM, other.to_string_lossy()],
+            )?;
+            record_evaluation(&tx, run, "eff-1", 1, &op, &output)?;
+            tx.commit()?;
+        }
+        let fault_cause: String = db.query_row(
+            "SELECT json_extract(payload,'$.cause') FROM events WHERE run=?1 AND kind=?2 ORDER BY seq DESC LIMIT 1",
+            params![run, GLYPH_MISSING],
+            |row| row.get(0),
+        )?;
+        assert_eq!(fault_cause, "stream_refused");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

@@ -22,11 +22,15 @@ pub(crate) fn is_read(request: &Request) -> bool {
                 | Command::SourceEvents(_)
                 | Command::Snapshot { .. }
                 | Command::OwnerView { .. }
+                | Command::ExtraFolder
                 | Command::MonitorControlStatus { .. }
                 | Command::MonitorControlIdentity { .. }
                 | Command::AutomationList
                 | Command::ApprovalsList { .. }
                 | Command::PanelsStanding
+                | Command::AutoApproveReport
+                | Command::InlineViews
+                | Command::McpResults { .. }
                 | Command::BuildWakeAuthority { .. }
                 | Command::ActiveNodes
                 | Command::HillclimbResults { .. }
@@ -120,8 +124,15 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
         Command::OwnerView { checkpoint_id } => {
             return crate::history_views::read(db, run, checkpoint_id.as_deref());
         }
+        Command::AutoApproveReport => return CommandReply::encoded(&crate::auto_approve::report::read(db)?),
         Command::PanelsStanding => {
             return Ok(CommandReply::from(crate::surface::panel_standing::read(db, run)?));
+        }
+        Command::InlineViews => {
+            return Ok(CommandReply::from(crate::surface::inline_data::read(db, run)?));
+        }
+        Command::McpResults { before, limit } => {
+            return Ok(CommandReply::from(crate::mcp_bridge::results::read(db, run, before.as_deref(), limit)?));
         }
         Command::ApprovalsList { after, limit } => {
             return Ok(CommandReply::from(crate::history_views::approvals_list(
@@ -181,6 +192,7 @@ pub(crate) fn read(db: &Connection, request: Request) -> Result<CommandReply> {
                 db, run, &sha256, offset, limit,
             )?));
         }
+        Command::ExtraFolder => return CommandReply::encoded(&crate::extra_folder::view(db, run)?),
         Command::Read { name } => return CommandReply::encoded(&crate::files::read(&name)?),
         Command::Trace { after } => {
             ensure!(
@@ -320,7 +332,7 @@ fn ensure_owner_source_view(db: &Connection, run: &str, source: &str, view_id: &
 ///
 /// Read the approved revision from the run's blob store. Older proposals
 /// may lack a stored snapshot, so fall back only to a matching current file.
-fn pinned_original(
+pub(crate) fn pinned_original(
     db: &Connection,
     run: &str,
     name: &str,
@@ -341,7 +353,7 @@ fn pinned_original(
     if let Some(bytes) = stored {
         return Ok(String::from_utf8(bytes).ok());
     }
-    Ok(crate::files::read(name).ok().filter(|file| file.sha256 == pin).map(|file| file.content))
+    Ok(crate::extra_folder::read(db, run, name).ok().filter(|file| file.sha256 == pin).map(|file| file.content))
 }
 
 #[cfg(test)]

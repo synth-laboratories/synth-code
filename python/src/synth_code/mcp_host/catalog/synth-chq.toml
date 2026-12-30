@@ -1,0 +1,28 @@
+# Curated catalog entry: Chautauqua (CHQ) Collaborative Research MCP (ADR-001 §8.5, CHQ06).
+# Policy table is host-authoritative; human Decision is always required for public_chq promotion.
+id = "synth-chq"
+title = "Synth Chautauqua (CHQ)"
+url = "https://mcp.usesynth.ai/mcp?features=chq"
+transport = "streamable_http"
+auth = "oauth"
+scopes = "offline_access user:org:read synth:read synth:action"
+instructions = "server"
+always_show = [
+    "chq_search",
+    "chq_inspect_claim",
+    "chq_propose_contribution",
+    "chq_estimate_check_cost",
+]
+
+[policy]
+read_prefixes = ["chq_search", "chq_inspect_", "chq_estimate_", "chq_get_", "chq_list_"]
+read_names = ["chq_search", "chq_inspect_claim", "chq_estimate_check_cost"]
+write_prefixes = ["chq_propose_", "chq_draft_", "chq_report_", "chq_submit_", "chq_run_", "chq_publish_"]
+write_names = [
+    "chq_propose_contribution",
+    "chq_draft_answer",
+    "chq_report_fault",
+    "chq_submit_cloud_check",
+    "chq_run_reproduction",
+    "chq_run_cloud_swarm",
+]

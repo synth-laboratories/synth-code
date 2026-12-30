@@ -9,6 +9,7 @@ from typing import TypeAlias
 
 from . import notebook_mcp as mcp
 from .notebook_grant_binding import NotebookGrantBinding, NotebookMCPError
+from .notebook_lean_edit import LeanEditError, check_declaration_edit
 from .notebook_project import NotebookProject
 from .notebook_review import ReviewStore
 from .notebook_tool_shape import JsonValue
@@ -31,6 +32,7 @@ class ToolRefusal(StrEnum):
     ALREADY_PROPOSED = "notebook_tool_already_proposed"
     OUTSIDE_TARGET = "notebook_tool_edit_outside_target"
     OUTSIDE_EXCERPT = "notebook_tool_edit_outside_excerpt"
+    OUTSIDE_DECLARATION = "notebook_tool_edit_outside_declaration"
     TARGET_TOO_LARGE = "notebook_tool_target_too_large"
 
 
@@ -43,13 +45,14 @@ class TurnToolRefused(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class ApprovedExcerpt:
-    """The only text an edit turn may change."""
+    """The only text an edit turn may change. ``declaration`` names the Lean declaration it is, if it is one."""
 
     kind: str
     target: str
     start: int
     end: int
     text: str
+    declaration: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in ("block", "file") or not 0 <= self.start < self.end:
@@ -119,6 +122,11 @@ class EditProposer:
             raise TurnToolRefused(
                 ToolRefusal.OUTSIDE_EXCERPT, "text outside the selected excerpt must stay the same"
             )
+        if self.excerpt.declaration is not None:
+            try:
+                check_declaration_edit(text, after, self.excerpt.declaration)
+            except LeanEditError as exc:
+                raise TurnToolRefused(ToolRefusal.OUTSIDE_DECLARATION, exc.detail) from exc
 
     def _stored(self) -> str | None:
         rows = ReviewStore(self.project, self.grant.owner).list()

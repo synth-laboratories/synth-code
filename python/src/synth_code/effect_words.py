@@ -42,6 +42,11 @@ class EffectAction(StrEnum):
     PLUGIN_READ = "plugin_read"
     SCRIPT_LAUNCH = "script_launch"
     COMMAND_RUN = "command_run"
+    SWARM_LAUNCH = "swarm_launch"
+    EXPAND_CAPACITY = "expand_capacity"
+    BOX_AGENT_LAUNCH = "box_agent_launch"
+    SECURITY_CHANGE = "security_change"
+    OUTSIDE_WRITE = "outside_write"
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +81,11 @@ ACTION_WORDS: Mapping[EffectAction, ActionWords] = MappingProxyType({
     EffectAction.PLUGIN_READ: ActionWords("Read", "Read", "extension file"),
     EffectAction.SCRIPT_LAUNCH: ActionWords("Run", "Started", "script"),
     EffectAction.COMMAND_RUN: ActionWords("Run", "Started", "command"),
+    EffectAction.SWARM_LAUNCH: ActionWords("Launch", "Launched", "swarm"),
+    EffectAction.EXPAND_CAPACITY: ActionWords("Expand", "Expanded", "subagent capacity"),
+    EffectAction.BOX_AGENT_LAUNCH: ActionWords("Launch", "Launched", "boxed agent"),
+    EffectAction.SECURITY_CHANGE: ActionWords("Change", "Changed", "security"),
+    EffectAction.OUTSIDE_WRITE: ActionWords("Send", "Sent", "to GitHub"),
 })
 # One proposal carries every change to an automation; the call that made it says which (`temper_automation`).
 AUTOMATION_WORDS: Mapping[str, ActionWords] = MappingProxyType({
@@ -91,12 +101,16 @@ _AUTOMATION_FACTS: Final = frozenset({"automation.changed", "automation.transiti
 _WRITE: Final = ActionWords("Write", "Wrote")
 # The file name the runtime gives a proposal that is not a file: `<action>-<hex>.json`.
 _RUNTIME_FILE: Final = re.compile(r"([a-z]+(?:-[a-z]+)*)-[0-9a-f]{16,64}\.json")
+# What the owner asked of a connected tool on a card: `mcp-follow-<hex>-<attempt>.json`.
+_FOLLOW_FILE: Final = re.compile(r"mcp-follow-[0-9a-f]{16,64}-\d+\.json")
 
 
 def effect_action(action: object, target: str) -> EffectAction | None:
     """The action a proposal names, else the one its runtime file name gives away. None for a plain file."""
     if action in ACTION_WORDS:
         return EffectAction(action)
+    if _FOLLOW_FILE.fullmatch(target):
+        return EffectAction.MCP_CALL
     named = _RUNTIME_FILE.fullmatch(target)
     key = named[1].replace("-", "_") if named else None
     return EffectAction(key) if key in ACTION_WORDS else None
@@ -108,6 +122,7 @@ class Approver(StrEnum):
     LOCAL_OWNER = "local_owner"
     OWNER = "owner"
     SESSION_GRANT = "session_grant"
+    REVIEWER = "auto_approve"
     AUTOMATION = "approved_automation"
     YOLO = "yolo_policy"
     READ_ONLY = "read_only_command"
@@ -118,6 +133,7 @@ _APPROVED_BY: Mapping[Approver, str] = MappingProxyType({
     Approver.LOCAL_OWNER: "You approved",
     Approver.OWNER: "You approved",
     Approver.SESSION_GRANT: "Always allowed",
+    Approver.REVIEWER: "Reviewer allowed",
     Approver.AUTOMATION: "Automation you approved",
     Approver.YOLO: "Approved automatically",
     Approver.READ_ONLY: "Only reads",

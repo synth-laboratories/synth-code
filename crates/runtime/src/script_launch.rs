@@ -28,6 +28,7 @@ use serde_json::{json, value::RawValue};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    domain_refusal::DomainRefusalCode,
     effect_delivery::ProposalOrigin,
     effect_refusal::EffectRefusal,
     files::Action,
@@ -239,6 +240,9 @@ fn validated(raw: &str, workspace: &Path) -> Result<ScriptArgs, EffectRefusal> {
     if format!("{:x}", Sha256::digest(&script)) != args.script_sha256 {
         return Err(refusal("script_input_revision_changed", args.script.clone()));
     }
+    if let Some(refused) = crate::hidden_text::in_script(&args.script, &String::from_utf8_lossy(&script)) {
+        return Err(refused);
+    }
     for input in &args.inputs {
         let bytes = read_bounded(&workspace.join(&input.path), SCRIPT_BYTES_MAX)
             .map_err(|error| refusal("script_input_unreadable", format!("{}: {error}", input.path)))?;
@@ -294,12 +298,27 @@ fn missing_credentials(args: &ScriptArgs, presence: &BTreeMap<&str, &'static str
     })
 }
 
+/// Whether the script of a stored card gets the network, or packages that come over it.
+pub(crate) fn uses_network(body: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Stored {
+        arguments: ScriptArgs,
+    }
+    let Stored { arguments } = serde_json::from_str(body)?;
+    Ok(arguments.network || !arguments.packages.is_empty())
+}
+
 pub(crate) fn propose(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Result<ToolDispatch> {
     let workspace: String = tx.query_row("SELECT target FROM binding WHERE id=1", [], |row| row.get(0))?;
     let args = match validated(call.arguments, Path::new(&workspace)) {
         Ok(args) => args,
         Err(refused) => return Ok(refused_with(ToolRefusalCode::ToolArgumentsInvalid, refused)),
     };
+    if (args.network || !args.packages.is_empty())
+        && let Some(refused) = crate::command_run::network_closed(Some(Path::new(&workspace)))
+    {
+        return Ok(refused_with(ToolRefusalCode::Domain(DomainRefusalCode::NetworkClosed), refused));
+    }
     let presence = presence(&args);
     if let Some(refused) = missing_credentials(&args, &presence) {
         return Ok(refused_with(ToolRefusalCode::ToolArgumentsInvalid, refused));

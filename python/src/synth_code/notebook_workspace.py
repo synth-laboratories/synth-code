@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import stat
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +16,7 @@ from .notebook_handoff_archive import publish_bytes, read_selected
 from .notebook_lock import let_go
 from .notebook_project import NotebookProject
 
-__all__ = ("CodeFolder", "attach", "linked_notes", "source_project")
+__all__ = ("CodeFolder", "attach", "linked_notes", "relink", "source_project")
 
 
 @dataclass(frozen=True)
@@ -142,6 +143,68 @@ def attach(source: Path, owner: Path, library: Path) -> NotebookProject:
             publish_bytes(owner / ("notes-" + data["id"] + ".json"), json.dumps(data).encode())
         publish_bytes(owner / ("folder-" + _key(source) + ".json"), json.dumps(data).encode())
         return project
+
+
+def relink(notes: NotebookProject, owner: Path, library: Path, *, former: Path, selected: Path) -> None:
+    """Recover the same moved directory. Never attach a copy or grant a new root."""
+    _directory(owner, private=True)
+    _directory(library, private=True)
+    _separate(owner, library)
+    _separate(selected, owner)
+    _separate(selected, library)
+    if notes.root.parent != library / "Private notes" or not former.is_absolute():
+        raise ValueError("invalid_code_binding")
+    project_id = notes.read().project_id
+    link = owner / ("notes-" + project_id + ".json")
+    prior = owner / ("folder-" + _key(former) + ".json")
+    index = owner / ("folder-" + _key(selected) + ".json")
+    with _lock(owner):
+        actual = _binding(selected)
+        expected = {"id": project_id, "notes": _binding(notes.root), "source": {**actual, "path": str(former)}}
+        if os.path.lexists(former) or os.path.lexists(selected / ".synth-notebook"):
+            raise ValueError("code_folder_changed")
+        if _record(prior) != expected:
+            raise ValueError("code_folder_changed")
+        updated = {**expected, "source": actual}
+        current = _record(link)
+        if current not in (expected, updated):
+            raise ValueError("invalid_code_binding")
+        data = json.dumps(updated).encode()
+        # Publish the lookup first. Before the pointer commits, linked_notes
+        # refuses it. A retry can finish this exact interrupted transaction.
+        if os.path.lexists(index):
+            if _record(index) != updated:
+                raise ValueError("invalid_code_binding")
+        else:
+            publish_bytes(index, data)
+        if current == expected:
+            _replace_binding(link, data, notes, selected, former, expected, updated)
+        if _check(notes, _record(link)) != selected or _record(index) != updated:
+            raise ValueError("invalid_code_binding")
+
+
+def _replace_binding(link, data, notes, selected, former, expected, updated):
+    fd, name = tempfile.mkstemp(prefix=".relink-", dir=link.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if (
+            _record(link) != expected
+            or os.path.lexists(former)
+            or os.path.lexists(selected / ".synth-notebook")
+            or _check(notes, updated) != selected
+        ):
+            raise ValueError("code_folder_changed")
+        os.replace(name, link)
+        directory = os.open(link.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def source_project(notes: NotebookProject, owner: Path):

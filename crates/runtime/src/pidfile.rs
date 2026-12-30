@@ -5,7 +5,10 @@ use std::{
     io::{self, Read},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -16,6 +19,19 @@ const CUSTODY_RECHECK_INTERVAL: Duration = Duration::from_millis(5);
 
 static NEXT_RECORD: AtomicU64 = AtomicU64::new(1);
 
+// A shutdown scan must see complete custody records and exclude new processes
+// until exit. Normal spawns and releases can still proceed concurrently.
+static CUSTODY: RwLock<()> = RwLock::new(());
+
+pub(crate) fn shutdown(state: &Path, status: i32) -> ! {
+    let _exclusive = CUSTODY.write().unwrap_or_else(PoisonError::into_inner);
+    if let Err(error) = recover(state) {
+        eprintln!("adapter_shutdown_failed: {error:#}");
+        std::process::exit(1);
+    }
+    std::process::exit(status)
+}
+
 pub struct Group {
     pgid: i32,
     path: PathBuf,
@@ -24,6 +40,7 @@ pub struct Group {
 
 impl Group {
     pub fn spawn(directory: &Path, command: &mut Command) -> Result<(Child, Self, i32)> {
+        let _shared = CUSTODY.read().unwrap_or_else(PoisonError::into_inner);
         let nonce = NEXT_RECORD.fetch_add(1, Ordering::Relaxed);
         let pending = directory.join(format!("{}-{nonce}.pending", std::process::id()));
         let custody = fs::OpenOptions::new()
@@ -76,6 +93,7 @@ impl Group {
     }
 
     pub fn release(&mut self) -> Result<()> {
+        let _shared = CUSTODY.read().unwrap_or_else(PoisonError::into_inner);
         if !self.released {
             recover_group(&self.path, Some(self.pgid))?;
             self.released = true;

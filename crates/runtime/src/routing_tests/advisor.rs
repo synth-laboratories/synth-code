@@ -261,6 +261,7 @@ fn in_child(test: &str) -> Result<bool> {
         return Ok(false);
     }
     let status = std::process::Command::new(std::env::current_exe()?)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["--exact", test, "--include-ignored"])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
         .status()?;
@@ -463,15 +464,6 @@ fn a_healthy_run_fires_no_regression_and_the_advisor_only_summarizes() -> Result
         assert!(steers(&reader)?.is_empty(), "the advisor steered a healthy run");
         Ok(())
     })
-}
-
-/// Every queued input's text for the advisor, parsed.
-fn advisor_inputs(reader: &Connection) -> Result<Vec<Value>> {
-    let mut statement = reader.prepare(
-        "SELECT json_extract(entry,'$.submission.parts[0].text') FROM input_queue WHERE run=? ORDER BY message_seq",
-    )?;
-    let texts = statement.query_map([RUN], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(texts.into_iter().filter_map(|text| serde_json::from_str(&text).ok()).collect())
 }
 
 #[test]

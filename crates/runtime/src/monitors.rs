@@ -18,6 +18,7 @@
 //! - [`tools`]: typed `monitor_create|update|delete|list` handlers.
 //! - [`probe`]: probe sources become `MonitorProbe` approval proposals; approval stores them.
 //! - [`probe_runner`]: safe, digest-pinned, sandboxed executor for approved probes (SYN-6465).
+//! - [`purpose`]: what an agent says for the person that a monitor is for, beside the monitor.
 //! - [`facts`]: the `monitor.fired` journal fact the ticker records per fire.
 mod control;
 pub(crate) mod evaluate;
@@ -27,6 +28,7 @@ pub(crate) mod model;
 pub(crate) mod probe;
 pub(crate) mod probe_runner;
 pub(crate) mod probe_stderr;
+pub(crate) mod purpose;
 pub(crate) mod store;
 pub(crate) mod tick;
 pub(crate) mod tools;

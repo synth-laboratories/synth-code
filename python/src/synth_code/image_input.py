@@ -11,9 +11,10 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .limits import LIMITS
-from .panel_request import STATE_ENV
 
-__all__ = ["ImageToken", "image_draft", "image_token", "is_slash_command", "retain_image", "turn_image"]
+STATE_ENV = "SYNTH_CODE_PANEL_STATE"
+
+__all__ = ["STATE_ENV", "ImageToken", "image_draft", "image_token", "is_slash_command", "retain_image", "turn_image"]
 
 MAX_IMAGE_BYTES = LIMITS.image_attachment_bytes_max
 IMAGE_FORMATS = (".jpeg", ".jpg", ".png", ".webp")

@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-from .block_lua_api import ScriptCode
+if TYPE_CHECKING:
+    from .block_lua_api import ScriptCode
 
 __all__ = ["SCRIPT_STROKES", "TERMINAL_STROKES", "BoundKey", "chord", "refusal"]
 
 _SHAPE: Final = re.compile(r"alt\+([a-z0-9])")
+# Both notebook widgets and the terminal need these bindings before a script runs.
 # Alt+B, Alt+F and Alt+D move by a word and delete one in the message box.
 TERMINAL_STROKES: Final = frozenset("bdf")
 SCRIPT_STROKES: Final = frozenset("abcdefghijklmnopqrstuvwxyz0123456789") - TERMINAL_STROKES
@@ -47,6 +49,10 @@ def chord(stroke: str) -> str:
 def refusal(keys: str) -> ScriptCode | None:
     """Why a script cannot have these keys, or None."""
     found = _SHAPE.fullmatch(keys)
+    if found is not None and found[1] not in TERMINAL_STROKES:
+        return None
+    from .block_lua_api import ScriptCode
+
     if found is None:
         return ScriptCode.KEY_UNSUPPORTED
-    return ScriptCode.KEY_RESERVED if found[1] in TERMINAL_STROKES else None
+    return ScriptCode.KEY_RESERVED

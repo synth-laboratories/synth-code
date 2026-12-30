@@ -322,11 +322,51 @@ fn format_stderr_tail(bytes: &[u8], max_bytes: usize) -> Option<String> {
     Some(joined)
 }
 
+#[cfg(test)]
 fn read_stderr_snippet(child: &mut std::process::Child) -> Option<String> {
     let stderr = child.stderr.take()?;
     let mut bytes = Vec::new();
     let _ = stderr.take(STDERR_READ_MAX_BYTES).read_to_end(&mut bytes);
     format_stderr_tail(&bytes, STDERR_SNIPPET_BYTES)
+}
+
+/// Drains `child.stderr` concurrently to EOF while retaining the trailing `STDERR_READ_MAX_BYTES`
+/// so >16 KiB of bootstrap output never pipe-deadlocks ahead of `wait_exit`.
+fn spawn_stderr_drain(
+    child: &mut std::process::Child,
+) -> std::io::Result<std::sync::mpsc::Receiver<Vec<u8>>> {
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("bootstrap_stderr_missing"))?;
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let limit = usize::try_from(STDERR_READ_MAX_BYTES).unwrap_or(65_536);
+    std::thread::Builder::new()
+        .name("default-pack-stderr".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        bytes.extend_from_slice(&chunk[..count]);
+                        if bytes.len() > limit.saturating_mul(2) {
+                            let drop_count = bytes.len() - limit;
+                            bytes.drain(..drop_count);
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if bytes.len() > limit {
+                let drop_count = bytes.len() - limit;
+                bytes.drain(..drop_count);
+            }
+            let _ = sender.send(bytes);
+        })?;
+    Ok(receiver)
 }
 
 /// Offline-seal every edition-eligible `default_on` backend pack permitted by user preference.
@@ -387,11 +427,30 @@ fn bootstrap_with_python(state_dir: &Path, python: Option<&std::ffi::OsStr>) -> 
         }
     };
     let deadline = Instant::now() + BOOTSTRAP_TIMEOUT;
-    match crate::child_deadline::wait_exit(&child, deadline)? {
+    let stderr_rx = match spawn_stderr_drain(&mut child) {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
+    };
+    let exit = match crate::child_deadline::wait_exit(&child, deadline) {
+        Ok(exit) => exit,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
+    };
+    match exit {
         crate::child_deadline::Exit::Exited => {
             let status = child.wait()?;
             if !status.success() {
-                let detail = read_stderr_snippet(&mut child);
+                let detail = stderr_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .ok()
+                    .and_then(|bytes| format_stderr_tail(&bytes, STDERR_SNIPPET_BYTES));
                 return record_all_failed(
                     state_dir,
                     &allowed,
@@ -575,6 +634,33 @@ mod tests {
             assert!(!status.success());
             assert_eq!(read_stderr_snippet(&mut child).as_deref(), Some(snippet.as_str()));
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_drain_handles_output_larger_than_pipe_buffer_without_deadlock() -> Result<()> {
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "head -c 32768 /dev/zero | tr '\\0' 'x' >&2; printf '\\nImportError: tail_after_flood\\n' >&2; exit 1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stderr_rx = spawn_stderr_drain(&mut child)?;
+        let exit = crate::child_deadline::wait_exit(&child, deadline)?;
+        assert!(matches!(exit, crate::child_deadline::Exit::Exited));
+        let status = child.wait()?;
+        assert!(!status.success());
+        let bytes = stderr_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("stderr drain did not finish")?;
+        let snippet = format_stderr_tail(&bytes, STDERR_SNIPPET_BYTES)
+            .context("expected tail snippet after large stderr")?;
+        assert!(snippet.ends_with("ImportError: tail_after_flood"), "{snippet}");
         Ok(())
     }
 }

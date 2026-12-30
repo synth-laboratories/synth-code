@@ -1,6 +1,5 @@
 use super::*;
 use crate::profiles;
-use anyhow::Context as _;
 
 fn ids(provider: &str) -> Result<Vec<&'static str>> {
     Ok(model_routes::provider(provider).context("provider routes")?.model_ids())

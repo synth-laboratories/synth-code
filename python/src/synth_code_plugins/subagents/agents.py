@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 from rich.cells import cell_len
 from synth_code.advice_words import advice_text
-from synth_code.agent_incidents import AgentIncident, Incident
+from synth_code.agent_incidents import SIGN_IN_NEEDED, AgentIncident, Incident
 from synth_code.agent_labels import (
     HANDOFF_LABELS,
     NODE_LABELS,
@@ -19,6 +19,7 @@ from synth_code.agent_labels import (
     Handoff,
     ago_label,
     elapsed_label,
+    public_role,
     wake_label,
 )
 from synth_code.agent_progress import AgentProgress
@@ -27,14 +28,12 @@ from synth_code.agent_stall import STALLED as STALLED_FACT
 from synth_code.agent_stall import Stall
 from synth_code.agent_state import AgentState
 from synth_code.automation_view import AutomationsView
-from synth_code.conversation import _wrapped, markdown_text
 from synth_code.labels import code_label, known_refusal
 from synth_code.limits import LIMITS
 from synth_code.render_types import Attention
 from synth_code.renderer_events import DelegationRefusal
 from synth_code.side_panel import ADVISOR_AGENT, handoff_lines, profile_side_agents
 from synth_code.side_quiet import is_quiet_acknowledgement
-from synth_code.slash import public_role
 from synth_code.subscriptions import tier_label
 from synth_code.terminal_automations import (
     AutomationControlOutcome,
@@ -277,7 +276,11 @@ class Agent:
 
     def said(self) -> str:
         """The first line of its last result, as the terminal reads it."""
-        return first_line(markdown_text(self.result, LIMITS.transcript_width)) if self.result else ""
+        if not self.result:
+            return ""
+        from synth_code.conversation import markdown_text
+
+        return first_line(markdown_text(self.result, LIMITS.transcript_width))
 
     def side_model(self, configured: str) -> str:
         if self.turn and self.state in ACTIVE and self.model:
@@ -469,6 +472,19 @@ class AgentPanels:
 
     def roster_rows(self, width: int) -> tuple:
         return tuple(self.row(key).heading(width) for key, _ in self._side_roster())
+
+    def side_health(self) -> tuple[int, int, int]:
+        """Enabled agents, those needing attention, and those waiting for sign-in."""
+        total = blocked = signed_out = 0
+        for key, agent in self._side_roster():
+            total += 1
+            held = self.progress.incidents.current(key)
+            if held is not None and held.needs_owner:
+                blocked += 1
+                signed_out += int(held.cause is Cause.SIGNED_OUT)
+            elif agent.state in _FAILED:
+                blocked += 1
+        return total, blocked, signed_out
 
     def side_summary(self) -> str:
         count = sum(1 for _ in self._side_roster())
@@ -684,7 +700,9 @@ class AgentPanels:
             self.agents[key].enabled = False
 
     def _advisor(self, config):
-        if not config.get("side"):
+        if not config.get("side") or any(
+            entry.get("name") == "advisor" and entry.get("enabled") is False for entry in config.get("agents") or ()
+        ):
             if advisor := self.agents.get("side"):
                 advisor.enabled = False
             return
@@ -955,6 +973,10 @@ class AgentPanels:
     def automation_summary(self) -> str:
         return self.automations.summary()
 
+    def open_automation(self, automation_id: str | None) -> None:
+        if self.automations.choose(automation_id):
+            self.enter()
+
     def set_automations(self, view: AutomationsView) -> None:
         self.automations.set_view(view)
         if self.group == "automations":
@@ -978,6 +1000,9 @@ class AgentPanels:
         hints = ("↑↓ · Enter open", "Enter open")
         if self.group == "side":
             hints = ("↑↓ select · Enter open", *hints)
+            if not self.drafting and self.focused:
+                hints = ("Enter open · p providers · d details · u disable",
+                         "p providers · d details · u disable", "p providers · d details", "p providers", *hints)
         # The row offers this one, so a narrow column names its key before the arrows.
         return _panel_title(label, width, *([f"Enter open · {keys}"] if keys else []), *([resume] if resume else []), *hints)
 
@@ -1005,7 +1030,8 @@ class AgentPanels:
         # A wake that changed nothing closes the incident of a missing sign-in, not its cause.
         if (held is not None and held.cause is Cause.SIGNED_OUT and agent.state not in ACTIVE) or (
                 held is None and agent.sign_in_required and standing in (Standing.FAILED, Standing.REFUSED)):
-            return AgentRow.signed_out(agent.name, unread=unread)
+            words = held.label if held is not None else SIGN_IN_NEEDED
+            return AgentRow.signed_out(agent.name, words, unread=unread)
         if held is not None and agent.state not in ACTIVE:
             standing = _INCIDENTS[held.kind]
             return AgentRow(agent.name, standing, standing.value, says=held.label, unread=unread)
@@ -1177,6 +1203,8 @@ class AgentPanels:
         if self.selected not in keys:
             self.selected = keys[0]
         if self.detail:
+            from synth_code.conversation import _wrapped, markdown_text
+
             agent = self.agents[self.selected]
             task = self.group == "subagents"
             row = self.row(self.selected)

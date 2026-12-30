@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..plugin_runtime._permission_contracts import canonical_path, path_contained_in_any
+from ..redact import redact, redact_value
 
 __all__ = [
     "ACP_PROTOCOL_VERSION",
@@ -147,11 +148,15 @@ class AcpProtocolError(Exception):
             raise ValueError("AcpProtocolError.error_code must be a non-empty string")
         if not isinstance(message, str) or not message:
             raise ValueError("AcpProtocolError.message must be a non-empty string")
+        error_code = redact(error_code)[0]
+        message = redact(message)[0]
+        clean = redact_value(dict(data or {}))
+        assert isinstance(clean, dict)
         super().__init__(f"{error_code}: {message}")
         self.code = code
         self.error_code = error_code
         self.message = message
-        self.data = dict(data) if data else {}
+        self.data = clean
 
     def to_jsonrpc_error(self) -> JsonRpcError:
         payload: dict[str, Any] = {"errorCode": self.error_code, **self.data}

@@ -9,7 +9,7 @@ from enum import StrEnum
 
 from synth_code.memory import Entry, EntryId, Scope
 
-__all__ = ["FeedbackKind", "FeedbackScope", "PressureRecord", "RecordState", "STORE"]
+__all__ = ["STORE", "FeedbackKind", "FeedbackScope", "PressureRecord", "RecordState"]
 
 STORE = "pressure"
 _SLUG = re.compile(r"[^a-z0-9]+")

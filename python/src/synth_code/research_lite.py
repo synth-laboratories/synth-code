@@ -7,21 +7,33 @@ import os
 import shlex
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
-from enum import StrEnum
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import index_target
-from .fault_words import why
 from .labels import code_label
-from .lite_plugins.discovery import LITE_COMMANDS, LITE_PLUGINS, ResearchInstall, command_offered, discover_install
-from .lite_plugins.following import followed_install
-from .lite_plugins.installer import LiteInstallRefused
-from .lite_plugins.setup import LITE_TITLES, PickerRow, install_for, picker
+from .research_index_text import about_hits, count, hit_details, mark
+from .research_lite_types import (
+    PLUGIN_TITLES,
+    EvidenceState,
+    ForgeInspection,
+    IndexHit,
+    IndexOpenResult,
+    IndexSearchResult,
+    IndexSearchSession,
+    ResearchLiteError,
+    ResearchPluginId,
+    ResearchRefusalCode,
+    ResearchSidebarEntry,
+    ResearchStatus,
+)
 from .research_process import CallTimedOut, Finished, run_call
-from .trial_answers import AnswersFrom, ExperimentRow, ExperimentsDisclosureProjection, model_line
+from .trial_answers import AnswersFrom, ExperimentRow, ExperimentsDisclosureProjection, cause_line, model_line
+
+if TYPE_CHECKING:
+    from .lite_plugins.discovery import LITE_PLUGINS, ResearchInstall, command_offered, discover_install
 
 __all__ = [
     "LITE_PLUGINS", "PLUGIN_TITLES", "RESEARCH_ORDER",
@@ -30,7 +42,29 @@ __all__ = [
     "ResearchInstall", "ResearchLiteClient", "ResearchLiteError",
     "ResearchPluginId", "ResearchRefusalCode", "ResearchSidebarEntry", "ResearchStatus",
     "command_offered", "discover_install", "dispatch_companion_rpc", "dispatch_owner_command", "dispatch_slash_command", "hillclimb_on",
+    "open_hit",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Defer lite_plugins discovery/install modules until a Research command runs."""
+    if name in {"LITE_COMMANDS", "LITE_PLUGINS", "ResearchInstall", "command_offered", "discover_install"}:
+        from .lite_plugins import discovery
+
+        return getattr(discovery, name)
+    if name == "followed_install":
+        from .lite_plugins.following import followed_install
+
+        return followed_install
+    if name == "LiteInstallRefused":
+        from .lite_plugins.installer import LiteInstallRefused
+
+        return LiteInstallRefused
+    if name in {"install_for", "picker"}:
+        from .lite_plugins import setup
+
+        return getattr(setup, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Protocol and display constants matching synth-research CLI contract.
 RESEARCH_PAYLOAD_MAX_BYTES = 262_144
@@ -38,202 +72,10 @@ RESEARCH_CLI_TIMEOUT_SECONDS = 15.0
 RESEARCH_EXCERPT_LIMIT = 240
 
 RESEARCH_ORDER: tuple[str, ...] = ("forge", "rhodes", "index", "hillclimb")
-PLUGIN_TITLES: Mapping[str, str] = {**LITE_TITLES, "hillclimb": "Hillclimb"}
 _RPC_ACTIONS = frozenset({"research-status", "research-toggle", "research-call", "research-experiments"})
 
 
-Runner = Callable[[list[str], Mapping[str, str], float], Finished]
-
-
-class ResearchPluginId(StrEnum):
-    FORGE, RHODES, INDEX, HILLCLIMB = "forge", "rhodes", "index", "hillclimb"
-
-
-class ResearchRefusalCode(StrEnum):
-    NOT_INSTALLED, PLUGIN_DISABLED = "not_installed", "plugin_disabled"
-    WORKSPACE_REQUIRED, INVALID_ARGUMENTS = "workspace_required", "invalid_arguments"
-    CLI_FAILED, CLI_TIMEOUT, MALFORMED_RESPONSE = "cli_failed", "cli_timeout", "malformed_response"
-    COMMAND_RENAMED, OTHER_WORKSPACE = "command_renamed", "other_workspace"
-    RECORD_MISSING, REVISION_CONFLICT, TRIAL_MISSING = "record_missing", "revision_conflict", "trial_missing"
-    ARTIFACT_MISSING, ARTIFACT_CHANGED = "artifact_missing", "artifact_changed"
-    MISSING, CHANGED, WITHDRAWN, INACCESSIBLE, NO_MATCH = "missing", "changed", "withdrawn", "inaccessible", "no_match"
-
-
-class EvidenceState(StrEnum):
-    VERIFIED, NONE, NO_MATCH = "verified", "none", "no_match"
-    MISSING, CHANGED, WITHDRAWN, INACCESSIBLE = "missing", "changed", "withdrawn", "inaccessible"
-
-    @property
-    def label(self) -> str:
-        return {
-            "verified": "Verified", "none": "None", "no_match": "No match", "missing": "Unavailable",
-            "changed": "Changed", "withdrawn": "Withdrawn", "inaccessible": "Inaccessible",
-        }[self.value]
-
-
-_HUMAN_LABELS: Mapping[str, str] = {
-    "not_installed": "Not installed", "plugin_disabled": "Disabled",
-    "workspace_required": "Workspace unavailable", "invalid_arguments": "Invalid arguments",
-    "cli_failed": "Stopped with an error", "cli_timeout": "Timed out", "malformed_response": "Answer not readable",
-    "record_missing": "No such record", "revision_conflict": "Revision conflict", "trial_missing": "No such trial",
-    "trial_conflict": "Trial conflict", "workspace_busy": "Workspace busy", "artifact_missing": "File no longer there",
-    "invalid_artifact": "File not accepted", "invalid_body": "Body not accepted", "invalid_title": "Title not accepted",
-    "invalid_kind": "Kind not accepted", "invalid_links": "Links not accepted", "invalid_decision": "Decision not accepted",
-    "invalid_reference": "Reference not accepted", "invalid_spec": "Trial settings not accepted",
-    "duplicate_record": "Record already there", "invalid_relation": "Relation not accepted", "invalid_id": "ID not accepted",
-    "invalid_case": "Trial case not accepted", "invalid_cursor": "Page not accepted", "unsupported_spec": "Trial settings not supported",
-    "dispatch_denied": "Trial not approved", "inference_not_enabled": "Model use is off",
-    "workspace_moved": "Made in another project folder",
-    "unsafe_database": "Research file not safe to open", "unsafe_journal": "Journal not safe to open",
-    "unsafe_workspace": "Project folder not safe to open",
-    "artifact_changed": "Changed", "missing": "Unavailable", "changed": "Changed",
-    "withdrawn": "Withdrawn", "withdrawn_or_missing": "Withdrawn", "inaccessible": "Inaccessible",
-    "denied": "Inaccessible", "no_match": "No match", "unknown_operation": "Unsupported operation",
-    "not_comparable": "Not comparable", "orchestra_cli_unavailable": "Controller unavailable",
-    "orchestra_diverged": "Replay mismatch", "orchestra_failed": "Controller failed",
-    "orchestra_refused": "Controller refused", "orchestra_verification_refused": "Controller refused",
-    "orchestra_verification_timeout": "Timed out", "orchestra_journal_missing": "Journal missing",
-    "orchestra_descriptor_missing": "Descriptor missing", "invalid_orchestra_report": "Controller report not readable",
-    "invalid_source": "Source not accepted", "invalid_query": "Search words not accepted", "invalid_offset": "Position not accepted",
-    "invalid_reader": "Reader not accepted", "no_reader": "No reader chosen", "unverified_answer": "Answer not verified",
-    "missing_or_duplicate_start": "Replay unavailable", "journal_conflict": "Journal conflict",
-    "command_renamed": "Reinstall", "other_workspace": "Other workspace",
-    "synth_code_unavailable": "Provider unavailable", "stand_in_unavailable": "Stand-in unavailable",
-    **{f"{role}_{state}": f"{role.capitalize()} {state}"
-       for role in ("candidate", "baseline") for state in ("running", "failed", "cancelled", "unknown")},
-}
-
-
-# The command that shows what there is.
-_WAYS_ON: Mapping[str, str] = {"record_missing": "/forge list", "trial_missing": "/rhodes list"}
-
-
-class ResearchLiteError(ValueError):
-    """Typed refusal raised by the Lite Research client bridge."""
-
-    def __init__(self, code: str, detail: str | None = None, *, plugin: str | None = None) -> None:
-        self.code = code
-        self.plugin = plugin
-        self.status_label = _HUMAN_LABELS.get(code, "Unavailable")
-        if code in _WAYS_ON:  # The command names the plugin, and the line is cut at 80 columns.
-            words = f"{self.status_label} · {_WAYS_ON[code]}"
-        else:
-            words = f"{PLUGIN_TITLES[plugin]} · {self.status_label}" if plugin in PLUGIN_TITLES else self.status_label
-        super().__init__(detail if detail else words)
-
-
-@dataclass(frozen=True, slots=True)
-class ResearchSidebarEntry:
-    id: str; label: str; title: str; is_lite: bool
-
-@dataclass(frozen=True, slots=True)
-class ResearchStatus:
-    workspace: Path
-    prefix: Path | None
-    installed: tuple[str, ...]
-    enabled: tuple[str, ...]
-    sidebar: tuple[ResearchSidebarEntry, ...]
-    picker: tuple[PickerRow, ...]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "workspace": str(self.workspace),
-            "prefix": str(self.prefix) if self.prefix is not None else None,
-            "installed": list(self.installed),
-            "enabled": list(self.enabled),
-            "sidebar": [asdict(item) for item in self.sidebar],
-            "picker": [row.to_dict() for row in self.picker],
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class ForgeInspection:
-    record_id: str
-    record: Mapping[str, Any] | None
-    history: tuple[Mapping[str, Any], ...]
-    links: tuple[Mapping[str, Any], ...]
-    evidence_state: EvidenceState
-    evidence_path: str | None = None
-    linked_from: tuple[Mapping[str, Any], ...] = ()
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.record_id, "record": dict(self.record) if self.record is not None else None,
-            "history": [dict(r) for r in self.history], "links": [dict(r) for r in self.links],
-            "evidence_state": self.evidence_state.value, "evidence_label": self.evidence_state.label,
-            "evidence_path": self.evidence_path, "linked_from": [dict(r) for r in self.linked_from],
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class IndexHit:
-    ref: str
-    sha: str
-    excerpt: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True, slots=True)
-class IndexSearchResult:
-    query: str
-    source: str | None
-    hits: tuple[IndexHit, ...]
-    state: EvidenceState
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"query": self.query, "source": self.source, "hits": [asdict(h) for h in self.hits], "state": self.state.value, "state_label": self.state.label}
-
-
-@dataclass(frozen=True, slots=True)
-class IndexOpenResult:
-    ref: str
-    sha: str
-    state: EvidenceState
-    body: str | None = None
-    offset: int = 0
-    summary: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"ref": self.ref, "sha": self.sha, "state": self.state.value, "state_label": self.state.label, "body": self.body, "offset": self.offset, "summary": self.summary}
-
-
-class IndexSearchSession:
-    """Preserves Index query and selection across evidence open and return."""
-
-    def __init__(self) -> None:
-        self.query: str = ""
-        self.source: str | None = None
-        self.hits: tuple[IndexHit, ...] = ()
-        self.selected_ref: str | None = None
-        self.opened: IndexOpenResult | None = None
-        # Results whose file no longer holds what the search found, as the index said when one was opened.
-        self.stale: dict[str, EvidenceState] = {}
-
-    def record_search(self, result: IndexSearchResult) -> None:
-        self.stale = {}
-        self.query, self.source, self.hits, self.opened = result.query, result.source, result.hits, None
-        if self.selected_ref not in {h.ref for h in result.hits}:
-            self.selected_ref = result.hits[0].ref if result.hits else None
-
-    def record_open(self, ref: str, result: IndexOpenResult) -> None:
-        self.selected_ref, self.opened = ref, result
-        self.checked(ref, result.state)
-
-    def checked(self, ref: str, state: EvidenceState) -> None:
-        self.stale.pop(ref, None)
-        if state is not EvidenceState.VERIFIED:
-            self.stale[ref] = state
-
-    def back_to_results(self) -> tuple[str, str | None, tuple[IndexHit, ...], str | None]:
-        self.opened = None
-        return self.query, self.source, self.hits, self.selected_ref
-
-    def results(self) -> dict[str, Any]:
-        """Close the opened source and give the app the search it came from."""
-        query, source, hits, selected = self.back_to_results()
-        return {"query": query, "source": source, "hits": [asdict(hit) for hit in hits], "selected_ref": selected}
+Runner = Callable[[list[str], str, Mapping[str, str], float], Finished]
 
 
 def _encode_json(value: Any) -> str:
@@ -242,7 +84,7 @@ def _encode_json(value: Any) -> str:
 
 def _map_evidence_error(code: str) -> EvidenceState:
     return {
-        "changed": EvidenceState.CHANGED, "artifact_changed": EvidenceState.CHANGED,
+        "changed": EvidenceState.CHANGED, "artifact_changed": EvidenceState.CHANGED, "moved": EvidenceState.MOVED,
         "withdrawn": EvidenceState.WITHDRAWN, "withdrawn_or_missing": EvidenceState.WITHDRAWN,
         "missing": EvidenceState.MISSING, "artifact_missing": EvidenceState.MISSING,
         "inaccessible": EvidenceState.INACCESSIBLE, "denied": EvidenceState.INACCESSIBLE,
@@ -260,6 +102,8 @@ class ResearchLiteClient:
         # A plugin reaches a model through this Synth Code, wherever it is installed, and not through an older one beside it.
         self._environ = {"SYNTH_CODE_PYTHON": sys.executable} | dict(os.environ if environ is None else environ)
         self._timeout = timeout_seconds
+        from .lite_plugins.following import followed_install
+
         self.install, self.update = followed_install(self._environ, read_only=read_only)
 
     @property
@@ -267,6 +111,8 @@ class ResearchLiteClient:
         return self.workspace / ".synth" / "research" / "local.sqlite"
 
     def invoke(self, plugin: str, operation: str, payload: Mapping[str, Any] | None = None, *, timeout_seconds: float | None = None, run: Runner = run_call) -> Any:
+        from .lite_plugins.discovery import LITE_COMMANDS, LITE_PLUGINS
+
         if plugin not in LITE_COMMANDS:
             raise ResearchLiteError(ResearchRefusalCode.INVALID_ARGUMENTS)
         lite_tag = plugin if plugin in LITE_PLUGINS else None
@@ -277,9 +123,9 @@ class ResearchLiteClient:
         encoded = _encode_json({} if payload is None else dict(payload))
         if len(encoded.encode("utf-8")) > RESEARCH_PAYLOAD_MAX_BYTES:
             raise ResearchLiteError(ResearchRefusalCode.INVALID_ARGUMENTS, plugin=lite_tag)
-        command = [str(self.install.cli_path), "--workspace", str(self.workspace), plugin, operation, encoded]
+        command = [str(self.install.cli_path), "--workspace", str(self.workspace), plugin, operation, "-"]  # Any program can read another's arguments.
         try:
-            finished = run(command, self._environ, self._timeout if timeout_seconds is None else timeout_seconds)
+            finished = run(command, encoded, self._environ, self._timeout if timeout_seconds is None else timeout_seconds)
         except CallTimedOut as exc:
             raise ResearchLiteError(ResearchRefusalCode.CLI_TIMEOUT, plugin=lite_tag) from exc
         raw_out = finished.stdout.strip()
@@ -291,7 +137,8 @@ class ResearchLiteClient:
             raise ResearchLiteError(ResearchRefusalCode.MALFORMED_RESPONSE, plugin=lite_tag) from exc
         if finished.status != 0 or (isinstance(parsed, dict) and "error" in parsed and len(parsed) == 1):
             code = str(parsed.get("error", ResearchRefusalCode.CLI_FAILED)) if isinstance(parsed, dict) else ResearchRefusalCode.CLI_FAILED.value
-            raise ResearchLiteError(code, plugin=lite_tag)
+            line = parsed.get("line") if isinstance(parsed, dict) else None
+            raise ResearchLiteError(code, plugin=lite_tag, line=line if type(line) is int else 0)
         return parsed
 
     def _list(self, plugin: str, op: str, payload: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -302,6 +149,9 @@ class ResearchLiteClient:
         return dict(self.invoke(plugin, op, payload))
 
     def status(self, *, hillclimb_enabled: bool = False) -> ResearchStatus:
+        from .lite_plugins.discovery import LITE_PLUGINS
+        from .lite_plugins.setup import picker
+
         grants: dict[str, bool] = {name: False for name in self.install.installed}
         if self.install.installed and self.db_path.is_file():
             raw = self.invoke("research", "list", {})
@@ -316,6 +166,8 @@ class ResearchLiteClient:
         return ResearchStatus(self.workspace, self.install.prefix, self.install.installed, ordered, sidebar, picker(self.install, frozenset(enabled_set), self.update))
 
     def set_enabled(self, plugin: str, enabled: bool, *, hillclimb_enabled: bool = False) -> ResearchStatus:
+        from .lite_plugins.discovery import LITE_PLUGINS
+
         if plugin not in LITE_PLUGINS:
             raise ResearchLiteError(ResearchRefusalCode.INVALID_ARGUMENTS)
         if not self.install.has_plugin(plugin):
@@ -325,12 +177,18 @@ class ResearchLiteClient:
 
     def turn_on(self, plugin: str, *, hillclimb_enabled: bool = False) -> ResearchStatus:
         """Turn PLUGIN on in this workspace, and install it from this package when it is not there."""
+        from .lite_plugins.discovery import LITE_PLUGINS
+
         if plugin in LITE_PLUGINS and not self.install.has_plugin(plugin):
             self.bring(frozenset({plugin}))
         return self.set_enabled(plugin, True, hillclimb_enabled=hillclimb_enabled)
 
     def bring(self, plugins: frozenset[str]) -> Path | None:
         """Install these plugins in this package's version, with the access it needs; return a kept old program."""
+        from .lite_plugins.following import followed_install
+        from .lite_plugins.installer import LiteInstallRefused
+        from .lite_plugins.setup import install_for
+
         try:
             kept = install_for(plugins, self.install, self._environ)
         except LiteInstallRefused as error:
@@ -396,27 +254,34 @@ class ResearchLiteClient:
     def index_search(self, query: str, source: str | None = None) -> IndexSearchResult:
         raw = self.invoke("index", "search", {"query": query, **({"source": source} if source is not None else {})})
         hits = tuple(
-            IndexHit(str(r["ref"]), str(r["sha"]), str(r.get("excerpt", ""))[:RESEARCH_EXCERPT_LIMIT])
+            IndexHit(str(r["ref"]), str(r["sha"]), str(r.get("excerpt", ""))[:RESEARCH_EXCERPT_LIMIT],
+                     int(r.get("offset", 0)), int(r.get("line", 0)), tuple(map(str, r.get("missing", ()))), r.get("weak") is True, str(r.get("shows") or ""))
             for r in (raw if isinstance(raw, list) else []) if isinstance(r, dict) and "ref" in r and "sha" in r
         )
         return IndexSearchResult(query, source, hits, EvidenceState.VERIFIED if hits else EvidenceState.NO_MATCH)
 
-    def index_open(self, ref: str, sha: str, *, offset: int = 0) -> IndexOpenResult:
+    def index_open(self, ref: str, sha: str, *, offset: int | None = None) -> IndexOpenResult:
         try:
-            raw = self.invoke("index", "open", {"ref": ref, "sha": sha, "offset": offset})
+            raw = self.invoke("index", "open", {"ref": ref, "sha": sha, **({} if offset is None else {"offset": offset})})
         except ResearchLiteError as exc:
-            if exc.code in ("changed", "missing", "withdrawn", "withdrawn_or_missing", "inaccessible", "denied"):
-                return IndexOpenResult(ref, sha, _map_evidence_error(exc.code), offset=offset)
+            if exc.code in ("changed", "moved", "missing", "withdrawn", "withdrawn_or_missing", "inaccessible", "denied"):
+                return IndexOpenResult(ref, sha, _map_evidence_error(exc.code), offset=offset or 0, moved_to=exc.line)
             raise
         return IndexOpenResult(
             str(raw.get("ref", ref)), str(raw.get("sha", sha)), EvidenceState.VERIFIED,
-            str(raw.get("body", "")), int(raw.get("offset", offset)),
+            str(raw.get("body", "")), int(raw.get("offset", 0)),
             str(raw["summary"]) if raw.get("summary") is not None else None,
         )
 
 
-def _count(number: int, noun: str) -> str:
-    return f"{number} {noun}{'' if number == 1 else 's'}"
+def open_hit(client: ResearchLiteClient, hit: IndexHit, found: IndexSearchSession) -> IndexOpenResult:
+    """Open a result of the last search. If its file was edited since, say whether the same text is still in it, on another line.
+    Index Lite says so itself until any search has read the new file. After that only this search still has the text."""
+    opened = client.index_open(hit.ref, hit.sha, offset=hit.offset)
+    if opened.state is not EvidenceState.CHANGED:
+        return opened
+    now = {again.line for again in client.index_search(found.query, source=found.source).hits if (again.ref, again.excerpt) == (hit.ref, hit.excerpt)}
+    return replace(opened, state=EvidenceState.MOVED, moved_to=min(now)) if now and hit.line not in now else opened
 
 
 def _required(arg: str, usage: str) -> str:
@@ -427,6 +292,20 @@ def _required(arg: str, usage: str) -> str:
 
 def _format_score(score: Any) -> str:
     return "Exact match —" if score is None else f"Exact match {round(float(score) * 100)}%"
+
+
+def _format_elapsed_ms(elapsed_ms: Any) -> str:
+    if isinstance(elapsed_ms, bool) or not isinstance(elapsed_ms, (int, float)):
+        return "—"
+    return f"{elapsed_ms} ms"
+
+
+def _format_delta(delta: Any) -> str:
+    if delta is None or isinstance(delta, bool) or not isinstance(delta, (int, float)):
+        return "Delta —"
+    delta_pct = round(float(delta) * 100)
+    sign = "+" if delta_pct >= 0 else ""
+    return f"Delta {sign}{delta_pct}%"
 
 
 def _parse_json_object(raw: str) -> dict[str, Any]:
@@ -460,18 +339,13 @@ def _format_index_hits(query: str, hits: tuple[IndexHit, ...], selected_ref: str
     """The query, one line per result and the selected result's excerpt. A STALE result says so in place of its excerpt."""
     if not hits:
         return f"Index · {query}\nNo match"
-    lines = [f"Index · {query}"]
+    lines = [f"Index · {query}", *filter(None, [about_hits(hits)])]
     # The number is what `/index open` takes.
     for number, hit in enumerate(hits, 1):
-        says = f" · {stale[hit.ref].label}" if hit.ref in stale else ""
-        lines.append(f"{'›' if hit.ref == selected_ref else ' '} {number} · {index_target.shown_name(hit.ref)}{says}")
+        lines.append(" · ".join(filter(None, (f"{'›' if hit.ref == selected_ref else ' '} {number}", index_target.shown_name(hit.ref), mark(hit, stale)))))
     # Long rows wrap to the edge, so the excerpt starts there too.
-    lines.extend(" ".join(hit.excerpt.split()) for hit in hits if hit.ref == selected_ref and hit.excerpt and hit.ref not in stale)
+    lines.extend(text for hit in hits if hit.ref == selected_ref and hit.ref not in stale for text in hit_details(hit))
     return "\n".join(lines)
-
-
-def _sources(count: int) -> str:
-    return f"Index · {_count(count, 'source')}"
 
 
 def linked_from_lines(info: ForgeInspection) -> list[str]:
@@ -493,7 +367,7 @@ def _handle_forge(client: ResearchLiteClient, rest: str) -> str:
         return "\n".join([f"Forge · {arg}", *(f"v{r['revision']} · {r['title']}" for r in rows)]) if rows else f"Forge · {arg}\nNo revisions"
     if op == "graph":
         rows = client.forge_graph()
-        return "\n".join(["Forge · Graph", *(f"{r['id']} · {_count(len(r.get('links', [])), 'link')}" for r in rows)]) if rows else "Forge · Graph empty"
+        return "\n".join(["Forge · Graph", *(f"{r['id']} · {count(len(r.get('links', [])), 'link')}" for r in rows)]) if rows else "Forge · Graph empty"
     if op in ("inspect", "open"):
         tokens = shlex.split(arg)
         if not tokens or len(tokens) > 2:
@@ -546,19 +420,18 @@ def _handle_rhodes(client: ResearchLiteClient, rest: str) -> str:
         t = client.rhodes_status(_required(arg, "Usage: /rhodes status ID"))
         # A Rhodes that does not say who answered may still name a stand-in in its trace.
         trace = client.rhodes_trace(arg) if AnswersFrom.read(t) is AnswersFrom.NOT_SAID else ()
-        return "\n".join([f"{t['id']} · {code_label(str(t['state']))}", model_line(t, trace), f"{t['finished']}/{t['total']} rollouts · {_format_score(t.get('score'))}"])
+        return "\n".join(filter(None, [f"{t['id']} · {code_label(str(t['state']))}", cause_line(t), model_line(t, trace), f"{t['finished']}/{t['total']} rollouts · {_format_score(t.get('score'))}"]))
     if op == "stream":
         cursor = _parse_nonneg_int(arg, "Usage: /rhodes stream [CURSOR]") if arg else 0
         data = client.rhodes_stream(cursor)
         events = data.get("events", [])
-        return "\n".join([f"Rhodes stream · cursor {data.get('cursor', 0)} · {_count(len(events), 'event')}", *(f"#{e['seq']} {code_label(str(e['kind']))} · {e['object']}" for e in events)])
+        return "\n".join([f"Rhodes stream · cursor {data.get('cursor', 0)} · {count(len(events), 'event')}", *(f"#{e['seq']} {code_label(str(e['kind']))} · {e['object']}" for e in events)])
     if op == "cancel":
         t = client.rhodes_cancel(_required(arg, "Usage: /rhodes cancel ID"))
         return f"{t['id']} · {code_label(str(t['state']))}"
     if op == "reconcile":
         t = client.rhodes_reconcile(_required(arg, "Usage: /rhodes reconcile ID"))
-        because = f" · {said}" if (said := why(ValueError(str(t.get("reason") or "")))) else ""
-        return f"{t['id']} · {code_label(str(t['state']))}{because}"
+        return " · ".join(filter(None, (t["id"], code_label(str(t["state"])), cause_line(t))))
     if op == "trace":
         steps = client.rhodes_trace(_required(arg, "Usage: /rhodes trace ID"))
         if not steps:
@@ -566,7 +439,7 @@ def _handle_rhodes(client: ResearchLiteClient, rest: str) -> str:
         return "\n".join([
             # Each stored step names who answered it, and one trial has one source.
             f"Rhodes · {arg}{AnswersFrom.read(steps[0], 'provider').said}",
-            *(f"Rollout {int(s['step']) + 1} · {'Passed' if s.get('matched') else 'Missed'} · {s.get('elapsed_ms', 0)} ms" for s in steps),
+            *(f"Rollout {int(s['step']) + 1} · {'Passed' if s.get('matched') else 'Missed'} · {_format_elapsed_ms(s.get('elapsed_ms'))}" for s in steps),
         ])
     if op == "compare":
         if arg.startswith("{"):
@@ -580,17 +453,15 @@ def _handle_rhodes(client: ResearchLiteClient, rest: str) -> str:
         if not trial_id or not baseline_id:
             raise ResearchLiteError(ResearchRefusalCode.INVALID_ARGUMENTS, "Usage: /rhodes compare ID BASELINE")
         cmp = client.rhodes_compare(trial_id, baseline_id)
-        delta_pct = round(float(cmp.get("delta", 0.0)) * 100)
-        sign = "+" if delta_pct >= 0 else ""
-        return f"Compare · {trial_id} vs {baseline_id}\nCandidate {_format_score(cmp.get('candidate'))} · Baseline {_format_score(cmp.get('baseline'))} · Delta {sign}{delta_pct}%{AnswersFrom.read(cmp, 'candidate_from').said}"
+        return f"Compare · {trial_id} vs {baseline_id}\nCandidate {_format_score(cmp.get('candidate'))} · Baseline {_format_score(cmp.get('baseline'))} · {_format_delta(cmp.get('delta'))}{AnswersFrom.read(cmp, 'candidate_from').said}"
     if op == "export":
         data = client.rhodes_export(_required(arg, "Usage: /rhodes export ID"))
         t = data["trial"]
-        lines = [f"{t['id']} · {code_label(str(t['state']))}", f"{t['finished']}/{t['total']} rollouts · {_format_score(t.get('score'))}{AnswersFrom.read(t).said}"]
+        lines = [f"{t['id']} · {code_label(str(t['state']))}", *filter(None, [cause_line(t)]), f"{t['finished']}/{t['total']} rollouts · {_format_score(t.get('score'))}{AnswersFrom.read(t).said}"]
         if isinstance(data.get("orchestra"), dict):
             orch = data["orchestra"]
             lines.append(f"Controller · {code_label(str(orch.get('decision', '')))} · #{orch.get('sequence', 0)}")
-        lines.extend(f"Rollout {int(s['step']) + 1} · {'Passed' if s.get('matched') else 'Missed'} · {s.get('elapsed_ms', 0)} ms" for s in data.get("trace", []))
+        lines.extend(f"Rollout {int(s['step']) + 1} · {'Passed' if s.get('matched') else 'Missed'} · {_format_elapsed_ms(s.get('elapsed_ms'))}" for s in data.get("trace", []))
         return "\n".join(lines)
     if op == "replay":
         receipt = client.rhodes_replay(_required(arg, "Usage: /rhodes replay ID"))
@@ -617,7 +488,7 @@ def _handle_rhodes(client: ResearchLiteClient, rest: str) -> str:
         )
         if op == "orchestra_replay" and descriptor_path is None:
             status = "Replay verified" if report.get("parity") is True else "Replay mismatch"
-            return f"Controller · {status} · {_count(int(report.get('external_calls', 0)), 'external call')}"
+            return f"Controller · {status} · {count(int(report.get('external_calls', 0)), 'external call')}"
         summary = report.get("status") or report.get("decision") or report.get("schema", "verified")
         return f"Controller · {str(summary).capitalize()} · {journal_path}"
     raise ResearchLiteError(ResearchRefusalCode.INVALID_ARGUMENTS, "Usage: /rhodes [list|submit|status|stream|trace|cancel|compare|reconcile|export|replay|orchestra_inspect|orchestra_replay]")
@@ -638,10 +509,12 @@ def _open_index(client: ResearchLiteClient, session: IndexSearchSession, typed: 
         case index_target.NotIndexed():
             return f"Index · {typed}\nNot in the index"
         case index_target.Target(ref, sha):
-            opened = client.index_open(ref, sha)
+            hit = next((found for found in session.hits if (found.ref, found.sha) == (ref, sha)), None)
+            opened = open_hit(client, hit, session) if hit else client.index_open(ref, sha)
     session.record_open(ref, opened)
     if opened.state is not EvidenceState.VERIFIED:
-        return f"Index · {index_target.shown_name(ref)}\n{opened.state.label}"
+        now_at = f" · line {opened.moved_to}" if opened.moved_to else ""
+        return f"Index · {index_target.shown_name(ref)}\n{opened.state.label}{now_at}"
     return f"Index · {index_target.shown_name(opened.ref)}\n{opened.summary or opened.body or ''}"
 
 
@@ -659,14 +532,14 @@ def _handle_index(client: ResearchLiteClient, owner: Any, rest: str) -> str:
         # The file may have changed since the search, and its excerpt is on screen again.
         shown = next((hit for hit in hits if hit.ref == selected), None)
         if shown is not None:
-            session.checked(shown.ref, client.index_open(shown.ref, shown.sha).state)
+            session.checked(shown.ref, open_hit(client, shown, session).state)
         return _format_index_hits(query, hits, selected, session.stale)
     if op == "add":
-        return _sources(len(client.index_add(arg)))
+        return f"Index · {count(len(client.index_add(arg)), 'source')}"
     if op == "remove":
-        return _sources(len(client.index_remove(arg)))
+        return f"Index · {count(len(client.index_remove(arg)), 'source')}"
     if op == "refresh":
-        return f"Index · {_count(int(client.index_refresh().get('documents', 0)), 'document')}"
+        return f"Index · {count(int(client.index_refresh().get('documents', 0)), 'document')}"
     if op == "search":
         source, query = None, arg
         if arg.startswith("{"):
@@ -803,7 +676,7 @@ def dispatch_companion_rpc(local: Any, action: str, arguments: Mapping[str, Any]
     if plugin == "index" and operation == "open":
         if not payload.get("ref") or payload.get("sha") is None:
             raise ResearchLiteError(ResearchRefusalCode.INVALID_ARGUMENTS, plugin="index")
-        offset = _parse_nonneg_int(payload.get("offset", 0), "invalid_arguments")
+        offset = None if payload.get("offset") is None else _parse_nonneg_int(payload["offset"], "invalid_arguments")
         opened = client.index_open(str(payload["ref"]), str(payload["sha"]), offset=offset)
         _session_for(local, client.workspace).record_open(str(payload["ref"]), opened)
         return {"result": opened.to_dict()}

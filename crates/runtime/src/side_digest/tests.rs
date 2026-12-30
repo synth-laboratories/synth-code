@@ -181,6 +181,7 @@ fn stepped_workspace_evaluate_tool_row_uses_real_tool_name() -> Result<()> {
         touched: Vec::new(),
         inferred: false,
         replaced_by: None,
+        folder: None,
         path: None,
     };
     facts.adapter_update(AdapterFact::ToolStarted(adapter_call(None, None)))?;

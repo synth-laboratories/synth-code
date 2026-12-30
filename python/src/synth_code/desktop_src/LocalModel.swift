@@ -19,10 +19,18 @@ final class LocalModel {
   private var active: UUID?
   private var idle: Task<Void, Never>?
 
+  nonisolated private static var defaultDirectory: String? {
+    #if DEBUG
+    if let override = ProcessInfo.processInfo.environment["SYNTH_CODE_LOCAL_MODELS"] {
+      return override
+    }
+    #endif
+    return Bundle.main.object(forInfoDictionaryKey: "SynthCodeSpeechPack") as? String
+  }
+
   init(
     _ route: Route,
-    directory: String? = ProcessInfo.processInfo.environment["SYNTH_CODE_LOCAL_MODELS"]
-      ?? (Bundle.main.object(forInfoDictionaryKey: "SynthCodeSpeechPack") as? String),
+    directory: String? = LocalModel.defaultDirectory,
     runner: URL? = Bundle.main.url(forResource: "ModelRunner", withExtension: "py")
   ) {
     self.route = route
@@ -84,7 +92,7 @@ final class LocalModel {
     return try await request(["frames": pcm.count / 4, "rate": rate, "language": language], pcm)
   }
 
-  private func request(_ args: Object, _ audio: Data) async throws -> String {
+  private func request(_ args: [String: any Sendable], _ audio: Data) async throws -> String {
     guard active == nil else { throw Failure.busy }
     let pipe = try attach()
     let id = UUID()
@@ -147,7 +155,7 @@ private final class ModelPipe: @unchecked Sendable {
 
   deinit { stop() }
 
-  func exchange(_ args: Object, _ audio: Data) async throws -> String {
+  func exchange(_ args: [String: any Sendable], _ audio: Data) async throws -> String {
     try await withCheckedThrowingContinuation { continuation in
       queue.async {
         do { continuation.resume(returning: try self.frame(args, audio)) } catch {
@@ -157,7 +165,7 @@ private final class ModelPipe: @unchecked Sendable {
     }
   }
 
-  private func frame(_ args: Object, _ audio: Data) throws -> String {
+  private func frame(_ args: [String: any Sendable], _ audio: Data) throws -> String {
     dispatchPrecondition(condition: .onQueue(queue))
     sequence += 1
     var fields = args

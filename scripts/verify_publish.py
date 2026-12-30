@@ -18,23 +18,24 @@ import tomllib
 import urllib.error
 import urllib.request
 import zipfile
-from datetime import date
 from dataclasses import dataclass
-from enum import StrEnum
 from email.parser import BytesParser
+from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 try:
     import backend_wheels
+    import elf_floor
 except ModuleNotFoundError:
-    from scripts import backend_wheels
+    from scripts import backend_wheels, elf_floor
 
 __all__ = [
     "PublishRefusal",
     "PublishRefused",
     "bounded_file",
     "require",
+    "requires_qualification",
     "verify",
     "verify_checked_out",
     "verify_registry_payload",
@@ -44,7 +45,7 @@ __all__ = [
 PROJECT = "synth-code"
 REPOSITORY = "synth-laboratories/synth-code"
 STABLE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
-NIGHTLY = re.compile(STABLE.pattern + r"\.dev([0-9]{8})[0-9]{2}")
+NIGHTLY = re.compile(STABLE.pattern + r"\.dev[1-9][0-9]{0,3}")
 
 NATIVE = "synth_code/native/synth-code-runtime"
 NATIVE_MANIFEST = "synth_code/native/manifest.json"
@@ -52,10 +53,12 @@ NATIVE_PREFIX = "synth_code/native/"
 # The installer refuses a wheel that does not list its dependencies with their checksums.
 DEPENDENCY_LOCK = "synth_code/requirements.lock"
 # Wheel platform tag -> the native platform `package.py` binds into native/manifest.json.
-# A release ships exactly this set, all built from one export of one source commit.
+# A release ships exactly this set, all built from one export of one source commit. One Linux wheel
+# ships under two tags; installer.EARLIER_LINUX_TAG says why and until when.
 RELEASE_PLATFORMS = {
     "macosx_15_0_arm64": "macosx_15_0_arm64",
-    "manylinux_2_39_x86_64": "manylinux_2_39_x86_64",
+    "manylinux_2_34_x86_64": "manylinux_2_34_x86_64",
+    "manylinux_2_39_x86_64": "manylinux_2_34_x86_64",
 }
 # The macOS wheel alone carries the Lua host of the app's notebook and the record of its bytes.
 # `scripts/package.py` compiles it there; the export holds its source, `crates/lua-host`.
@@ -123,6 +126,8 @@ class PublishRefusal(StrEnum):
     RUNTIME_NOT_EXECUTABLE = "publish_runtime_not_executable"
     WHEEL_IDENTITY_MISMATCH = "publish_wheel_identity_mismatch"
     WHEEL_TAG_MISMATCH = "publish_wheel_tag_mismatch"
+    SECOND_NAME_DIFFERS = "publish_second_name_differs"
+    LINUX_FLOOR_MISMATCH = "publish_linux_floor_mismatch"
     DEPENDENCY_LOCK_INCOMPLETE = "publish_dependency_lock_incomplete"
     WHEELS_PYTHON_DIFFER = "publish_wheels_python_differ"
     APP_LUA_HOST_UNBOUND = "publish_app_lua_host_unbound"
@@ -154,13 +159,9 @@ class Channel(StrEnum):
 
 def release_version(version: str, channel: Channel) -> str:
     pattern = NIGHTLY if channel is Channel.NIGHTLY else STABLE
-    match = pattern.fullmatch(version)
-    refuse_unless(match is not None, PublishRefusal.REQUEST_INVALID, "request", f"invalid {channel} version: {version}")
-    if channel is Channel.NIGHTLY and match is not None:
-        try:
-            date.fromisoformat(match[1])
-        except ValueError as error:
-            raise PublishRefused(PublishRefusal.REQUEST_INVALID, "request", "nightly date is invalid") from error
+    refuse_unless(
+        pattern.fullmatch(version), PublishRefusal.REQUEST_INVALID, "request", f"invalid {channel} version: {version}",
+    )
     return version
 
 
@@ -256,6 +257,7 @@ def verify_source(
     shown = subprocess.run(
         ["git", "--no-replace-objects", "-C", repo, "show", f"{commit}:{pyproject}"],
         capture_output=True,
+        check=False,
         timeout=15,
     )
     refuse_unless(
@@ -281,6 +283,78 @@ class WheelEntry:
     source_commit: str
 
 
+# SUB-1616. The approved manifest commits to private reports without publishing their contents.
+REQUIRED_CHECKS = {
+    "hosted_security": {"core", "web", "image", "dependencies", "access", "migration_rollback"},
+    "oss_security": {"export", "dependencies", "mac_wheel", "linux_wheel", "installer", "approvals"},
+    "installed_tui": {"clean", "screen", "provider", "journal", "approval"},
+    "installed_mac": {"recovery", "offline_notebook", "shared_session", "session_isolation"},
+}
+MAX_AGE_SECONDS = 24 * 60 * 60
+
+
+def candidate_digest(manifest: dict) -> str:
+    identity = {key: manifest[key] for key in MANIFEST_FIELDS}
+    return sha(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode())
+
+
+def draft_assets(release: dict, *, release_id: str, commit: str, version: str) -> dict[str, int]:
+    """Select only the public PyPI payload from a draft on this exact commit."""
+    require(re.fullmatch(r"[1-9][0-9]{0,18}", release_id), "Invalid release ID")
+    require(type(release.get("id")) is int and str(release["id"]) == release_id
+            and release.get("draft") is True and release.get("prerelease") is False
+            and release.get("tag_name") == f"{PROJECT}-v{version}"
+            and release.get("target_commitish") == commit
+            and re.fullmatch(r"[0-9a-f]{40}", commit), "Wrong release draft or source")
+    expected = {wheel_filename(platform, version): MAX_BYTES for platform in RELEASE_PLATFORMS}
+    expected["publish-manifest.json"] = 16_384
+    rows = release.get("assets")
+    require(isinstance(rows, list) and len(rows) == len(expected), "Unexpected draft asset count")
+    selected = {}
+    for row in rows:
+        require(isinstance(row, dict), "Invalid draft asset")
+        name, asset_id, size = row.get("name"), row.get("id"), row.get("size")
+        require(isinstance(name, str) and name in expected and name not in selected
+                and type(asset_id) is int and asset_id > 0 and asset_id not in selected.values()
+                and type(size) is int and 0 < size <= expected[name]
+                and row.get("state") == "uploaded", "Invalid or duplicate draft asset")
+        selected[name] = asset_id
+    return selected
+
+
+def requires_qualification(version: str) -> bool:
+    """The stable evidence requirement started at 0.0.8 and carries forward."""
+    if NIGHTLY.fullmatch(version):
+        return False
+    release_version(version, Channel.STABLE)
+    return tuple(map(int, version.split("."))) >= (0, 0, 8)
+
+
+def verify_qualification(manifest: dict, *, now: int) -> None:
+    """Require four current receipts for these exact artifacts before stable promotion."""
+    receipts = manifest.get("qualification")
+    require(isinstance(receipts, dict) and set(receipts) == REQUIRED_CHECKS.keys(),
+            "Stable promotion requires hosted and OSS security, installed TUI and Mac evidence")
+    candidate = candidate_digest(manifest)
+    reports = set()
+    for lane, row in receipts.items():
+        require(isinstance(row, dict) and set(row) == {
+            "candidate_sha256", "report_sha256", "completed_at", "passed", "failed", "skipped", "checks"
+        }, f"{lane}: invalid receipt fields")
+        require(row["candidate_sha256"] == candidate, f"{lane}: candidate changed")
+        stamp = row["completed_at"]
+        require(type(stamp) is int and 0 <= now - stamp <= MAX_AGE_SECONDS,
+                f"{lane}: stale or future evidence")
+        require(all(type(row[k]) is int for k in ("passed", "failed", "skipped"))
+                and row["passed"] >= len(REQUIRED_CHECKS[lane]) and row["failed"] == row["skipped"] == 0,
+                f"{lane}: failed, empty or incomplete")
+        require(row["checks"] == sorted(REQUIRED_CHECKS[lane]), f"{lane}: required coverage changed")
+        digest = row["report_sha256"]
+        require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                and digest != "0" * 64 and digest not in reports, f"{lane}: invalid or reused report")
+        reports.add(digest)
+
+
 def parse_manifest(raw: bytes, *, version: str) -> tuple[dict, tuple[WheelEntry, ...]]:
     manifest = json.loads(raw)
     schema = manifest.get("schema") if isinstance(manifest, dict) else None
@@ -291,7 +365,7 @@ def parse_manifest(raw: bytes, *, version: str) -> tuple[dict, tuple[WheelEntry,
         f"schema {schema!r}" + (" is retired (single-wheel)" if schema in RETIRED_SCHEMAS else "") + f"; expected {SCHEMA}",
     )
     refuse_unless(
-        set(manifest) == MANIFEST_FIELDS,
+        set(manifest) == MANIFEST_FIELDS | ({"qualification"} if requires_qualification(version) else set()),
         PublishRefusal.MANIFEST_INVALID,
         "manifest",
         f"fields {sorted(manifest)}",
@@ -351,6 +425,8 @@ def parse_manifest(raw: bytes, *, version: str) -> tuple[dict, tuple[WheelEntry,
         "manifest",
         f"release wheels must share one source commit: {commits}",
     )
+    if requires_qualification(version):
+        verify_qualification(manifest, now=int(time.time()))
     return manifest, wheels
 
 
@@ -501,7 +577,33 @@ def verify_wheel(assets: Path, entry: WheelEntry, *, version: str) -> dict[str, 
         stage,
         f"Tag={fields.get_all('Tag')} Root-Is-Purelib={fields['Root-Is-Purelib']}",
     )
+    if entry.platform != APP_PLATFORM:
+        verify_linux_floor({name: data for name, (data, _) in entries.items()}, entry.platform, entry.native_platform)
     return entries
+
+
+def verify_linux_floor(files: dict[str, bytes], platform: str, native_platform: str) -> None:
+    """The native platform is the glibc that the programs, companions included, ask for; no name promises more."""
+    stage = f"wheel:{platform}"
+    try:
+        floor, named = elf_floor.floor(files), elf_floor.tag_version(platform)
+    except elf_floor.ElfRefused as error:
+        raise PublishRefused(PublishRefusal.LINUX_FLOOR_MISMATCH, stage, str(error)) from error
+    refuse_unless(
+        floor.tag == native_platform and floor.version <= named, PublishRefusal.LINUX_FLOOR_MISMATCH, stage, str(floor),
+    )
+
+
+def verify_second_names(wheels: dict[str, dict[str, tuple[bytes, int]]], version: str) -> None:
+    """Wheels of one native platform are one package: only the tag in WHEEL, and so RECORD, may differ."""
+    dist = f"synth_code-{version}.dist-info"
+    for platform, native in RELEASE_PLATFORMS.items():
+        one, other = wheels[platform], wheels[native]
+        differ = sorted(name for name in one.keys() | other.keys() if one.get(name) != other.get(name))
+        refuse_unless(
+            platform == native or set(differ) <= {f"{dist}/WHEEL", f"{dist}/RECORD"},
+            PublishRefusal.SECOND_NAME_DIFFERS, "cross_wheel", f"{platform} vs {native}: {differ[:12]}",
+        )
 
 
 def verify(
@@ -540,11 +642,11 @@ def verify_assets(
         "assets",
         f"present {present}",
     )
+    members = {w.platform: verify_wheel(assets, w, version=version) for w in wheels}
+    verify_second_names(members, version)
     contents = {
-        w.platform: without_app_lua_host(
-            python_files(verify_wheel(assets, w, version=version), w.platform, version=version), w.platform
-        )
-        for w in wheels
+        platform: without_app_lua_host(python_files(entries, platform, version=version), platform)
+        for platform, entries in members.items()
     }
     source_contents = {
         platform: {name: data for name, data in files.items() if not backend_wheels.is_companion(name)}

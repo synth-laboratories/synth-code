@@ -5,14 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .limits import LIMITS
-from .notebook_conjecture import validate_notes
 from .notebook_evidence import EvidenceError, EvidencePin, EvidenceStatus, EvidenceStore
 from .notebook_links import plain_annotation
-from .notebook_outline import block_metadata
 from .notebook_paper import (
     _MAX_SOURCE,
     PaperError,
@@ -27,7 +26,19 @@ from .notebook_paper import (
     relative,
     require_id,
 )
-from .notebook_project import Block, NotebookProject
+from .notebook_paper_blocks import GRAPHIC_EXTENSIONS, block_tex
+from .notebook_paper_blocks import tex_words as _tex
+from .notebook_paper_marks import CLAIM_BOUNDARY, SourceKind, claim_end, claim_label, source_mark
+from .notebook_paper_scope import (
+    EvidenceScope,
+    PassageScope,
+    Qualification,
+    ScopeState,
+    passage_scope,
+    relation_review,
+    restrictions,
+)
+from .notebook_project import NotebookProject
 
 __all__ = [
     "citations",
@@ -37,80 +48,19 @@ __all__ = [
     "manuscript",
     "manuscript_checks",
     "manuscript_preview",
+    "passage_limits",
 ]
 
 _FIGURE_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,120}\.pdf")
-_GRAPHIC_EXTENSIONS = frozenset({".pdf", ".png", ".jpg", ".jpeg", ".eps"})
 _SAFE_GRAPHIC_PATH = re.compile(r"[A-Za-z0-9_./-]{1,256}")
 _NUMBER = re.compile(r"(?<![\w.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[Ee][+-]?\d+)?(?!\w)")
 _CLAIM = re.compile(r"\\label\s*\{\s*(claim:[a-zA-Z0-9_-]{1,128})\s*\}")
 _EV_REF = re.compile(r"(?<![a-zA-Z0-9_-])ev:([a-zA-Z0-9_-]{4,128})(?![a-zA-Z0-9_-])")
 _MAX_EV_REFS = LIMITS.notebook_paper_evidence_max_ev_refs
 
-_TEX_SPECIAL = {
-    "\\": r"\textbackslash{}",
-    "{": r"\{",
-    "}": r"\}",
-    "$": r"\$",
-    "&": r"\&",
-    "#": r"\#",
-    "%": r"\%",
-    "_": r"\_",
-    "^": r"\textasciicircum{}",
-    "~": r"\textasciitilde{}",
-    "−": r"\ensuremath{-}",
-}
-_TEX_MATH_COMMANDS = {
-    "≤": "leq", "≥": "geq", "≠": "neq", "≈": "approx", "≡": "equiv", "±": "pm",
-    "×": "times", "∝": "propto", "→": "to", "↦": "mapsto", "⇒": "Rightarrow",
-    "↔": "leftrightarrow", "⇔": "Leftrightarrow", "∞": "infty", "∫": "int",
-    "∇": "nabla", "∂": "partial", "∑": "sum", "∈": "in", "∉": "notin",
-    "⊆": "subseteq", "∧": "land", "∨": "lor", "∀": "forall", "∃": "exists",
-    "¬": "neg", "∅": "emptyset", "α": "alpha", "β": "beta", "γ": "gamma",
-    "δ": "delta", "ε": "epsilon", "θ": "theta", "λ": "lambda", "μ": "mu",
-    "π": "pi", "σ": "sigma", "ρ": "rho", "τ": "tau", "φ": "phi", "ω": "omega",
-    "Δ": "Delta", "Σ": "Sigma", "Ω": "Omega",
-}
-_TEX_MAP = {
-    **_TEX_SPECIAL,
-    **{sym: r"\ensuremath{" + "\\" + cmd + "}" for sym, cmd in _TEX_MATH_COMMANDS.items()},
-}
-
-
-def _tex(text: str) -> str:
-    # Emit only known macros. Notebook text must never become a TeX preamble.
-    return "".join(_TEX_MAP.get(character, character) for character in text)
-
 
 def _record_path(state: Path, path: str) -> Path:
     return state / ("manuscript-" + digest(relative(path).encode()) + ".json")
-
-
-def _scope(pin: EvidencePin) -> tuple[str, bool]:
-    """A compiler receipt does not establish that the sentence matches its theorem."""
-    if pin.kind == "formal":
-        try:
-            review = json.loads(pin.review)
-            if not isinstance(review, dict) or review.get("correspondence") not in {
-                "agrees",
-                "disagrees",
-                "uncertain",
-            }:
-                raise ValueError("no correspondence")
-            judgment = review["correspondence"]
-            author = review["author"]
-            rationale = review["rationale"]
-            return (
-                f"Correspondence ({author}, {judgment}). {rationale}",
-                judgment == "agrees" and bool(author and rationale),
-            )
-        except (ValueError, KeyError, TypeError):
-            return "Correspondence review pending.", False
-    if pin.decision:
-        return f"Decision: {pin.decision}. Evidence: {pin.empirical_grade or 'ungraded'}.", bool(
-            pin.empirical_grade and pin.empirical_grade != "untested"
-        )
-    return pin.review, bool(pin.review)
 
 
 def _figure(pin: EvidencePin) -> dict[str, Any] | None:
@@ -147,7 +97,7 @@ def _figure_asset(pin: EvidencePin) -> dict[str, Any] | None:
     if cell_fig is not None:
         return cell_fig
     suffix = PurePosixPath(pin.source_path).suffix.lower()
-    if suffix not in _GRAPHIC_EXTENSIONS or not _SAFE_GRAPHIC_PATH.fullmatch(pin.source_path):
+    if suffix not in GRAPHIC_EXTENSIONS or not _SAFE_GRAPHIC_PATH.fullmatch(pin.source_path):
         return None
     try:
         safe_path = relative(pin.source_path)
@@ -166,30 +116,24 @@ def _short_identity(text: str) -> str:
     return re.sub(r"\b[a-f0-9]{40,64}\b", lambda m: m[0][:12], text)
 
 
-def _qualifications(block: Block) -> list[dict[str, str]]:
-    """Keep the explicit limits of this claim without opening references or proof sketches."""
-    metadata = block_metadata(block)
-    question = metadata.get("question", {})
-    if not isinstance(question, dict):
-        raise PaperError("invalid question metadata")
-    result = []
-    for key, label in (("assumptions", "Assumption"), ("change_conditions", "Reconsider if")):
-        values = question.get(key, [])
-        if not isinstance(values, list) or any(not isinstance(text, str) for text in values):
-            raise PaperError("invalid question qualifications")
-        for text in values:
-            if text.strip():
-                result.append({"label": label, "text": plain_annotation(text)})
-    notes = validate_notes(metadata.get("proof_notes", {}))
-    for key, label in (
-        ("scope", "Scope"),
-        ("quantifiers", "Quantifiers"),
-        ("definitions", "Definitions"),
-        ("obligations", "Open obligations"),
-    ):
-        if notes[key].strip():
-            result.append({"label": label, "text": plain_annotation(notes[key])})
-    return result
+def _qualification_lines(scope: PassageScope) -> list[str]:
+    """The limits of a claim as paragraphs. A comment names the question that they come from."""
+    source = [] if scope.question is None else [scope.question.comment()]
+    return [*source, *_limit_lines(scope.claim)]
+
+
+def _limit_lines(qualifications: Sequence[Qualification]) -> list[str]:
+    return [
+        r"\noindent\textbf{" + item.kind.value + ".} " + _tex(item.text) + r"\par" for item in qualifications
+    ]
+
+
+def passage_limits(scope: PassageScope, pin: EvidencePin | None) -> list[str]:
+    """What follows an inserted sentence or figure: the limits of its claim, then those of its evidence."""
+    limits = _qualification_lines(scope)
+    if pin is not None:
+        limits.extend(_limit_lines(scope.evidence[pin.revision].qualifications))
+    return ["", *limits] if limits else []
 
 
 def _bibitem_text(pin: EvidencePin, status: str) -> str:
@@ -207,9 +151,10 @@ def _bibitem_text(pin: EvidencePin, status: str) -> str:
     )
 
 
-def _passage(pin: EvidencePin, status: str, claim: str) -> tuple[dict[str, Any], list[str]]:
+def _passage(
+    pin: EvidencePin, status: str, claim: str, scope: EvidenceScope
+) -> tuple[dict[str, Any], list[str]]:
     figure = _figure(pin)
-    scope, assessed = _scope(pin)
     review = []
     if pin.claim_start is not None:
         review.append("Evidence covers only the quoted passage")
@@ -217,10 +162,10 @@ def _passage(pin: EvidencePin, status: str, claim: str) -> tuple[dict[str, Any],
         review.append("Finding changed since the evidence was pinned")
     if status != "current":
         review.append(f"Evidence is {status}")
-    if not assessed:
+    if not scope.assessed:
         review.append("Scope requires human review")
-    if pin.relation != "supporting":
-        review.append("Contrary or qualifying evidence")
+    if reason := relation_review(pin):
+        review.append(reason)
     summary = pin.outcome
     if pin.method == "reviewed static cell figure":
         if figure is None:
@@ -231,7 +176,7 @@ def _passage(pin: EvidencePin, status: str, claim: str) -> tuple[dict[str, Any],
     lines = [
         _tex(
             plain_annotation(
-                f"{pin.relation.capitalize()}: {summary.rstrip('.')}. "
+                f"{pin.relation.replace('_', ' ').capitalize()}: {summary.rstrip('.')}. "
                 f"{pin.author}, {_short_identity(pin.method)}. [{status}]"
             )
         ),
@@ -239,8 +184,8 @@ def _passage(pin: EvidencePin, status: str, claim: str) -> tuple[dict[str, Any],
     ]
     if pin.claim_start is not None:
         lines.insert(0, r"\emph{Quoted passage.} " + _tex(plain_annotation(pin.claim)))
-    if scope:
-        lines.append(_tex(plain_annotation(scope)))
+    if scope.qualifications:
+        lines.extend(["", *_limit_lines(scope.qualifications)])
     if figure and status == "current":
         lines.extend(
             [
@@ -262,6 +207,7 @@ def _passage(pin: EvidencePin, status: str, claim: str) -> tuple[dict[str, Any],
         "claim": plain_annotation(pin.claim),
         "claim_start": pin.claim_start,
         "outcome": pin.outcome,
+        "qualifications": [item.wire() for item in scope.qualifications],
         "review_required": bool(review),
         "review_reasons": review,
         "figure": figure if status == "current" else None,
@@ -298,14 +244,14 @@ def evidence_snippet(project: NotebookProject, params: dict[str, Any]) -> dict[s
     short_id = pin.revision[:12]
     cite_key = "ev:" + require_id(pin.revision)
     tag = "% ev:" + short_id
-    _, assessed = _scope(pin)
+    scope = passage_scope(project.read(), pin.block_id, (pin,))
     review_reasons: list[str] = []
     if status != EvidenceStatus.CURRENT.value:
         review_reasons.append(f"Evidence is {status}")
-    if not assessed:
+    if not scope.evidence[pin.revision].assessed:
         review_reasons.append("Scope requires human review")
-    if pin.relation != "supporting":
-        review_reasons.append("Contrary or qualifying evidence")
+    if reason := relation_review(pin):
+        review_reasons.append(reason)
     if pin.claim_start is not None:
         review_reasons.append("Evidence covers only the quoted passage")
     if pin.method == "reviewed static cell figure" and _figure(pin) is None:
@@ -323,6 +269,7 @@ def evidence_snippet(project: NotebookProject, params: dict[str, Any]) -> dict[s
                 r"\caption{" + escaped_caption + r"~\cite{" + cite_key + "}}",
                 r"\label{fig:" + short_id + "}",
                 r"\end{figure}",
+                *passage_limits(scope, pin),
             ]
         )
     else:
@@ -341,7 +288,7 @@ def evidence_snippet(project: NotebookProject, params: dict[str, Any]) -> dict[s
             line = f"{raw_body.rstrip('.')} ({raw_outcome.rstrip('.')})."
         else:
             line = raw_body
-        latex = "\n".join([tag, _tex(line) + r"~\cite{" + cite_key + "}"])
+        latex = "\n".join([tag, _tex(line) + r"~\cite{" + cite_key + "}", *passage_limits(scope, pin)])
     return {
         "revision": pin.revision,
         "short_id": short_id,
@@ -355,6 +302,7 @@ def evidence_snippet(project: NotebookProject, params: dict[str, Any]) -> dict[s
         "latex": latex,
         "bibitem": _bibitem_text(pin, status),
         "figure": figure,
+        "scope": scope.wire(),
         "review_required": bool(review_reasons),
         "review_reasons": review_reasons,
     }
@@ -513,45 +461,47 @@ def manuscript_preview(project: NotebookProject, params: dict[str, Any]) -> dict
         if block_id not in blocks:
             raise PaperError("unknown manuscript block")
         block = blocks[block_id]
-        label = "claim:" + require_id(block_id)
+        label = claim_label(block_id)
         kinds = {pin.kind for pin in pins if pin.block_id == block_id}
         heading = {"formal": "Formal result", "experiment": "Experiment"}.get(
             next(iter(kinds)) if len(kinds) == 1 else "", "Finding"
         )
         lines.extend(
             [
-                "% synth-begin " + label,
+                source_mark(SourceKind.CLAIM, block_id),
                 r"\section{" + heading + "}",
                 r"\label{" + label + "}",
-                _tex(plain_annotation(block.text)),
+                *block_tex(project, block.text, label=require_id(block_id)),
                 "",
             ]
         )
-        qualifications = _qualifications(block)
-        for item in qualifications:
-            lines.append(
-                r"\noindent\textbf{" + item["label"] + ".} " + _tex(item["text"]) + r"\par"
-            )
+        own_pins = [
+            pin for pin in pins
+            if pin.block_id == block_id
+            and not pin.withdrawn
+            and store.status(pin) not in {EvidenceStatus.SUPERSEDED, EvidenceStatus.WITHDRAWN}
+        ]
+        scope = passage_scope(snapshot, block_id, own_pins)
+        lines.extend(_qualification_lines(scope))
         records = []
-        for pin in pins:
-            if pin.block_id != block_id:
-                continue
+        for pin in own_pins:
             status = store.status(pin)
-            if status == "superseded":
+            if pin.withdrawn or status in {EvidenceStatus.SUPERSEDED, EvidenceStatus.WITHDRAWN}:
                 continue
-            item, passage = _passage(pin, str(status), block.text)
+            item, passage = _passage(pin, str(status), block.text, scope.evidence[pin.revision])
             lines.extend(passage)
             cite_key = "ev:" + require_id(pin.revision)
             bibliography[cite_key] = _bibitem_text(pin, str(status)).split("} ", 1)[1]
             records.append(item)
         if not records:
             lines.append(r"\emph{Evidence unavailable. Scope requires review.}")
-        lines.append("% synth-end " + label)
+        lines.append(claim_end(block_id))
         claims.append(
             {
                 "label": label,
                 "block_id": block_id,
-                "qualifications": qualifications,
+                "qualifications": [item.wire() for item in scope.claim],
+                "scope": scope.wire(),
                 "evidence": records,
                 "review_required": not records or any(r["review_required"] for r in records),
             }
@@ -600,7 +550,7 @@ def _locations(text: str) -> tuple[dict[str, list[int]], dict[str, tuple[int, in
     for match in _CLAIM.finditer(_static_source(text)):
         labels.setdefault(match[1], []).append(match.start())
     boundaries: dict[str, dict[str, list[int]]] = {}
-    for match in re.finditer(r"(?m)^% synth-(begin|end) (claim:[a-zA-Z0-9_-]{1,128})\s*$", text):
+    for match in CLAIM_BOUNDARY.finditer(text):
         boundaries.setdefault(match[2], {}).setdefault(match[1], []).append(match.start())
     spans = {}
     for label, marks in boundaries.items():
@@ -650,7 +600,6 @@ def _anchor_review(label, original, text, before, after) -> tuple[list[str], int
 def citations(project: NotebookProject, state: Path, path: str) -> dict[str, Any]:
     record = _read_json(_record_path(state, path))
     snapshot = project.read()
-    blocks = {block.id: block for page in snapshot.pages for block in page.blocks}
     if record["project_id"] != snapshot.project_id or record["path"] != path:
         raise PaperError("foreign manuscript")
     text = decode(read_file(project, path))
@@ -661,10 +610,11 @@ def citations(project: NotebookProject, state: Path, path: str) -> dict[str, Any
     results = []
     for claim in record["claims"]:
         reasons, line = _anchor_review(claim["label"], original, text, before, after)
-        block = blocks.get(claim["block_id"])
-        if block is None:
+        cited = [pins[item["revision"]] for item in claim["evidence"] if item["revision"] in pins]
+        scope = passage_scope(snapshot, claim["block_id"], cited)
+        if scope.state is ScopeState.UNAVAILABLE:
             reasons.append("Finding unavailable")
-        elif _qualifications(block) != claim.get("qualifications", []):
+        elif [item.wire() for item in scope.claim] != claim.get("qualifications", []):
             reasons.append("Qualifications changed since drafting")
         evidence = []
         if not claim["evidence"]:
@@ -673,12 +623,21 @@ def citations(project: NotebookProject, state: Path, path: str) -> dict[str, Any
             pin = pins.get(item["revision"])
             status = str(store.status(pin)) if pin else "missing"
             reasons.extend(item.get("review_reasons", []))
+            if pin is not None:
+                current = [limit.wire() for limit in scope.evidence[pin.revision].qualifications]
+                # A draft from before 0.0.8 records none, so it is told when the case is a restricted one.
+                if restrictions(current) != restrictions(item.get("qualifications", [])):
+                    reasons.append("Qualifications changed since drafting")
             if status != "current":
                 reasons.append(f"{'Figure' if item.get('figure') else 'Evidence'} is {status}")
             evidence.append({**item, "status": status})
+        # `qualifications` are the words of the draft, so the question that they came from stays named.
+        drafted = {"drafted_scope": claim["scope"]} if "scope" in claim else {}
         results.append(
             {
                 **claim,
+                **drafted,
+                "scope": scope.wire(),
                 "line": line,
                 "evidence": evidence,
                 "review_reasons": list(dict.fromkeys(reasons)),

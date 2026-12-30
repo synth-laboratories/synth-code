@@ -288,7 +288,7 @@ impl Job {
     pub(crate) fn card(&self) -> Result<crate::command_run::CommandCard, Invalid> {
         let raw = serde_json::to_string(self)
             .map_err(|error| invalid(InvalidCode::AutomationCommandInvalid, error.to_string()))?;
-        crate::command_run::validated(&raw)
+        crate::command_run::validated(&raw, None)
             .map_err(|refusal| invalid(InvalidCode::AutomationCommandInvalid, refusal.cause))
     }
 

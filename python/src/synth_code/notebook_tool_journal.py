@@ -30,6 +30,8 @@ class ToolOutcome(StrEnum):
     # A marker on a view row, and a request the researcher may start. Neither changes a note.
     MARKED = "marked"
     REQUESTED = "requested"
+    # Lean ran on steps the agent wrote. Nothing was checked and nothing changed.
+    TRIED = "tried"
     REFUSED = "refused"
 
 

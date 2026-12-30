@@ -11,6 +11,7 @@ import json
 import os
 import re
 import stat
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -19,9 +20,10 @@ from typing import Final, NoReturn
 from .limits import LIMITS
 from .provider_problem import GrantCode
 from .shoal_stream import ShoalError
-from .side_model_bindings import atomic_write_json
+from .side_model_bindings import SideAgentsPreferenceError, atomic_write_json
 
 FILENAME: Final = "synth-code-side-grant.json"
+ENDED_FILENAME: Final = "synth-code-side-grant-ended.json"
 _BYTES_MAX: Final = LIMITS.side_grant_file_bytes_max
 _TOKEN_MAX: Final = LIMITS.side_grant_token_chars_max
 _IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -138,19 +140,70 @@ def current(origin: str) -> SideGrant | None:
     """The installed grant, or None when none is installed. A grant that is there but does not
     hold is a refusal: side agents never move on to the owner's own lease because of it."""
     grant = read(location())
-    return None if grant is None else _admit(grant, origin)
+    if grant is None:
+        return None
+    if (code := _ended(grant)) is not None:
+        _refuse(code, f"grant {grant.grant_id}", status=403)
+    return _admit(grant, origin)
 
 
-def named_by(token: str) -> str | None:
-    """The words that name the installed grant when the issuer refused its token, or None.
+def holds(origin: str) -> bool:
+    """Whether a grant is installed that pays for side agents at ORIGIN now, as far as this Mac knows."""
+    try:
+        return current(origin) is not None
+    except GrantRefused:
+        return False
 
-    The issuer's answer carries only the code. A token that is not the installed grant's, for
-    example after a replacement during the call, is not given that grant's name."""
+
+def installed_id() -> str | None:
+    """The installed grant's name, also of one that has ended. None without a readable one."""
     try:
         grant = read(location())
     except GrantRefused:
         return None
-    return f"grant {grant.grant_id}" if grant is not None and grant.token == token else None
+    return None if grant is None else grant.grant_id
+
+
+def id_of(token: str) -> str | None:
+    """The name of the installed grant if TOKEN is its own. After a replacement during a call it is not."""
+    try:
+        grant = read(location())
+    except GrantRefused:
+        return None
+    return grant.grant_id if grant is not None and grant.token == token else None
+
+
+def ended_by_issuer(token: str, code: GrantCode) -> str | None:
+    """The words that name the installed grant when the issuer refused its TOKEN, or None.
+
+    The issuer's answer carries only the CODE. It is written down beside the grant, so no later
+    work of side agents starts on a grant that is known to have ended."""
+    grant_id = id_of(token)
+    if grant_id is None:
+        return None
+    path = location().with_name(ENDED_FILENAME)
+    try:
+        atomic_write_json(path.parent, path.name, {"grant_id": grant_id, "code": code.value}, prefix="side_grant")
+    except (OSError, SideAgentsPreferenceError) as error:  # the refusal itself is what the caller has to see
+        print(f"side_grant_end_not_noted cause={type(error).__name__}", file=sys.stderr)
+    return f"grant {grant_id}"
+
+
+def _ended(grant: SideGrant) -> GrantCode | None:
+    path = location().with_name(ENDED_FILENAME)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return GrantCode.UNREADABLE
+    try:
+        noted = json.loads(raw)
+        if not isinstance(noted, dict):
+            return GrantCode.UNREADABLE
+        return GrantCode(noted["code"]) if noted["grant_id"] == grant.grant_id else None
+    except (ValueError, KeyError, TypeError):
+        return GrantCode.UNREADABLE
 
 
 def install(source: Path, origin: str, target: Path | None = None) -> SideGrant:
@@ -162,4 +215,5 @@ def install(source: Path, origin: str, target: Path | None = None) -> SideGrant:
     target = location() if target is None else target
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     atomic_write_json(target.parent, target.name, asdict(grant), prefix="side_grant")
+    target.with_name(ENDED_FILENAME).unlink(missing_ok=True)
     return grant

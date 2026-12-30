@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from .limits import LIMITS
+from .limits_python import LIMITS as PY_LIMITS
 from .notebook_paper import PaperError, decode, scan
 from .notebook_project import NotebookProject
 
@@ -96,15 +97,27 @@ def _read_bib_atom(
     return strings.get(token.casefold(), token), pos, None
 
 
+_MAX_BIB_ATOMS = PY_LIMITS.bib_atoms
+_MAX_BIB_VALUE_CHARS = PY_LIMITS.bib_value_chars
+_MAX_BIB_STRINGS = PY_LIMITS.bib_strings
+_MAX_BIB_STRING_TOTAL_CHARS = PY_LIMITS.bib_string_total_chars
+
+
 def _read_bib_value(
     text: str, pos: int, n: int, strings: dict[str, str]
 ) -> tuple[str | None, int, str | None]:
     parts: list[str] = []
+    total_chars = 0
     while True:
+        if len(parts) >= _MAX_BIB_ATOMS:
+            return None, pos, "bibtex value exceeds maximum concatenation atoms"
         atom, pos, err = _read_bib_atom(text, pos, n, strings)
         if err is not None:
             return None, pos, err
         assert atom is not None
+        total_chars += len(atom)
+        if total_chars > _MAX_BIB_VALUE_CHARS:
+            return None, pos, "bibtex value exceeds maximum expanded length"
         parts.append(atom)
         while pos < n and text[pos].isspace():
             pos += 1
@@ -119,6 +132,7 @@ def parse_bib(text: str, source: str = "") -> tuple[list[dict[str, Any]], list[d
     entries: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     strings: dict[str, str] = {}
+    strings_total_chars = 0
     n = len(text)
     pos = 0
     while pos < n and len(entries) < _MAX_BIB_ENTRIES:
@@ -161,7 +175,13 @@ def parse_bib(text: str, source: str = "") -> tuple[list[dict[str, Any]], list[d
             if cur < n and text[cur] == "=":
                 val, cur, err = _read_bib_value(text, cur + 1, n, strings)
                 if err is None and macro and val is not None:
-                    strings[macro] = val
+                    prev_len = len(strings.get(macro, ""))
+                    next_total = strings_total_chars - prev_len + len(val)
+                    if (macro not in strings and len(strings) >= _MAX_BIB_STRINGS) or next_total > _MAX_BIB_STRING_TOTAL_CHARS:
+                        warnings.append({"path": source, "line": line, "detail": "bibtex @string table limit exceeded"})
+                    else:
+                        strings[macro] = val
+                        strings_total_chars = next_total
                 elif err is not None:
                     warnings.append({"path": source, "line": line, "detail": err})
             end = text.find(close_ch, cur)

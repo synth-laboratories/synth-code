@@ -10,6 +10,7 @@ from enum import StrEnum
 from .limits import LIMITS
 from .notebook_limited import cut_text
 from .notebook_line_marks import in_code, line_task, name_spans
+from .notebook_page_blocks import code_spans, in_fence
 from .notebook_project import Block, NotebookProject, Page, ProjectSnapshot
 
 __all__ = [
@@ -21,6 +22,8 @@ __all__ = [
     "NotebookLinks",
     "SearchHit",
     "UnlinkedMention",
+    "new_page_name",
+    "pages_named",
     "plain_annotation",
     "unlinked_mentions",
 ]
@@ -40,8 +43,9 @@ _BLOCK_GONE = "Block not found"
 
 
 def plain_annotation(text: str) -> str:
-    """Annotations have no identity bindings. Never follow their inline references."""
-    return _TOKEN.sub("[Unavailable reference]", text)
+    """Annotations have no identity bindings. Never follow their inline references. Fenced code has none."""
+    code = code_spans(text)
+    return _TOKEN.sub(lambda match: match[0] if in_fence(code, match.start()) else "[Unavailable reference]", text)
 
 
 class LinkState(StrEnum):
@@ -67,6 +71,20 @@ class Anchor:
 def _page_name(token: str) -> str:
     """The title a token was written with: `[[Title]]`, `[[Title|id]]`, or the bare name of a tag or a key."""
     return token.removeprefix("[[").removesuffix("]]").rsplit("|", 1)[0].strip()
+
+
+def pages_named(snapshot: ProjectSnapshot, title: str) -> tuple[Page, ...]:
+    """The pages that a link with this name can mean. Capital and small letters are the same."""
+    name = title.casefold()
+    return tuple(page for page in snapshot.pages if page.title.casefold() == name)
+
+
+def new_page_name(snapshot: ProjectSnapshot, typed: str) -> str | None:
+    """The name of the page that a link with the words TYPED can make. None when there is one, or no link can name it."""
+    name = typed.strip()
+    if "|" in name or _TOKEN.fullmatch(f"[[{name}]]") is None or pages_named(snapshot, name):
+        return None
+    return name
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +129,7 @@ class NotebookLinks:
     external projects, reads source file paths or loads an historical revision.
     """
 
-    def __init__(self, snapshot: ProjectSnapshot):
+    def __init__(self, snapshot: ProjectSnapshot, *, parse_sources: frozenset[str] | None = None):
         self.snapshot = snapshot
         self.pages: dict[str, Page] = {}
         self.blocks: dict[str, Block] = {}
@@ -133,6 +151,8 @@ class NotebookLinks:
                     raise TypeError("block metadata must be an object")
                 self._metadata[block.id] = metadata
         for block_id, block in self.blocks.items():
+            if parse_sources is not None and block_id not in parse_sources:
+                continue
             text = block.text
             if not any(mark in text for mark in ("[[", "((", "#", "::")):
                 continue
@@ -266,7 +286,10 @@ class NotebookLinks:
             return text
         parts = []
         start = 0
+        code = code_spans(text)
         for link in outgoing:
+            if in_fence(code, link.start):
+                continue
             parts.append(text[start : link.start])
             target = self.resolve(link)
             if isinstance(target, Page):
@@ -445,9 +468,12 @@ class NotebookLinks:
         bindings = self._bindings(block_id)
         context: tuple[str, str | None, tuple[str, ...]] | None = None
         task = line_task(text)
+        code = code_spans(text)
         for start, end, kind, label in self._tokens(text):
             token = text[start:end]
             state, target = self._target(kind, label, bindings.get(token))
+            if state is LinkState.MISSING and token not in bindings and in_fence(code, start):
+                continue  # `a[[1, 2]]` is code. A name that leads somewhere stays a link, so an export still hides it.
             if task is not None and start < task.end and state != LinkState.RESOLVED:
                 continue  # A box lists its line on the page TODO when there is one, and never asks for that page.
             if context is None:

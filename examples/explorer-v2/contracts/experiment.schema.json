@@ -1,0 +1,29 @@
+{
+  "kind": "experiment.v1",
+  "id": [
+    "id",
+    "attempt",
+    "revision"
+  ],
+  "metric": "reward",
+  "units": "ratio",
+  "direction": "max",
+  "states": [
+    "queued",
+    "active",
+    "completed",
+    "failed",
+    "cancelled"
+  ],
+  "fields": {
+    "id": "text",
+    "name": "text",
+    "attempt": "text",
+    "status": "text",
+    "seed": "optional_integer",
+    "revision": "integer",
+    "reward": "optional_number",
+    "reason": "optional_text",
+    "series": "numbers"
+  }
+}

@@ -8,7 +8,7 @@ import re
 import shutil
 import stat
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
 from secrets import token_hex
@@ -256,9 +256,6 @@ def _stage_task(source: Path, state: Path, store: int) -> str:
             _verify_digest(state, actual)
         return actual
     finally:
-        shutil.rmtree(stage, dir_fd=store, onexc=_cleanup_stage)
-
-
-def _cleanup_stage(_operation: object, _path: str, error: BaseException) -> None:
-    if not isinstance(error, FileNotFoundError):
-        raise error
+        # A successful rename already removed the temporary name.
+        with suppress(FileNotFoundError):
+            shutil.rmtree(stage, dir_fd=store)

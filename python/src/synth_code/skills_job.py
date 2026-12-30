@@ -13,7 +13,6 @@ from dataclasses import dataclass
 
 from .commands import Overlay, Skills, StatusRow
 from .edition import EditionUnavailable
-from .skills import OPERATOR_MARK
 from .ui_worker import PENDING, CallKind, Done, UiJob, UiWorker
 
 __all__ = ["PENDING_ROW", "SkillsInFlight", "SkillsJob"]
@@ -40,6 +39,8 @@ class SkillRefused:
 
 def skill_list(names: list[str]) -> str:
     """The guides the agent reads, then those written for the person."""
+    from .skills import OPERATOR_MARK
+
     owner = [name.removesuffix(OPERATOR_MARK).strip() for name in names if name.endswith(OPERATOR_MARK)]
     agent = [name for name in names if not name.endswith(OPERATOR_MARK)]
     groups = (("The agent uses", agent), ("For you", owner))

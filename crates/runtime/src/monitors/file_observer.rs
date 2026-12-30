@@ -31,6 +31,17 @@ pub(crate) const FILE_MONITOR_BYTES_MAX: usize = BLOB_STORE_BYTES_MAX;
 const FILE_GLOB_SEGMENTS_MAX: usize = 12;
 /// Maximum `**` recursive wildcard segments permitted in a single glob.
 const FILE_GLOB_DOUBLE_STAR_MAX: usize = 2;
+/// Directory names skipped during wildcard walks so dependency/build trees never exhaust
+/// `FILE_MONITOR_WALK_ENTRIES_MAX`.
+const RECURSIVE_WALK_SKIP_DIRS: [&str; 7] = [
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "build",
+    "dist",
+    "__pycache__",
+];
 
 /// Validate and normalize a workspace-relative file glob into path segments.
 pub(crate) fn validate_file_glob(glob: &str) -> Result<Vec<String>, &'static str> {
@@ -239,7 +250,7 @@ fn walk_segments(
                 }
                 continue;
             }
-            if sym_meta.is_dir() {
+            if sym_meta.is_dir() && !RECURSIVE_WALK_SKIP_DIRS.contains(&name.as_str()) {
                 let Some((real, _)) = resolve_contained(workspace_real, &child, &child_rel)? else {
                     continue;
                 };
@@ -286,6 +297,7 @@ fn walk_segments(
                 state.insert_match(child_rel, real)?;
             }
         } else if meta.is_dir()
+            && !RECURSIVE_WALK_SKIP_DIRS.contains(&name.as_str())
             && !fs::symlink_metadata(&child).is_ok_and(|m| m.file_type().is_symlink())
         {
             walk_segments(workspace_real, &real, &child_rel, rest, depth + 1, state)?;
@@ -541,4 +553,67 @@ fn file_failed(cause: String) -> ObservationRefused {
     ObservationRefused::FileFailed {
         cause: sanitize(&cause),
     }
+}
+
+#[cfg(test)]
+mod skip_dir_tests {
+    use super::*;
+
+    #[test]
+    fn recursive_glob_skips_heavy_artifact_and_dependency_dirs() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("file-observer-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/keep.txt"), "hello\n")?;
+        for skipped in RECURSIVE_WALK_SKIP_DIRS {
+            let dir = root.join(skipped);
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("ignored.txt"), "skip me\n")?;
+        }
+
+        let reading = observe_file(&root, "**/*.txt", 1).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(reading.observation.counts.get("files"), Some(&1));
+        assert_eq!(reading.observation.shape, "src/keep.txt");
+
+        // Explicit non-`**` globs targeting a skipped directory name still work.
+        let explicit = observe_file(&root, "dist/*.txt", 2).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(explicit.observation.counts.get("files"), Some(&1));
+        assert_eq!(explicit.observation.shape, "dist/ignored.txt");
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recursive_globs_skip_build_trees_but_literals_still_work() -> anyhow::Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("monitor-scope-{}-{nonce}", std::process::id()));
+    fs::create_dir(&root)?;
+    for folder in [
+        "src",
+        "target",
+        "dist",
+        "build",
+        "node_modules",
+        ".venv",
+        "__pycache__",
+    ] {
+        fs::create_dir(root.join(folder))?;
+        fs::write(root.join(folder).join("item.txt"), "ok")?;
+    }
+    for (pattern, expected) in [
+        ("**/*.txt", "src/item.txt"),
+        ("*/*.txt", "src/item.txt"),
+        ("target/*.txt", "target/item.txt"),
+    ] {
+        let found = observe_file(&root, pattern, 1).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(found.observation.counts.get("files"), Some(&1));
+        assert_eq!(found.observation.shape, expected);
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

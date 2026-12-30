@@ -1,7 +1,15 @@
 name: build-wheels
 on:
   workflow_dispatch:
-  pull_request:
+    inputs:
+      release_id:
+        description: Numeric ID of the approved 0.0.9 PyPI draft
+        type: string
+        required: true
+      manifest_sha256:
+        description: Independently approved publish-manifest SHA-256
+        type: string
+        required: true
   workflow_call:
     inputs:
       channel:
@@ -20,7 +28,67 @@ concurrency:
   group: build-wheels-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  pypi-handoff:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'synth-laboratories/synth-code' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_ID: ${{ inputs.release_id }}
+      MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12.16'
+      - name: Retrieve only the standalone PyPI candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]{0,18}$ ]]
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > "$RUNNER_TEMP/draft.json"
+          python3 - "$RUNNER_TEMP/draft.json" <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import verify_publish as vp
+          selected = vp.draft_assets(json.loads(Path(sys.argv[1]).read_bytes()),
+              release_id=os.environ["RELEASE_ID"], commit=os.environ["GITHUB_SHA"], version="0.0.9")
+          out = Path("artifacts/release")
+          out.mkdir(parents=True)
+          for name, asset_id in selected.items():
+              with (out / name).open("xb") as stream:
+                  subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
+                      f"repos/{vp.REPOSITORY}/releases/assets/{asset_id}"],
+                      stdout=stream, check=True, timeout=90)
+          PY
+      - name: Verify the pinned standalone qualification before handoff
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import verify_publish as vp
+          tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+          manifest = vp.verify(Path("artifacts/release"), "synth-code-v0.0.9",
+              os.environ["MANIFEST_SHA256"], export_tree=Path("."), version="0.0.9")
+          vp.verify_checked_out(Path("."), manifest)
+          vp.require(manifest["public_tree"] == tree, "Wrong public tree")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-v0.0.9
+          path: artifacts/release/
+          if-no-files-found: error
+          retention-days: 1
   wheel:
+    if: inputs.channel == 'nightly'
     strategy:
       fail-fast: false
       matrix:
@@ -29,7 +97,7 @@ jobs:
             platform: macosx_15_0_arm64
             python: '3.13.17'
           - runner: ubuntu-24.04
-            platform: manylinux_2_39_x86_64
+            platform: manylinux_2_34_x86_64
             python: '3.12.16'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -70,6 +138,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends apparmor-profiles apparmor-utils bubblewrap netcat-openbsd
           sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+      - name: Install the pinned toolchain for the nightly checks (rust-toolchain.toml)
+        if: inputs.channel == 'nightly'
+        run: rustup toolchain install 1.97.1 --profile minimal --component clippy
       - name: Qualify the nightly public source
         if: inputs.channel == 'nightly'
         run: |
@@ -124,23 +195,29 @@ jobs:
       - name: Bundle the platform wheel (export-match, hook, home-path, minos guards)
         run: |
           set -euo pipefail
-          PYTHONPATH=python/src python scripts/package.py dist/pure/*.whl target/release/synth-code-runtime dist/wheel --edition public --export-tree . --backend-wheelhouse dist/backend-wheelhouse
-          test "$(ls dist/wheel)" = "synth_code-$RELEASE_VERSION-py3-none-${{ matrix.platform }}.whl"
-          python - "${{ matrix.platform }}" "$RELEASE_VERSION" > dist/wheel/entry.json <<'PY'
+          PYTHONPATH=python/src python scripts/package.py dist/pure/*.whl target/release/synth-code-runtime dist/wheel --edition public --export-tree . --backend-wheelhouse dist/backend-wheelhouse --earlier-name
+          python - "${{ matrix.platform }}" "$RELEASE_VERSION" <<'PY'
           import hashlib, json, sys, zipfile
           from pathlib import Path
-          platform, version = sys.argv[1:]
-          wheel = Path(f"dist/wheel/synth_code-{version}-py3-none-{platform}.whl")
-          with zipfile.ZipFile(wheel) as archive:
-              runtime = archive.read("synth_code/native/synth-code-runtime")
-          print(json.dumps({
-              "filename": wheel.name,
-              "platform": platform,
-              "native_platform": platform,
-              "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
-              "native_sha256": hashlib.sha256(runtime).hexdigest(),
-              "source_commit": "${{ github.sha }}",
-          }))
+          sys.path.insert(0, "scripts")
+          import verify_publish as vp
+          native, version = sys.argv[1:]
+          out = Path("dist/wheel")
+          names = {p: vp.wheel_filename(p, version) for p, of in vp.RELEASE_PLATFORMS.items() if of == native}
+          assert sorted(path.name for path in out.iterdir()) == sorted(names.values())
+          for platform, name in names.items():
+              wheel = out / name
+              with zipfile.ZipFile(wheel) as archive:
+                  runtime = archive.read("synth_code/native/synth-code-runtime")
+              entry = "entry.json" if platform == native else f"entry-{platform}.json"
+              (out / entry).write_text(json.dumps({
+                  "filename": name,
+                  "platform": platform,
+                  "native_platform": native,
+                  "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+                  "native_sha256": hashlib.sha256(runtime).hexdigest(),
+                  "source_commit": "${{ github.sha }}",
+              }))
           PY
       - name: Smoke the installed nightly wheel
         if: inputs.channel == 'nightly'
@@ -148,7 +225,7 @@ jobs:
           set -euo pipefail
           mkdir -m 700 dist/smoke-home
           uv venv --python "$(command -v python)" dist/base
-          uv pip install --python dist/base/bin/python dist/wheel/*.whl
+          uv pip install --python dist/base/bin/python "dist/wheel/synth_code-$RELEASE_VERSION-py3-none-${{ matrix.platform }}.whl"
           uv pip freeze --python dist/base/bin/python > dist/base-requirements.txt
           uv venv --python "$(command -v python)" dist/producer
           uv pip install --python dist/producer/bin/python -r dist/base-requirements.txt 'dspy==3.5.1'
@@ -204,7 +281,7 @@ jobs:
           version = vp.release_version(project["project"]["version"], channel)
           tag = f"{vp.PROJECT}-v{version}" if channel is vp.Channel.STABLE else None
           wheels = sorted(
-              (json.loads(p.read_text()) for p in Path("artifacts/parts").glob("*/entry.json")),
+              (json.loads(p.read_text()) for p in Path("artifacts/parts").glob("*/entry*.json")),
               key=lambda w: w["platform"],
           )
           manifest = {

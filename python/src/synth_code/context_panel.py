@@ -24,47 +24,79 @@ estimates (bytes / 4) and are marked `~`; provider counts are exact.
 
 from __future__ import annotations
 
-import curses
 import hashlib
 import json
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from . import downloaded_packs, project_file, skills
 from .cells import cell_width, fit_cells, wrap_cells
-from .context_transparency import (
-    CONTEXT_TRANSPARENCY_SCHEMA,
-    McpServerView,
-    MemoryTransparencyView,
-    RolesSummaryView,
-    SkillSourceView,
-    discover_skill_sources,
-    gather_mcp_servers,
-    gather_memory_transparency,
-    gather_roles_summary,
-    is_plugin_enabled,
-    plugin_tier,
-    read_role_settings,
-    read_workspace_toml,
-    redact_text,
-    short_digest,
-    workspace_relative_path,
-)
 from .edition import Feature, feature_available
-from .extension_downloads import DownloadRefused
 from .instruction_history import CHANGE_WORDS, InstructionChange, changes
 from .labels import code_words, event_words
 from .limits import LIMITS
+from .terminal_dock import (  # noqa: F401 - preserve the context panel dock API
+    CLOSE_HINT,
+    SCROLL_HINT,
+    TRANSCRIPT_ROWS_MIN,
+    DockScroll,
+    Line,
+    Segment,
+    fit,
+    fit_below_transcript,
+)
+
+if TYPE_CHECKING:
+    from .context_transparency import (
+        McpServerView,
+        MemoryTransparencyView,
+        RolesSummaryView,
+        SkillSourceView,
+    )
+
+
+def __getattr__(name: str):
+    if name in (
+        "CONTEXT_TRANSPARENCY_SCHEMA",
+        "McpServerView",
+        "MemoryTransparencyView",
+        "RolesSummaryView",
+        "SkillSourceView",
+        "discover_skill_sources",
+        "gather_mcp_servers",
+        "gather_memory_transparency",
+        "gather_roles_summary",
+        "is_plugin_enabled",
+        "plugin_tier",
+        "read_role_settings",
+        "read_workspace_toml",
+        "redact_text",
+        "short_digest",
+        "workspace_relative_path",
+    ):
+        from . import context_transparency
+
+        value = getattr(context_transparency, name)
+        globals()[name] = value
+        return value
+    if name == "project_file":
+        from . import project_file
+
+        globals()[name] = project_file
+        return project_file
+    if name == "skills":
+        from . import skills
+
+        globals()[name] = skills
+        return skills
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 INSTRUCTIONS_FILE = "AGENTS.md"
+PREFERENCES_FILE = "SECURITY.md"
 # AGENTS.md files listed, nearest the workspace first.
 _INSTRUCTION_FILES_MAX = 3
-CLOSE_HINT = "Esc to close"
-SCROLL_HINT = "↑↓ scroll"
-# Transcript rows the dock always leaves on screen.
-TRANSCRIPT_ROWS_MIN = 4
 # Cells in the usage bar at full width.
 _BAR_CELLS = 48
 # Bytes per token for the doc estimates (marked `~` wherever shown).
@@ -79,16 +111,6 @@ _COPIES = {"workspace": "this project's", "pack": "shipped"}
 CATEGORY_MARK = "■"
 # Doc states whose body reached the turn; `truncated` is read but capped (AGENTS.md at 32 KiB).
 _READ_STATES = ("used", "truncated")
-
-
-@dataclass(frozen=True, slots=True)
-class Segment:
-    text: str
-    style: str = ""
-    bold: bool = False
-
-
-Line = tuple[Segment, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +224,16 @@ def _estimate(size: object) -> int | None:
     return -(-size // _BYTES_PER_TOKEN) if type(size) is int and size >= 0 else None
 
 
+def _sum_estimates(docs: Sequence[Mapping]) -> int | None:
+    """Sum estimated tokens across DOCS; returns None when DOCS is empty or any doc omits bytes."""
+    if not docs:
+        return None
+    estimates = [_estimate(doc.get("bytes")) for doc in docs]
+    if any(est is None for est in estimates):
+        return None
+    return sum(est for est in estimates if est is not None)
+
+
 def _tokens(value: int | None) -> str:
     if value is None:
         return "—"
@@ -225,6 +257,30 @@ def _family(kind: str) -> tuple[str, str]:
     return next(((name, style) for name, style, kinds in _FAMILIES if kind in kinds), _RESEARCH)
 
 
+def _preferences(docs: Iterable[Mapping]) -> list[Category]:
+    """The SECURITY.md files of the last turns, with who got each, and those that could not be read."""
+    readers: dict[tuple[str, str], list[str]] = {}
+    core_docs: dict[str, Mapping] = {}
+    for doc in docs:
+        if doc.get("kind") == "security_md":
+            path = str(doc.get("path"))
+            readers.setdefault((path, str(doc.get("state"))), []).append(str(doc.get("role")))
+            if doc.get("role") == "core" and doc.get("state") in _READ_STATES:
+                core_docs[path] = doc
+    read = [f"{_home_relative(Path(path))} ({', '.join(roles)})" for (path, state), roles in readers.items() if state in _READ_STATES]
+    failed = []
+    if any(state not in _READ_STATES for _, state in readers):
+        from . import project_file
+
+        failed = [f"✗ {_home_relative(Path(path))} ({project_file.refusal_words(state)})" for path, state in readers if state not in _READ_STATES]
+    rows = []
+    if read:
+        rows.append(Category(PREFERENCES_FILE, "context-grey", _sum_estimates(list(core_docs.values())), " · ".join(read)))
+    if failed:
+        rows.append(Category(f"{PREFERENCES_FILE} not read", "error", None, " · ".join(failed), absent=True))
+    return rows
+
+
 def _categories(view: Mapping, memory: MemoryView | None) -> tuple[Category, ...]:
     reported_docs = "context_docs" in view
     core = [doc for doc in view.get("context_docs") or () if doc.get("role") == "core"]
@@ -234,7 +290,7 @@ def _categories(view: Mapping, memory: MemoryView | None) -> tuple[Category, ...
         Category(
             "Synth Code",
             "code",
-            sum(_estimate(doc.get("bytes")) or 0 for doc in role_docs) if role_docs else None,
+            _sum_estimates(role_docs),
             " · ".join(_instructions(doc.get("path"), doc.get("origin")) for doc in role_docs)
             or ("no core turn yet" if reported_docs else _UNREPORTED),
             absent=not role_docs,
@@ -245,7 +301,7 @@ def _categories(view: Mapping, memory: MemoryView | None) -> tuple[Category, ...
         rows.append(Category(
             INSTRUCTIONS_FILE,
             "context-grey",
-            sum(_estimate(doc.get("bytes")) or 0 for doc in agents_md),
+            _sum_estimates(agents_md),
             " · ".join(
                 _home_relative(Path(str(doc.get("path"))))
                 + (" (capped at 32 KB)" if doc.get("state") == "truncated" else "")
@@ -256,11 +312,14 @@ def _categories(view: Mapping, memory: MemoryView | None) -> tuple[Category, ...
         rows.append(Category(INSTRUCTIONS_FILE, "context-grey", None, "none read by the last core turn", absent=True))
     failed = [doc for doc in core if doc.get("kind") == "agents_md" and doc.get("state") not in _READ_STATES]
     if failed:
+        from . import project_file
+
         detail = " · ".join(
             f"✗ {_home_relative(Path(str(doc.get('path'))))} ({project_file.refusal_words(str(doc.get('state')))})"
             for doc in failed
         )
         rows.append(Category(f"{INSTRUCTIONS_FILE} not read", "error", None, detail, absent=True))
+    rows.extend(_preferences(view.get("context_docs") or ()))
     guide_index = next((doc for doc in core if doc.get("kind") == "guide_index" and doc.get("state") == "used"), None)
     if guide_index is not None:
         count = sum(_in_guide_index(guide) for guide in view.get("guides") or ())
@@ -284,10 +343,10 @@ def _categories(view: Mapping, memory: MemoryView | None) -> tuple[Category, ...
             detail = ", ".join(str(doc.get("id", "")).removeprefix("skill-") for doc in entries)
         else:
             detail = "none in context"
-        tokens = sum(_estimate(doc.get("bytes")) or 0 for doc in entries) if entries else None
+        tokens = _sum_estimates(entries)
         rows.append(Category(name, style, tokens, detail, absent=not entries))
     if research := grouped.get(_RESEARCH):
-        tokens = sum(_estimate(doc.get("bytes")) or 0 for doc in research)
+        tokens = _sum_estimates(research)
         rows.append(Category(_RESEARCH[0], _RESEARCH[1], tokens, f"{len(research)} notes"))
     rows.append(_checkpoint(view.get("checkpoint")))
     return tuple(rows)
@@ -360,6 +419,9 @@ def _instruction_file(
     loads_agents_md: bool = False,
     core_turn_recorded: bool = False,
 ) -> InstructionFile:
+    from . import project_file
+    from .context_transparency import workspace_relative_path
+
     home_path = _home_relative(path)
     ws_path = workspace_relative_path(path, workspace)
     scope = "ancestor"
@@ -447,8 +509,10 @@ def gather(
 
     `state` is the runtime's state folder, which holds the person's own role settings.
     """
-    workspace_toml, _, _ = read_workspace_toml(workspace)
-    memory_status = gather_memory_transparency(workspace, view)
+    # Honor the module's lazy exports, including injected readers.
+    readers = sys.modules[__name__]
+    workspace_toml, _, _ = readers.read_workspace_toml(workspace)
+    memory_status = readers.gather_memory_transparency(workspace, view)
     memory = _memory(workspace) if memory_status.enabled else None
     docs_by_role: dict[str, list[Mapping]] = {}
     for doc in view.get("context_docs") or ():
@@ -485,18 +549,18 @@ def gather(
         )
     history = changes(state, run, {path: row.sha256 for path, row in zip(visible, rows, strict=True)})
     rows = [replace(row, change=history[path]) for path, row in zip(visible, rows, strict=True)]
-    available_bundled = skills.available_skills()
-    operator_bundled = skills.operator_guides()
-    skill_sources = discover_skill_sources(
+    available_bundled = readers.skills.available_skills()
+    operator_bundled = readers.skills.operator_guides()
+    skill_sources = readers.discover_skill_sources(
         workspace,
         pinned=pinned,
         guides_view=view.get("guides"),
         available_bundled=available_bundled,
         operator_bundled=operator_bundled,
     )
-    mcp_servers = gather_mcp_servers(workspace, workspace_toml=workspace_toml)
-    safe_core_model = redact_text(str(core_model))
-    roles = gather_roles_summary(workspace, view, safe_core_model, read_role_settings(state))
+    mcp_servers = readers.gather_mcp_servers(workspace, workspace_toml=workspace_toml)
+    safe_core_model = readers.redact_text(str(core_model))
+    roles = readers.gather_roles_summary(workspace, view, safe_core_model, readers.read_role_settings(state))
     if safe_core_model == "unconfigured" and roles.roles and roles.roles[0].binding != "unconfigured":
         safe_core_model = roles.roles[0].binding
     effective_available = tuple(dict.fromkeys((*(s.name for s in skill_sources), *available_bundled)))
@@ -589,6 +653,10 @@ def _in_guide_index(guide: Mapping) -> bool:
 
 def _plugins(view: Mapping, pinned: Sequence[str]) -> tuple[PluginView, ...]:
     """Bundled packs from the owner view's `plugins` and `guides`: the runtime's own state and catalog."""
+    from . import downloaded_packs
+    from .context_transparency import plugin_tier
+    from .extension_downloads import DownloadRefused
+
     try:
         downloaded = frozenset(downloaded_packs.installed())
     except (DownloadRefused, OSError):
@@ -792,6 +860,8 @@ def _agent_docs(agent: SideAgentView) -> str:
     docs = []
     for doc in agent.docs:
         if doc.get("state") != "used":
+            from . import project_file
+
             named = "playbook" if doc.get("kind") == "playbook" else _instructions(doc.get("path"), doc.get("origin"))
             docs.append(f"{named} not read ({project_file.refusal_words(str(doc.get('state')))})")
         elif doc.get("kind") == "playbook":
@@ -1092,6 +1162,8 @@ def _file_lines(model: ContextModel, width: int) -> list[Line]:
     for file in model.instruction_files:
         display_path = file.workspace_path or file.path
         if file.error is not None:
+            from . import project_file
+
             lead = (Segment("✗ ", "error"), Segment(f"{INSTRUCTIONS_FILE}  ", bold=True), Segment("not read  ", "error"))
             items.append((lead, f"{display_path} · {project_file.refusal_words(file.error)}", "muted"))
             continue
@@ -1142,6 +1214,8 @@ def render(model: ContextModel, width: int) -> list[Line]:
 
 def to_payload(model: ContextModel) -> dict[str, Any]:
     """Deterministic, strictly redacted JSON-serializable snapshot of effective `/context` sources."""
+    from .context_transparency import CONTEXT_TRANSPARENCY_SCHEMA, is_plugin_enabled, redact_text, short_digest
+
     total_instructions = (
         len(model.instruction_files)
         if model.instruction_files_total is None
@@ -1244,56 +1318,6 @@ def _clip(line: Line, width: int) -> Line:
         if room <= 0:
             break
     return tuple(clipped)
-
-
-def fit(lines: Sequence[Line], room: int, offset: int = 0) -> list[Line]:
-    """The dock from row ``offset`` in at most ``room`` rows; a clipped dock ends with how many rows are below."""
-    if room <= 0 or not lines:
-        return []
-    shown = list(lines)
-    if len(shown) + 1 <= room:
-        return [*shown, (Segment(CLOSE_HINT, "muted"),)]
-    if room == 1:
-        return [shown[0]]
-    page = room - 1
-    start = max(0, min(offset, len(shown) - page))
-    below = len(shown) - start - page
-    more = [f"+{below} more {'row' if below == 1 else 'rows'}"] if below else []
-    return [*shown[start : start + page], (Segment(" · ".join([*more, SCROLL_HINT, CLOSE_HINT]), "muted"),)]
-
-
-def fit_below_transcript(lines: Sequence[Line], room: int, offset: int = 0) -> list[Line]:
-    """`fit`, led by one blank row taken from the dock's own rows, so the dock never sits flush
-    against the last transcript row (qya51 12B)."""
-    docked = fit(lines, room - 1, offset)
-    return [(), *docked] if docked else fit(lines, room, offset)
-
-
-@dataclass(slots=True)
-class DockScroll:
-    """Where the open dock stands. A dock that fits whole takes no key."""
-
-    offset: int = 0
-    page: int = 0
-    end: int = 0
-
-    def paint(self, lines: Sequence[Line], room: int) -> list[Line]:
-        """The dock's rows in ROOM rows below the transcript."""
-        self.page = max(1, room - 2)
-        # Below three rows there is no room for the hint, so nothing says that it scrolls.
-        self.end = max(0, len(lines) - self.page) if room > 2 and len(lines) + 2 > room else 0
-        self.offset = min(self.offset, self.end)
-        return fit_below_transcript(lines, room, self.offset)
-
-    def move(self, rows: int) -> bool:
-        """Scroll by ROWS; whether this dock scrolls at all."""
-        self.offset = max(0, min(self.end, self.offset + rows))
-        return self.end > 0
-
-    def press(self, key: int | str) -> bool:
-        """The arrows and the page keys, as in every other view that is longer than the screen."""
-        rows = {curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_PPAGE: -self.page, curses.KEY_NPAGE: self.page}.get(key)
-        return rows is not None and self.move(rows)
 
 
 def plain(lines: Sequence[Line]) -> str:

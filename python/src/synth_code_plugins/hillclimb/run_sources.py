@@ -5,7 +5,7 @@ mtime, plus the last event ``seq`` seen in the AR ``events.jsonl``. Each poll
 compares the files against the cursor and names why it re-projects:
 
 * ``unchanged`` – nothing moved; no projection, no publish (a heartbeat instead).
-* ``replaced`` – a JSON document (checkpoint, receipt, receipts file) was rewritten.
+* ``replaced`` – a JSON document (plan, checkpoint or receipts) was rewritten.
 * ``appended`` – a log grew in place; the new event lines continue the sequence.
 * ``seq_gap`` – the appended events skip sequence numbers.
 * ``truncated`` – a log is shorter than its offset.
@@ -37,9 +37,9 @@ from .glyph_state import publish_fact
 
 __all__ = [
     "CURSOR_SCHEMA",
+    "SOURCES",
     "CursorCode",
     "CursorError",
-    "SOURCES",
     "FileMark",
     "FollowCursor",
     "Refresh",
@@ -52,7 +52,16 @@ __all__ = [
 SOURCES = frozenset({"hillclimb-experiments", "hillclimb-ar"})
 _TERMINAL = frozenset({"completed", "failed", "cancelled"})
 _POLL_SECONDS = 1.0
-_AR_FILES = ("events.jsonl", "temper_transitions.jsonl", "temper_checkpoint.json", "receipt.json")
+_AR_FILES = (
+    "events.jsonl",
+    "temper_transitions.jsonl",
+    "temper_checkpoint.json",
+    "receipt.json",
+    "resolved_plan.json",
+    "preregistration.json",
+)
+# The final event precedes the runner's receipt rename. Bound the wait when a writer disappears.
+_RECEIPT_POLLS_MAX = 3
 _EVENTS = "events.jsonl"
 _FILES_MAX = len(_AR_FILES)
 
@@ -295,10 +304,13 @@ def follow(
     if cursor is None:
         previous = None
     bound = False
+    receipt_polls = 0
     heard = clock()
     while True:
         cursor, refresh = observe(source.spec.id, path, cursor)
-        if refresh is Refresh.UNCHANGED and previous is not None:
+        # Revalidate the local artifacts on reattachment, even for a pre-evidence cursor.
+        revalidate = not bound and source.spec.id == "hillclimb-ar"
+        if refresh is Refresh.UNCHANGED and previous is not None and not revalidate:
             payload = previous
         else:
             payload = project(source.spec.id, path) | {"cursor": cursor.to_json(refresh)}
@@ -322,6 +334,14 @@ def follow(
             # declaring a live producer silent.
             source.health(Health.CONNECTED)
             heard = clock()
-        if payload["status"] in _TERMINAL:
+        awaiting_receipt = (
+            source.spec.id == "hillclimb-ar"
+            and payload["status"] == "completed"
+            and payload.get("result_evidence") == "pending"
+            and cursor.mark("receipt.json") is None
+        )
+        if awaiting_receipt and receipt_polls < _RECEIPT_POLLS_MAX:
+            receipt_polls += 1
+        elif payload["status"] in _TERMINAL:
             return
         sleep(_POLL_SECONDS)

@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Iterable
+from collections.abc import Container, Iterable, Mapping
 from functools import partial
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from uuid import uuid4
 
 from . import permission_mode
-from .agent_labels import AGENT_NAMES
+from .agent_accounts import by_provider
+from .agent_labels import public_role
 from .client import Client, Rejected, bound_workspace
 from .command_menu import Menu, Moment, grouped_help, offer, worded
 from .commands import (
+    INDEX_OPERATIONS,
     Action,
     AgentUi,
     AgentUiPolicy,
@@ -45,48 +46,31 @@ from .commands import (
     WorkflowInspection,
 )
 from .commands import CommandSpec as _Spec
-from .composer_failed import FailedAction
 from .edition import (
     AutoApproveUnavailable,
     Edition,
     EditionUnavailable,
     Feature,
     SubagentsPack,
+    auto_approve_available,
     require_feature,
+    side_agents_available,
 )
-from .history_wire import message_text, shown_input
+from .history_wire import message_text, received_text, shown_input
 from .labels import code_label, refusal_words
 from .limits import LIMITS
+from .notify import notify_handler
 from .omission import clip_bytes
 from .permission_mode import PermissionMode
-from .unfinished_work import resume_work
 
 # A generated `/new` run id is `run-` plus this many hex digits of a uuid4: short enough to
 # type into `/resume`, wide enough (48 bits) that two runs in one store never collide.
 RUN_SUFFIX_HEX = 12
-from . import (
-    approval_summary,
-    approvals,
-    context_panel,
-    context_summary,
-    history,
-    session_status,
-    subscriptions,
-)
-from .lite_plugins.discovery import command_offered
-from .lite_plugins.setup import off_line
-from .memory_command import memory_handler
-from .notify import notify_handler
-from .operator import format_preview
-from .plugin_packages import NOT_INSTALLED
-from .rerun import Installed, Rerun, changes, past_request
-from .side_panel import MANAGER_AGENT
-from .terminal_blocks import blocks_handler
-from .terminal_plugins import owner_session, plugins_handler
 
 __all__ = [
     "Command",
     "compact",
+    "compact_before_model_switch",
     "composition_result",
     "menu",
     "overlay",
@@ -96,7 +80,14 @@ __all__ = [
     "run_names",
     "settings_apply",
     "study_result",
+    "typed",
 ]
+
+def _command_offered(name, edition, pack, workspace):
+    from .lite_plugins.discovery import command_offered
+
+    return command_offered(name, edition, pack, workspace)
+
 
 def resolve(
     draft: str, edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF, workspace: Path | None = None,
@@ -107,7 +98,9 @@ def resolve(
         raise ValueError("Expected a slash command")
     token = words[0][1:]
     spec = _LOOKUP.get(token)
-    if spec is None or not command_offered(spec.name, edition, pack, workspace):
+    if spec is None or not _command_offered(spec.name, edition, pack, workspace):
+        from .lite_plugins.setup import off_line
+
         raise ValueError((spec and off_line(spec.name, edition, pack, workspace)) or f"Unknown command /{token} · /help")
     rest = words[1].strip() if len(words) == 2 else ""
     if (verb := rest.split(maxsplit=1)[:1]) and (part := dict(spec.verbs).get(verb[0])):
@@ -122,6 +115,14 @@ def resolve(
     if spec.name in ("new", "resume") and rest and not _identifier(rest):
         raise ValueError(f"Usage: {spec.usage(spec.name, edition)}")
     return Command(spec.name, rest, pack)
+
+
+def typed(draft: str, edition: Edition, pack: SubagentsPack, workspace: Path | None) -> Command:
+    """The command that a person typed in the terminal. `/agents` alone opens the side agents, where there are any."""
+    command = resolve(draft, edition, pack, workspace)
+    if command.name == "agents" and not command.rest and side_agents_available(edition, pack):
+        return resolve("/sideagents", edition, pack, workspace)
+    return command
 
 
 def composition_result(receipt: dict) -> str:
@@ -154,11 +155,12 @@ def study_result(receipt: dict) -> str:
     )
 
 
-def public_role(role: str | None) -> str:
-    """Label built-in roles without treating unclassified actors as subagents."""
-    if role is None:
-        return AGENT_NAMES["core"]
-    return AGENT_NAMES.get("side" if role in ("side-agent", "side_agent") else role, role)
+_AUTO_ALLOW_NAMES = frozenset({"auto-allow", "auto_allow", "autoallow"})
+
+
+def is_auto_allow(spelling: str) -> bool:
+    """True when SPELLING names the beta-only session auto-allow testing mode."""
+    return spelling.strip().lower() in _AUTO_ALLOW_NAMES
 
 
 def permission_modes(edition: Edition) -> tuple[PermissionMode, ...]:
@@ -167,14 +169,41 @@ def permission_modes(edition: Edition) -> tuple[PermissionMode, ...]:
 
 
 def permissions(client, profile, revision, mode: PermissionMode | str):
+    from . import approvals
+
+    edition = getattr(client, "edition", Edition.PUBLIC)
+    if isinstance(mode, str) and is_auto_allow(mode):
+        if not auto_approve_available(edition):
+            raise AutoApproveUnavailable()
+        if client.viewer is not None:
+            raise ValueError("Changing permissions requires the owner terminal")
+        if not revision:
+            raise ValueError("An active run profile is required")
+        client.auto_allow = True
+        updated = profile.copy()
+        updated["permissions"] = PermissionMode.YOLO.value
+        try:
+            client.send("configure", profile=updated, expected_revision=revision)
+        except (Rejected, RuntimeError, ValueError, OSError) as error:
+            if "profile_boundary_busy" not in str(error) and "unknown field `permissions`" not in str(error):
+                raise
+        return "Permissions · Auto-allow"
     mode = mode if isinstance(mode, PermissionMode) else PermissionMode.parse(mode)
     # A client without an edition gets public privileges (pinned in test_leftovers_tui).
-    if mode not in permission_mode.available(getattr(client, "edition", Edition.PUBLIC)):
+    if mode not in permission_mode.available(edition):
         raise AutoApproveUnavailable()
     if client.viewer is not None:
         raise ValueError("Changing permissions requires the owner terminal")
     if not revision:
         raise ValueError("An active run profile is required")
+    if getattr(client, "auto_allow", False) is True:
+        client.auto_allow = False
+        try:
+            approvals.clear_grants(client, None)
+        except (Rejected, RuntimeError, ValueError, OSError) as error:
+            raise ValueError(
+                f"Standing grants were not cleared while leaving Auto-allow: {error}"
+            ) from error
     updated = profile.copy()
     if mode is PermissionMode.YOLO:
         updated["permissions"] = mode.value
@@ -195,9 +224,9 @@ def binding_detail(binding, model=None, effort=None, tier=None, *, show_provider
     if binding == "inkling-2-mini":
         model_detail = " ".join(filter(None, (model or binding, tier)))
         return f"Synth / {model_detail}" if show_provider else model_detail
-    if binding == "chatgpt-subscription":
-        model_detail = " ".join(filter(None, (model or "gpt-6.2-sol", effort, tier)))
-        return f"Codex / {model_detail}" if show_provider else model_detail
+    if (account := by_provider(binding)) is not None:
+        model_detail = " ".join(filter(None, (model or account.models.default_model, effort, tier)))
+        return f"{account.terminal_label} / {model_detail}" if show_provider else model_detail
     return binding if show_provider else (model or "")
 
 
@@ -216,7 +245,7 @@ def menu(
     token, *_ = prefix.split(maxsplit=1) or [""]
     matches = []
     for spec in _COMMANDS:
-        if not command_offered(spec.name, edition, pack, workspace):
+        if not _command_offered(spec.name, edition, pack, workspace):
             continue
         names = tuple(
             name for name in spec.spellings if name.startswith(token.removeprefix("/"))
@@ -229,17 +258,21 @@ def menu(
 
 def offered(
     draft: str, edition: Edition = Edition.BETA, pack: SubagentsPack = SubagentsPack.OFF, workspace: Path | None = None,
-    *, moments: Iterable[Moment] = (), authored: Iterable[str] = (),
+    *, moments: Iterable[Moment] = (), authored: Iterable[str] = (), among: Container[str] | None = None,
 ) -> Menu:
-    """The slash menu for DRAFT; AUTHORED are the commands entered in this session, oldest first."""
+    """The slash menu for DRAFT; AUTHORED are the commands entered in this session, oldest first.
+
+    AMONG are the names that the asking surface can run; without it, all.
+    """
     if not draft.startswith("/"):
         return Menu()
     exact = _LOOKUP.get(draft[1:])
-    if exact is not None and not command_offered(exact.name, edition, pack, workspace):
+    if exact is not None and not _command_offered(exact.name, edition, pack, workspace):
         # Spelled in full but not in this build: Enter says so instead of filling in another command.
         return Menu()
     moments = tuple(moments)
-    specs = [worded(spec, moments) for spec in _COMMANDS if command_offered(spec.name, edition, pack, workspace)]
+    specs = [worded(spec, moments) for spec in _COMMANDS
+             if (among is None or spec.name in among) and _command_offered(spec.name, edition, pack, workspace)]
     words = [line.split(maxsplit=1)[0].removeprefix("/") for line in authored if line.startswith("/")]
     recent = [_LOOKUP[word].name for word in reversed(words) if word in _LOOKUP]
     return offer(draft, specs, moments=moments, recent=recent)
@@ -284,13 +317,133 @@ def _agents(client: Client) -> str:
     return "\n".join(lines)
 
 
-def _checkpoint_input(client: Client, operation: str) -> tuple[int, str]:
+_OPTIONAL_RPC_ERRORS = (
+    Rejected,
+    NotImplementedError,
+    KeyError,
+    TypeError,
+    ValueError,
+    RuntimeError,
+    OSError,
+    AttributeError,
+)
+
+
+def _earliest_owner_objective(
+    client: Client,
+    snapshot: Mapping,
+    *,
+    min_tail_seq: int | None,
+    budget_bytes: int,
+) -> tuple[int, str] | None:
+    """Return `(seq, formatted_line)` for the earliest owner input before the tail window."""
+    if min_tail_seq is not None and min_tail_seq <= 1:
+        return None
+    earliest: tuple[int, str] | None = None
+
+    def consider(seq: object, text: str) -> None:
+        nonlocal earliest
+        if type(seq) is not int or (min_tail_seq is not None and seq >= min_tail_seq):
+            return
+        cleaned = " ".join(text.split())
+        if not cleaned:
+            return
+        if earliest is None or seq < earliest[0]:
+            earliest = (seq, cleaned)
+
+    for row in snapshot.get("transcript") or ():
+        if not isinstance(row, Mapping) or row.get("kind") != "input":
+            continue
+        try:
+            consider(row.get("seq"), shown_input(row))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    has_earlier = ("before" not in snapshot) or (snapshot.get("before") is not None)
+    if has_earlier and (earliest is None or earliest[0] > 1) and callable(getattr(client, "send", None)):
+        try:
+            reply = client.send("events", after=0, limit=LIMITS.client_event_page_rows)
+        except _OPTIONAL_RPC_ERRORS:
+            reply = None
+        events = reply.get("events") if isinstance(reply, Mapping) else None
+        if isinstance(events, list):
+            for event in events:
+                if not isinstance(event, Mapping) or event.get("kind") != "input.received":
+                    continue
+                payload = event.get("payload")
+                if not isinstance(payload, Mapping):
+                    continue
+                if payload.get("delivery") == "turn_only" and payload.get("from") not in (None, "owner"):
+                    continue
+                try:
+                    text = received_text(event)
+                except (KeyError, TypeError, ValueError):
+                    raw = payload.get("text")
+                    text = raw if isinstance(raw, str) else ""
+                consider(event.get("seq"), text)
+
+    if earliest is None:
+        return None
+    seq, cleaned = earliest
+    line = clip_bytes(f"Original objective: #{seq} {public_role('owner')} · {cleaned}", budget_bytes)
+    return seq, line
+
+
+def _prior_checkpoint(client: Client, snapshot: Mapping) -> Mapping | None:
+    """Return the latest prior checkpoint mapping from `snapshot` or `owner_view`, if any."""
+    for key in ("checkpoint", "prior_checkpoint"):
+        candidate = snapshot.get(key)
+        if isinstance(candidate, Mapping) and isinstance(candidate.get("summary"), str) and candidate["summary"].strip():
+            return candidate
+    if callable(getattr(client, "send", None)):
+        try:
+            latest = client.send("owner_view")
+        except _OPTIONAL_RPC_ERRORS:
+            latest = None
+        candidate = latest.get("checkpoint") if isinstance(latest, Mapping) else None
+        if isinstance(candidate, Mapping) and isinstance(candidate.get("summary"), str) and candidate["summary"].strip():
+            return candidate
+    return None
+
+
+def _tool_milestones(snapshot: Mapping) -> list[str]:
+    """Return up to 8 recent committed tool/file milestones in chronological order."""
+    milestones: list[str] = []
+    for row in reversed(snapshot.get("transcript") or ()):
+        if not isinstance(row, Mapping) or row.get("kind") != "tool":
+            continue
+        seq = row.get("seq")
+        finish = row.get("finish")
+        if type(seq) is not int or not isinstance(finish, Mapping):
+            continue
+        tool_kind = str(row.get("tool_kind") or "tool")
+        target = " ".join(str(row.get("target") or "").split())
+        outcome = finish.get("outcome")
+        suffix = f" ({outcome})" if isinstance(outcome, str) and outcome else ""
+        entry = f"#{seq} {tool_kind} · {target}{suffix}" if target else f"#{seq} {tool_kind}{suffix}"
+        milestones.append(clip_bytes(entry, LIMITS.slash_excerpt_bytes))
+        if len(milestones) == 8:
+            break
+    milestones.reverse()
+    return milestones
+
+
+def _checkpoint_input(
+    client: Client,
+    operation: str,
+    *,
+    summary_bytes_max: int = 8192,
+) -> tuple[int, str]:
     view = client.send("owner_view", checkpoint_id=operation)
     if (previous := view["checkpoint"]) is not None:
         return previous["through"], previous["summary"]
     through = view["cursor"]
     snapshot = client.snapshot(at=through)
+    switching = operation.startswith("model-switch-")
+    source = view.get("checkpoint_source") if not switching else None
     excerpts = []
+    passages = []
+    min_tail_seq: int | None = None
     for row in reversed(snapshot["transcript"]):
         if row["kind"] == "input":
             role = "owner"
@@ -302,24 +455,121 @@ def _checkpoint_input(client: Client, operation: str) -> tuple[int, str]:
             continue
         if not text.strip():
             continue
-        excerpt = f"#{row['seq']} {public_role(role)} · {' '.join(text.split())}".encode()
-        excerpts.append(clip_bytes(excerpt.decode(), LIMITS.slash_excerpt_bytes))
+        excerpt = f"#{row['seq']} {public_role(role)} · {' '.join(text.split())}"
+        excerpts.append(clip_bytes(excerpt, LIMITS.slash_excerpt_bytes))
+        if source is not None:
+            passages.append(clip_bytes(excerpt, LIMITS.checkpoint_input_bytes // 8))
+        if type(row.get("seq")) is int:
+            min_tail_seq = row["seq"]
         if len(excerpts) == 8:
             break
     if not excerpts:
         raise ValueError("No committed conversation to checkpoint")
-    return through, "\n".join(
-        [f"Recent conversation excerpts through #{through}", *reversed(excerpts)]
+
+    original = _earliest_owner_objective(
+        client,
+        snapshot,
+        # The semantic section can displace the tail. Keep the owner's first
+        # words independently even when they are among the last eight rows.
+        min_tail_seq=None if isinstance(source, Mapping) else min_tail_seq,
+        budget_bytes=summary_bytes_max // 4,
     )
+    original_line = original[1] if original is not None else None
+    excerpts_text = "\n".join([f"Recent conversation excerpts through #{through}", *reversed(excerpts)])
+    used_bytes = len(excerpts_text.encode())
+    if original_line is not None:
+        used_bytes += len(original_line.encode()) + 1
+
+    milestones = _tool_milestones(snapshot)
+    milestones_text: str | None = None
+    if milestones:
+        candidate = "\n".join(["Recent tool milestones:", *milestones])
+        milestone_budget = max(0, min(summary_bytes_max // 4, summary_bytes_max - used_bytes - 1))
+        if milestone_budget > len(b"Recent tool milestones:") + 1:
+            milestones_text = clip_bytes(candidate, milestone_budget)
+            used_bytes += len(milestones_text.encode()) + 1
+
+    prior_text: str | None = None
+    prior = _prior_checkpoint(client, snapshot)
+    if prior is not None:
+        # The checkpoint fact itself, picker refreshes and settings changes do
+        # not constitute a new exchange. Avoid nesting the same recap forever.
+        cutoff = prior.get("through")
+        if switching and type(cutoff) is int and not any(
+            row.get("kind") in {"input", "message", "tool"} and row.get("seq", 0) > cutoff
+            for row in snapshot["transcript"]
+        ):
+            raise ValueError("No committed conversation to checkpoint")
+        lines = [
+            line for line in prior["summary"].strip().splitlines()
+            if original_line is None or line != original_line
+        ]
+        body = "\n".join(lines).strip()
+        if body:
+            prior_through = prior.get("through")
+            prior_header = (
+                f"Prior checkpoint (through #{prior_through}):"
+                if type(prior_through) is int
+                else "Prior checkpoint:"
+            )
+            prior_budget = summary_bytes_max - used_bytes - 1
+            body_budget = prior_budget - len(prior_header.encode()) - 1
+            if body_budget > 0:
+                prior_text = f"{prior_header}\n{clip_bytes(body, body_budget)}"
+
+    sections = [part for part in (original_line, prior_text, milestones_text, excerpts_text) if part]
+    record = clip_bytes("\n".join(sections), summary_bytes_max)
+    if isinstance(source, Mapping):
+        from .checkpoint_handoff import summarize
+
+        record = summarize(
+            client, operation, through, source, record, passages,
+            original_line, milestones_text, excerpts_text, summary_bytes_max,
+        )
+    return through, record
 
 
 def compact(client: Client, operation: str) -> str:
-    """Save a bounded extractive checkpoint at the committed conversation cursor."""
+    """Summarize on the selected device or keep bounded excerpts at the committed cursor."""
     if not _identifier(operation):
         raise ValueError("Invalid checkpoint operation")
-    through, summary = _checkpoint_input(client, operation)
+    # Matches the Rust runtime's checkpoint_summary cap (src/stream.rs).
+    through, summary = _checkpoint_input(client, operation, summary_bytes_max=8192)
+    summary = clip_bytes(summary, 8192)
     receipt = client.send("checkpoint", id=operation, through=through, summary=summary)
-    return f"Checkpoint #{receipt['seq']} through #{receipt['through']}."
+    note = f"Checkpoint #{receipt['seq']} through #{receipt['through']}."
+    if summary.startswith("Excerpts only ("):
+        return f"{note} {summary.splitlines()[0]}"
+    if f"Local recap through #{through} (unverified)" in summary.splitlines():
+        return f"{note} Local recap."
+    return note
+
+
+def compact_before_model_switch(client: object) -> str | None:
+    """Compact committed conversation context to a checkpoint before switching models or providers.
+
+    Returns the checkpoint receipt line when a new checkpoint was recorded, or ``None`` when
+    the client has no snapshot support, the run has no committed conversation yet, or the run
+    is already compacted at the current cursor.
+    """
+    if not callable(getattr(client, "snapshot", None)) or not callable(getattr(client, "send", None)):
+        return None
+    from uuid import uuid4
+
+    from .client import Rejected
+
+    operation = f"model-switch-{uuid4().hex[:12]}"
+    try:
+        return compact(client, operation)
+    except Rejected as err:
+        code = getattr(err, "code", None) or str(err)
+        if "checkpoint_out_of_order" in str(code):
+            return None
+        raise
+    except ValueError as err:
+        if "No committed conversation to checkpoint" in str(err):
+            return None
+        raise
 
 
 def settings_apply(client: Client, role: str) -> str:
@@ -335,6 +585,9 @@ def settings_apply(client: Client, role: str) -> str:
 
 
 def _diff(client: Client, effect: str) -> str:
+    from . import approvals
+    from .operator import format_preview
+
     if effect and not _identifier(effect):
         raise ValueError("Usage: /diff [EFFECT]")
     if not effect:
@@ -416,6 +669,8 @@ def public_command(draft: str) -> str:
 
 
 def _login(command: Command, client: Client) -> StatusRow:
+    from . import subscriptions
+
     if client.viewer is not None:
         raise ValueError("Login requires the owner terminal")
     if command.rest not in ("", "status"):
@@ -440,9 +695,21 @@ def _help(command: Command, client: Client) -> Overlay:
     moments = (Moment.PAUSED,) if _pauses(client) else ()
     rows = {
         spec.name: f"{' · '.join(spec.usage(name, client.edition) for name in spec.spellings)}  {worded(spec, moments).help}"
-        for spec in _COMMANDS if command_offered(spec.name, client.edition, command.pack, workspace)
+        for spec in _COMMANDS if _command_offered(spec.name, client.edition, command.pack, workspace)
     }
     return Overlay(grouped_help(rows))
+
+
+def _views(command: Command, client: Client) -> Overlay:
+    from .inline_view_page import page
+
+    return Overlay(page(client, command.rest.split()))
+
+
+def _results(command: Command, client: Client) -> Overlay:
+    from .result_card_page import page
+
+    return Overlay(page(client, command.rest.split()))
 
 
 def _portals(command: Command, client: Client) -> Overlay:
@@ -487,8 +754,17 @@ def _portals(command: Command, client: Client) -> Overlay:
         raise ValueError("Attach to the running daemon to open portals") from exc
 
 
+def _run_plan(command: Command, client: Client) -> Overlay:
+    from . import run_plan
+
+    current = run_plan.command(client, command.name, command.rest)
+    return Overlay(run_plan.describe(current["plan"]))
+
+
 def _status(command: Command, client: Client) -> Dock | Overlay:
     """`/status` docks where `/context` does; `--json` has the recorded values."""
+    from . import context_summary, session_status
+
     if command.rest not in ("", "--json"):
         raise ValueError("Usage: /status [--json]")
     from .terminal_footer import (
@@ -510,6 +786,8 @@ def model_bindings(client: Client) -> str:
 
 def _context_dock(command: Command, client: Client) -> Dock | Overlay:
     """`/context` docks above the composer; `details` lists every source and `--json` the recorded values."""
+    from . import context_panel, context_summary, session_status
+
     if command.rest not in ("", "details", "--json"):
         raise ValueError("Usage: /context [details|--json]")
     view = client.send("owner_view")
@@ -525,15 +803,71 @@ def _context_dock(command: Command, client: Client) -> Dock | Overlay:
     return Dock(partial(context_summary.render_summary, model, session_status.fill_of(view, core)))
 
 
-def _agents_overlay(_command: Command, client: Client) -> Overlay:
-    return Overlay(_agents(client))
+def _agents_overlay(command: Command, client: Client) -> Overlay | StatusRow:
+    if command.rest in ("", "all"):
+        return Overlay(_agents(client))
+    action, _, name = command.rest.partition(" ")
+    if action not in ("enable", "disable") or not name:
+        raise ValueError("Usage: /agents [all|enable NAME|disable NAME]")
+    if client.viewer is not None:
+        raise ValueError("Agent changes require the owner terminal")
+    from .plugin_platform.roles import package_role_names, shipped_agents
+
+    view = client.send("owner_view")
+    profile, revision = view.get("profile"), view.get("profile_revision")
+    if not profile or not revision or profile.get("subagents") != "on":
+        raise ValueError("Side agents are off")
+    entries = profile.get("agents")
+    if entries is None:
+        entries = shipped_agents()
+    if name in package_role_names(entries):
+        raise ValueError("Package agent · /plugins")
+    if not any(entry["name"] == name and entry["role"] == "side" for entry in entries):
+        raise ValueError("Unknown side agent")
+    enabled = action == "enable"
+    updated = profile | {"agents": [
+        {**entry, "enabled": enabled} if entry["name"] == name else entry for entry in entries
+    ]}
+    if name == "advisor":
+        updated["advisor"] = enabled
+    result = client.send("configure", profile=updated, expected_revision=revision)
+    if not result["active"]:
+        raise ValueError("Agent change was not activated")
+    return StatusRow(f"{name} · {action}d · next turn")
 
 
 def _installed_version() -> str | None:
+    version_fn = globals().get("version")
+    not_found = globals().get("PackageNotFoundError")
+    if version_fn is None or not_found is None:
+        from importlib.metadata import PackageNotFoundError, version
+
+        version_fn = version_fn or version
+        not_found = not_found or PackageNotFoundError
     try:
-        return version("synth-code")
-    except PackageNotFoundError:
+        return version_fn("synth-code")
+    except not_found:
         return None
+
+
+def __getattr__(name: str):
+    if name in ("PackageNotFoundError", "version"):
+        from importlib import metadata
+
+        value = getattr(metadata, name)
+        globals()[name] = value
+        return value
+    if name == "resumable_providers":
+        from .agent_incidents import resumable_providers
+
+        globals()[name] = resumable_providers
+        return resumable_providers
+    if name == "command_offered":
+        from .lite_plugins.discovery import command_offered
+
+        globals()[name] = command_offered
+        return command_offered
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _version(_command: Command, _client: Client) -> Overlay:
@@ -557,20 +891,37 @@ def _skills(command: Command, client: Client) -> Skills:
     return Skills(_operate(command, client).text)
 
 
+def new_run_name(beside: str) -> str:
+    """A name for a new session, of the kind that BESIDE has."""
+    return f"code-{uuid4()}" if beside.startswith("code-") else "run-" + uuid4().hex[:RUN_SUFFIX_HEX]
+
+
 def _new_run(command: Command, client: Client) -> OpenRun:
     """No daemon call here: the terminal opens the run on its worker (SYN-6442)."""
     return OpenRun(RunOpening.NEW, command.rest or ("run-" + uuid4().hex[:RUN_SUFFIX_HEX]))
+
+
+def _fork(command: Command, client: Client) -> OpenRun:
+    """`/fork`: go on from this conversation in a new run. A thread of the app forks into one the app can open."""
+    if command.rest:
+        return OpenRun(RunOpening.FORK, command.rest)
+    named = new_run_name(client.run)
+    return OpenRun(RunOpening.FORK, named)
 
 
 def _pauses(client: Client) -> list[str]:
     """The paused providers that `/resume` lets go on; a viewer cannot."""
     if client.viewer is not None:
         return []
-    return [pause["provider"] for pause in client.send("owner_view").get("provider_pauses") or ()]
+    from .agent_incidents import resumable_providers
+
+    return list(resumable_providers(client.send("owner_view").get("provider_pauses") or ()))
 
 
 def _resume(command: Command, client: Client) -> Overlay | OpenRun | StatusRow:
     """`/resume RUN` opens a run. Without a run it goes on with this one where it is paused, else it lists the runs."""
+    from .unfinished_work import resume_work
+
     if command.rest:
         return OpenRun(RunOpening.RESUME, command.rest)
     if pauses := _pauses(client):
@@ -596,6 +947,8 @@ def _layout(command: Command, _client: Client) -> Action | AgentUi | Layout:
 
 def _manager(command: Command, client: Client) -> Action | Overlay | OpenRun | Operate:
     """Manager's chat, one of its sessions, or a message to it like `/ask manager MESSAGE`."""
+    from .side_panel import MANAGER_AGENT
+
     if not command.rest:
         return Action.MANAGER
     words = command.rest.split()
@@ -634,6 +987,8 @@ def _mcp(command: Command, client: Client) -> Action | Overlay | StatusRow:
 
 
 def _companion(command: Command, client: Client) -> Overlay:
+    from .terminal_plugins import owner_session
+
     require_feature(Feature.SIDE_AGENTS_MCP)
     owner_session(client)
     from .companion import terminal as companion_terminal
@@ -689,7 +1044,13 @@ def _sync_model_selection(client: Client, tui) -> str:
 
 
 def _resolve_model_token(proj, token: str) -> tuple[str, str]:
-    aliases = {"codex": "chatgpt-subscription", "synth": "inkling-2-mini"}
+    from . import subscriptions
+
+    aliases = {
+        **subscriptions.BINDINGS,
+        "reflection": "reflection-subscription",
+        "local": "on-device",
+    }
     if "/" in token:
         raw_provider, model_id = token.split("/", 1)
         provider_id = aliases.get(raw_provider.lower(), raw_provider)
@@ -835,6 +1196,38 @@ def _notebook(command: Command, client: Client) -> Overlay:
         return Overlay(f"Notebook · {refusal_words(str(refused))}")
 
 
+def _graph(command: Command, client: Client) -> Overlay:
+    require_feature(Feature.NOTEBOOK)
+    import json
+
+    from . import notebook_graph_cli
+
+    workspace = bound_workspace(client)
+    words = shlex.split(command.rest) if command.rest.strip() else ["status"]
+    action = words[0]
+    try:
+        if action == "init":
+            title = " ".join(words[1:]).strip() or None
+            result = notebook_graph_cli.init_workspace(workspace, title=title)
+        elif action == "status":
+            project = notebook_graph_cli.NotebookProject.open(workspace)
+            owner_dir = notebook_graph_cli.resolve_owner_dir(project.root, None, create=True)
+            result = notebook_graph_cli.graph_status(project, owner_dir)
+        elif action == "diff":
+            project = notebook_graph_cli.NotebookProject.open(workspace)
+            owner_dir = notebook_graph_cli.resolve_owner_dir(project.root, None, create=True)
+            result = notebook_graph_cli.compute_diff(project, owner_dir)
+        elif action == "node" and len(words) >= 2:
+            project = notebook_graph_cli.NotebookProject.open(workspace)
+            owner_dir = notebook_graph_cli.resolve_owner_dir(project.root, None, create=True)
+            result = notebook_graph_cli.inspect_node(project, owner_dir, words[1])
+        else:
+            return Overlay("Usage: /graph [init|status|diff|node ID]")
+        return Overlay(json.dumps(result, ensure_ascii=True, indent=2))
+    except (notebook_graph_cli.GraphCLIError, notebook_graph_cli.ProjectError) as err:
+        return Overlay(f"Graph · {refusal_words(str(err))}")
+
+
 def _research_lite(command: Command, client: Client) -> Overlay | AskFiles:
     from . import research_ask, research_lite
 
@@ -864,6 +1257,8 @@ def _withdraw(command: Command, _client: Client) -> Withdraw:
 
 
 def _failed(command: Command, _client: Client) -> Failed:
+    from .composer_failed import FailedAction
+
     return Failed(FailedAction.parse(command.rest))
 
 
@@ -871,6 +1266,8 @@ def _rerun(command: Command, client: Client) -> FillDraft:
     if client.viewer is not None:
         raise ValueError("Rerun requires the owner terminal")
     from . import plugin_registry
+    from .plugin_packages import NOT_INSTALLED
+    from .rerun import Installed, Rerun, changes, past_request
 
     if len(command.rest.split()) > 1:
         raise ValueError("Usage: /rerun [TURN]")
@@ -912,17 +1309,122 @@ def _save_workflow(command: Command, client: Client) -> Overlay:
 
 
 def _approvals(command: Command, client: Client) -> Overlay:
+    from . import approval_summary, approvals, history
+
     words = command.rest.split()
-    if words and words[0] in {"stop", "clear"} and len(words) <= 2:
-        return Overlay(approvals.clear_grants(client, words[1] if len(words) == 2 else None))
+    if words and words[0] in {"stop", "clear"} and len(words) <= 3:
+        return Overlay(approvals.clear_grants(client, *words[1:]))
     if words:
-        raise ValueError("Usage: /approvals [stop|clear]")
+        raise ValueError("Usage: /approvals [stop|clear [TOOL [AGENT]]]")
     listing = approvals.listing(client, history.events(client), include_effect_state=True)
     return Overlay(approval_summary.text(listing))
 
 
+def _folder(command: Command, client: Client) -> Overlay:
+    from . import extra_folder
+
+    return Overlay(extra_folder.command(client, command.rest))
+
+
+def _off_limits(command: Command, client: Client) -> Overlay:
+    from . import off_limits_edit
+
+    if client.viewer is not None:
+        raise ValueError("Only the owner's own window can change this")
+    return Overlay(off_limits_edit.command(command.rest, bound_workspace(client).resolve()))
+
+
+def _model_access(command: Command, client: Client) -> Overlay:
+    from . import model_access
+
+    if client.viewer is not None:
+        raise ValueError("Only the owner's own window can change this")
+    routes = model_access.routes_of(client.send("snapshot")["model_targets"])
+    return Overlay(model_access.command(command.rest, bound_workspace(client), routes))
+
+
+def _security(command: Command, client: Client) -> Overlay:
+    from . import model_access, security_command
+
+    if client.viewer is not None:
+        raise ValueError("Only the owner's own window can change this")
+    routes = model_access.routes_of(client.send("snapshot")["model_targets"])
+    return Overlay(security_command.command(command.rest, bound_workspace(client), routes))
+
+
+def _box(command: Command, client: Client) -> Overlay:
+    from . import box_command
+
+    return Overlay(box_command.command(command.rest, client))
+
+
+def _leak(command: Command, client: Client) -> Overlay:
+    from . import leak_command
+
+    if client.viewer is not None:
+        raise ValueError("Only the owner's own window can change this")
+    return Overlay(leak_command.command(command.rest))
+
+
+def _auto_approve(command: Command, client: Client) -> Overlay:
+    from . import auto_approve_command
+
+    if client.viewer is not None:
+        raise ValueError("Only the owner's own window can change this")
+    return Overlay(auto_approve_command.command(command.rest, bound_workspace(client), client.send))
+
+
+def _sites(command: Command, client: Client) -> Overlay:
+    from . import egress_sites_edit
+
+    if client.viewer is not None:
+        raise ValueError("Only the owner's own window can change this")
+    return Overlay(egress_sites_edit.command(command.rest, bound_workspace(client)))
+
+
 def _settings_apply(command: Command, client: Client) -> Overlay:
     return Overlay(settings_apply(client, command.rest))
+
+
+def _throttle(command: Command, client: Client) -> Overlay:
+    if client.viewer is not None:
+        raise ValueError("Only the owner's own window can change this")
+    from .bandwidth_governor import handle_throttle_command
+
+    return Overlay(handle_throttle_command(command.rest, state_dir=client.state).status)
+
+
+def _thread(command: Command, client: Client) -> Overlay:
+    from .thread_links import handle_thread_command
+
+    runs = [{"run": run} for run in run_names(client)]
+    result = handle_thread_command(
+        command.rest,
+        state_dir=client.state,
+        current_run=client.run,
+        workspace=bound_workspace(client),
+        known_runs=runs,
+        is_viewer=client.viewer is not None,
+    )
+    return Overlay(result["text"])
+
+
+def _blocks(command: Command, client: Client) -> Overlay:
+    from .terminal_blocks import blocks_handler
+
+    return blocks_handler(command, client)
+
+
+def _memory(command: Command, client: Client) -> Dock | StatusRow:
+    from .memory_command import memory_handler
+
+    return memory_handler(command, client)
+
+
+def _plugins(command: Command, client: Client) -> Overlay:
+    from .terminal_plugins import plugins_handler
+
+    return plugins_handler(command, client)
 
 
 _COMMANDS = (
@@ -930,16 +1432,26 @@ _COMMANDS = (
     _Spec("manager", "[MESSAGE|sessions|open N]", "Message Manager or open its sessions", handler=_manager),
     _Spec("exit", "", "Leave; the run goes on", ("quit", "detach"), destructive=True, handler=_action(Action.DETACH)),
     _Spec("portals", "[NAME [PAGE]]", "Pages this run published", handler=_portals),
+    _Spec("results", "[NUMBER [open SOURCE|ACTION]]", "Results of connected tools", handler=_results),
+    _Spec("views", "[NUMBER|block NUMBER|open NUMBER|close NUMBER]", "Live views in the conversation", handler=_views),
+    _Spec("goal", "[TEXT|clear]", "Set the goal for this thread", handler=_run_plan),
+    _Spec("plan", "", "Show the current plan and blockers", handler=_run_plan),
     _Spec("status", "[--json]", "Model, context, cost and what is running", handler=_status),
     _Spec("usage", "", "Limits of your connected subscriptions", handler=_action(Action.PICKER)),
     _Spec("angel", "[ACTION [ARGS]]", "Open decisions and results of this session", retain_draft=False, handler=_companion),
     _Spec("keys", "[refresh]", "Access to models, speech and plugins", retain_draft=False, handler=_companion),
-    _Spec("plugins", "[ACTION PACK]", "Plugins and their state", retain_draft=False, handler=plugins_handler),
-    _Spec("notebook", "search|open|capture", "Search, open or add to the research notebook", handler=_notebook),
+    _Spec("plugins", "[ACTION PACK]", "Plugins and their state", retain_draft=False, handler=_plugins),
+    _Spec(
+        "notebook",
+        "search|open|capture|chautauqua|workflow|paper|lean|experiment|decisions|local-store",
+        "Search, open, capture or inspect the research notebook",
+        handler=_notebook,
+    ),
+    _Spec("graph", "[init|status|diff|node ID]", "Knowledge graph status and inspection", handler=_graph),
     _Spec("research", "[enable|disable PLUGIN|experiments]", "Research plugins and experiments", handler=_research_lite),
     _Spec("forge", "[list|create|revise|history|inspect|graph]", "Forge records", handler=_research_lite),
     _Spec("rhodes", "[list|submit|status|stream|cancel|export|replay]", "Rhodes experiments", handler=_research_lite),
-    _Spec("index", "[ask|reader|list|add|remove|refresh|search|open|back]", "Ask or search your files and sources", handler=_research_lite),
+    _Spec("index", f"[{'|'.join(INDEX_OPERATIONS)}]", "Ask or search your files and sources", handler=_research_lite),
     _Spec("experimental", "[ACTION PACK]", "Features still in trial", retain_draft=False, handler=_companion),
     _Spec("model", "[AGENT|side [MODEL [EFFORT]]]", "Model for the agent, a subagent or the side agents", handler=_model),
     _Spec(
@@ -955,9 +1467,36 @@ _COMMANDS = (
         ("mode",),
         handler=_action(Action.PICKER),
     ),
-    _Spec("yolo", "", "Let the agent write without asking", handler=_action(Action.PICKER)),
+    _Spec(
+        "throttle",
+        "[status|on|low|bg|conserve|strict|off|normal|help]",
+        "Limit background bandwidth and process QoS",
+        handler=_throttle,
+    ),
+    _Spec(
+        "thread",
+        "[links|link RUN [read|message|steer] [--both]|unlink RUN|inbox|send RUN MESSAGE|read RUN]",
+        "Permissioned cross-thread links and peer inbox",
+        handler=_thread,
+    ),
+    _Spec("folder", "[add PATH|remove]", "One more folder the agent may write in", ("grant",), handler=_folder),
+    _Spec("off-limits", "[add PATH|remove PATH]", "Folders that no agent may read or change", handler=_off_limits),
+    _Spec("model-access", "[allow|remove]", "Models that may get this project's code", handler=_model_access),
+    _Spec("security", "[PRESET|stop COMPANY|use COMPANY]", "Which companies may get this project's text", handler=_security),
+    _Spec("box", "[start [FOLDER]|changes [PATH]|copy|download|package [PROPOSAL.toml]]", "Run this session in a closed box, on a copy of the folder", handler=_box),
+    _Spec("auto-approve", "[off|advice REVIEWER|low [until HH:MM] REVIEWER|report]", "A second model looks at what waits for your yes", handler=_auto_approve),
+    _Spec("leak", "[COMPANY|block COMPANY|remove-key COMPANY]", "Something got out: who got what, cut it off, replace the key", handler=_leak),
+    _Spec("sites", "[add SITE|remove SITE]", "Sites that commands may reach", handler=_sites),
+    _Spec("yolo", "", "Write, run, send and spend without asking", handler=_action(Action.PICKER)),
+    _Spec(
+        "auto-allow",
+        "",
+        "Auto-approve all requests (testing)",
+        ("auto_allow",),
+        handler=_action(Action.PICKER),
+    ),
     _Spec("providers", "[set PROVIDER ROLE]", "Accounts and which agent uses them", handler=_action(Action.PICKER)),
-    _Spec("login", "[status|synth|synth device|codex|mcp ID]", "Sign in to Synth, Codex or an MCP server", handler=_login),
+    _Spec("login", "[status|synth|synth device|codex|local [off]|mcp ID]", "Sign in to Synth, Codex or an MCP server, or use the models of this Mac", handler=_login),
     _Spec("feedback", "MESSAGE", "Send feedback to Synth", retain_draft=False, handler=_feedback),
     _Spec("layout", "[ACTION]", "Layout of the views", handler=_layout),
     _Spec(
@@ -966,7 +1505,7 @@ _COMMANDS = (
         "Panels and saved scenes",
         handler=_panels,
     ),
-    _Spec("blocks", "[ID]", "Open a block and its keys", retain_draft=False, handler=blocks_handler),
+    _Spec("blocks", "[ID]", "Open a block and its keys", retain_draft=False, handler=_blocks),
     _Spec("subagents", "[open|close]", "Subagents and their results", handler=_panel),
     _Spec("sideagents", "[open|close]", "Side agents: what they watch and found", ("side",), handler=_panel),
     _Spec("mcp", "[login|tools|enable|disable|logout ID]", "MCP servers of this workspace", handler=_mcp),
@@ -977,15 +1516,16 @@ _COMMANDS = (
         handler=_events,
     ),
     _Spec("sidebar", "", "Show or hide the side column", handler=_view(View.SIDEBAR)),
-    _Spec("agents", "", "Every agent of this run", handler=_agents_overlay),
+    _Spec("agents", "[all|enable NAME|disable NAME]", "Side agents or all agent details", handler=_agents_overlay),
     _Spec("context", "[details|--json]", "What fills the context, and what the agent reads", handler=_context_dock),
-    _Spec("memory", "[units VALUE|undo|reset|recall on|off [--forget]|remember TEXT]", "What this project remembers", handler=memory_handler),
+    _Spec("memory", "[units VALUE|undo|reset|recall on|off [--forget]|remember TEXT]", "What this project remembers", handler=_memory),
     _Spec("compact", "", "Shorten the context to a checkpoint", handler=_action(Action.COMPACT)),
     _Spec("settings-apply", "[ROLE]", "Use a queued model change now", handler=_settings_apply),
     _Spec("version", "", "Installed version", handler=_version),
     _Spec("notify", "off|bell|osc9", "Alert when a turn ends or an approval waits", handler=notify_handler),
     _Spec("new", "[RUN]", "Start a new run", ("clear",), destructive=True, handler=_new_run),
     _Spec("resume", "[RUN]", "Open an earlier run", handler=_resume),
+    _Spec("fork", "[RUN]", "Go on from here in a new run; this one stays as it is", destructive=True, handler=_fork),
     _Spec("trace", "", "Every recorded event of this run", handler=_view(View.TRACE)),
     _Spec("back", "", "Back to the conversation", handler=_view(View.BACK)),
     _Spec("diff", "[EFFECT]", "Review a pending edit", handler=_diff_overlay),

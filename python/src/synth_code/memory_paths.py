@@ -5,11 +5,15 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .memory_errors import MemoryEntryInvalid, MemoryStage
+
+if TYPE_CHECKING:
+    from .client import Client
 
 __all__ = [
     "CHECKED_IN_DIR",
@@ -21,6 +25,7 @@ __all__ = [
     "Scope",
     "StoreName",
     "memory_home",
+    "session_home",
 ]
 
 # The Synth Code home override. A location, not a behaviour switch: tests and second
@@ -80,6 +85,8 @@ class MemoryHome:
 
     root: Path
     repo: Path | None = None
+    # The provider and model of each agent that a turn's reads reach. None: not known, so trusted least.
+    routes: tuple[tuple[str, str], ...] | None = None
 
     @property
     def repo_key(self) -> RepoKey | None:
@@ -100,6 +107,13 @@ class MemoryHome:
 
     def writable(self, scope: Scope) -> bool:
         return scope is not Scope.CHECKED_IN
+
+
+def session_home(client: Client, repo: Path) -> MemoryHome:
+    """The memory as the agents of CLIENT's session read it."""
+    targets = client.send("snapshot").get("model_targets") or ()
+    routes = tuple((str(row["provider"]), str(row["model"])) for row in targets if row.get("provider") and row.get("model"))
+    return replace(memory_home(repo), routes=routes or None)
 
 
 def memory_home(repo: Path | None = None) -> MemoryHome:

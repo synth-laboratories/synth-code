@@ -84,12 +84,12 @@ mod gating {
                 rusqlite::params![RUN, child, cause])?;
         }
         let mut audit = String::from("Review the counts.");
-        super::super::research_context(&tx, RUN, "audit", false, "Read trace.jsonl.", &mut audit)?;
+        super::super::research_context(&tx, RUN, "audit", false, ["Read trace.jsonl.", ""], &mut audit)?;
         assert!(audit.contains("name: research-subagent"));
         assert!(!audit.contains("Private trial"));
         assert!(!audit.contains("research-core"));
         let mut ordinary = String::new();
-        super::super::research_context(&tx, RUN, "general", false, "Summarize.", &mut ordinary)?;
+        super::super::research_context(&tx, RUN, "general", false, ["Summarize.", ""], &mut ordinary)?;
         assert!(ordinary.is_empty());
         assert!(!super::super::research_parent(&tx, "another-run", "audit")?);
         Ok(())
@@ -162,21 +162,22 @@ mod gating {
         const NO_FILES: &str = "I saw the conversation, not the files.";
         let told = |tx: &rusqlite::Transaction, agent: &str, direct: bool| -> Result<(bool, bool)> {
             let mut text = String::new();
-            super::super::research_context(tx, RUN, agent, direct, "", &mut text)?;
+            super::super::research_context(tx, RUN, agent, direct, ["", ""], &mut text)?;
             Ok((text.contains(NO_TOOLS), text.contains(NO_FILES)))
         };
         let mut journal = shipped("direct-reach", None)?;
         let tx = journal.db.transaction()?;
         assert_eq!(told(&tx, "side", true)?, (true, true), "the address of the panel");
         for agent in ["advisor", "manager", "visualizer"] {
-            assert_eq!(told(&tx, agent, true)?, (false, true), "{agent}");
+            // Advisor opens files of the folder itself.
+            assert_eq!(told(&tx, agent, true)?, (false, agent != "advisor"), "{agent}");
             assert_eq!(told(&tx, agent, false)?, (false, false), "{agent}, woken");
         }
         drop(tx);
         let policy = crate::agent_tools::policy_with_side_grant(r#""read_file", "read_journal""#)?;
         let mut granted = shipped("direct-reach-granted", Some(&policy))?;
         let tx = granted.db.transaction()?;
-        assert_eq!(told(&tx, "advisor", true)?, (false, false), "a grant of read_file ends the sentence");
+        assert_eq!(told(&tx, "manager", true)?, (false, false), "a grant of read_file ends the sentence");
         Ok(())
     }
 

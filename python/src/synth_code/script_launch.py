@@ -18,7 +18,9 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -26,10 +28,13 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from synth_code_plugins._sdk.backend_process import BackendRefused
 
 from . import credential_pipe
+from .command_network import CommandNetwork, Reach, refusal
 
 # The env names live beside the producer that adopts them (glyph_progress ships in both editions).
 from .glyph_progress import GLYPH_DIR_ENV, OUTPUT_DIR_ENV, RUN_ENV
 from .limits import LIMITS
+from .off_limits import OffLimits, OffLimitsUnreadable
+from .project_rules import Network, ProjectRules, RulesUnreadable, rules_of
 
 __all__ = (
     "GLYPH_DIR_ENV",
@@ -253,6 +258,10 @@ def _read(path: Path, maximum: int) -> bytes:
 def _snapshot(workspace: Path, launch: Launch, snapshot: Path) -> None:
     """Copy each approved file once: read, hash those bytes, write those bytes."""
     snapshot.mkdir(mode=0o700)
+    try:
+        closed = OffLimits.here(workspace)
+    except OffLimitsUnreadable as error:
+        raise _refuse("script_input_invalid", "off_limits_list_unreadable") from error
     total = 0
     for relative, digest in ((launch.script, launch.script_sha256), *launch.inputs):
         source = workspace
@@ -260,6 +269,8 @@ def _snapshot(workspace: Path, launch: Launch, snapshot: Path) -> None:
             source = source / part
             if source.is_symlink():
                 raise _refuse("script_input_invalid", f"symlink_refused:{relative}")
+        if (why := closed.why(source)) is not None:
+            raise _refuse("script_input_invalid", f"off_limits:{relative} is {why}")
         try:
             data = _read(source, LIMITS.script_launch_file_bytes_max)
         except OSError as error:
@@ -282,6 +293,48 @@ def _source(credential: Credential) -> dict:
     return {"type": "dotenv", "path": str(credential.path)}
 
 
+def _rules(workspace: Path) -> ProjectRules:
+    try:
+        return rules_of(workspace)
+    except RulesUnreadable as error:
+        raise _refuse("project_rules_unreadable", str(error)) from error
+
+
+def _obey(rules: ProjectRules, launch: Launch, workspace: Path) -> None:
+    """Refuse what the person's rule for the project closes. Packages come over the network."""
+    if rules.network is Network.NONE and (launch.network or launch.packages):
+        raise _refuse("script_network_closed", "network" if launch.network else "packages")
+    outside = [credential.path for credential in launch.credentials if rules.project_only and credential.path is not None
+               and not credential.path.resolve().is_relative_to(workspace.resolve())]
+    if outside:
+        raise _refuse("script_input_invalid", f"off_limits:{outside[0]}")
+
+
+def require_person(workspace: Path, arguments: Mapping[str, object], *, by_person: bool) -> None:
+    """Where the network needs the person's own yes, no mode and no standing approval gives it."""
+    launch = Launch.parse(arguments)
+    if not launch.network and not launch.packages:
+        return
+    reach = _rules(workspace).network.reach
+    if reach is not None and refusal(CommandNetwork.ON, reach, person=by_person) is not None:  # No script has the listed sites alone.
+        raise _refuse("script_network_needs_person" if reach is not Reach.NONE else "script_network_closed",
+                      "network" if launch.network else "packages")
+
+
+def _write_json_atomic(path: Path, payload: object) -> None:
+    descriptor, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
 def start(workspace: Path, arguments: Mapping[str, object], root: Path, operation: str, *,
           environ: Mapping[str, str], env_cache: Path | None = None) -> dict:
     """Snapshot, resolve credentials and start the detached worker; return the started receipt.
@@ -302,6 +355,7 @@ def start(workspace: Path, arguments: Mapping[str, object], root: Path, operatio
         package_env,
     )
 
+    _obey(_rules(workspace), launch, workspace)
     tool = None
     env = None
     if launch.packages:
@@ -341,7 +395,7 @@ def start(workspace: Path, arguments: Mapping[str, object], root: Path, operatio
         "builder": None if tool is None else {"kind": tool.kind, "executable": str(tool.executable)},
         "argv": argv,
     }
-    (root / "job.json").write_text(json.dumps(job, separators=(",", ":")), encoding="utf-8")
+    _write_json_atomic(root / "job.json", job)
     with (root / "worker.log").open("ab") as log:
         worker = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", _SUPERVISOR_BOOTSTRAP,

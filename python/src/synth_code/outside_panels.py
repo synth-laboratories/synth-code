@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
@@ -123,7 +124,16 @@ def sync(store: SurfaceGraphStore, run_dir: Path, run: str) -> None:
 
 def _closed(old: SurfaceRecord, record: PanelRecord) -> bool:
     """The person closed this very panel. Only a new registration brings it back."""
-    return _Made.of(old).registered == record.created_at and f"retired:{_LEFT}" not in old.diagnostics
+    if not _owned(old) or f"retired:{_LEFT}" in old.diagnostics:
+        return False
+    if "registered" in old.payload:
+        return old.payload["registered"] == record.created_at
+    # Older compacted graphs kept the retirement time but no registration.
+    # A later registration is new. Preserve a close when the dates are ambiguous.
+    try:
+        return datetime.fromisoformat(record.created_at) <= datetime.fromisoformat(old.updated_at)
+    except (TypeError, ValueError):
+        return True
 
 
 def _draw(store: SurfaceGraphStore, key: str, old: SurfaceRecord | None, record: PanelRecord, run: str) -> None:

@@ -81,14 +81,44 @@ pub(crate) struct LocalFiles;
 
 impl EvidenceTransport for LocalFiles {
     fn read(&self, scope: &Scope, source: EvidenceSource) -> Result<SourceRead> {
+        use std::io::Read;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+
         let path = scope.directory.join(source.file());
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_file() => Ok(SourceRead::Absent),
-            Ok(meta) if meta.len() > SOURCE_BYTES as u64 => Ok(SourceRead::TooLarge),
-            Ok(_) => Ok(SourceRead::Bytes(std::fs::read(&path)?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SourceRead::Absent),
-            Err(error) => Err(error.into()),
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SourceRead::Absent);
+            }
+            #[cfg(unix)]
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENXIO | libc::EISDIR)
+                ) =>
+            {
+                return Ok(SourceRead::Absent);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Ok(SourceRead::Absent);
         }
+        if meta.len() > SOURCE_BYTES as u64 {
+            return Ok(SourceRead::TooLarge);
+        }
+        let mut bytes = Vec::new();
+        file.take(SOURCE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > SOURCE_BYTES {
+            return Ok(SourceRead::TooLarge);
+        }
+        Ok(SourceRead::Bytes(bytes))
     }
 }
 
@@ -271,3 +301,31 @@ const HILLCLIMB_EVIDENCE_SCHEMA: &str = r#"{"type":"object","properties":{"query
 #[cfg(test)]
 #[path = "evidence_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn local_evidence_enforces_the_open_file_limit() -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let directory =
+        std::env::temp_dir().join(format!("local-evidence-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory)?;
+    let scope = Scope {
+        hillclimb_run: "test".to_owned(),
+        directory,
+    };
+    let path = scope.directory.join(EvidenceSource::Glyph.file());
+    std::fs::File::create(&path)?.set_len(SOURCE_BYTES as u64 + 1)?;
+    assert_eq!(
+        LocalFiles.read(&scope, EvidenceSource::Glyph)?,
+        SourceRead::TooLarge
+    );
+    std::fs::write(path, "line")?;
+    assert_eq!(
+        LocalFiles.read(&scope, EvidenceSource::Glyph)?,
+        SourceRead::Bytes(b"line".to_vec())
+    );
+    std::fs::remove_dir_all(scope.directory)?;
+    Ok(())
+}

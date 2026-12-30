@@ -4,7 +4,9 @@
   {
    "id": "inkling-2-mini",
    "default_model": "inkling-2-mini",
-   "inputs": ["text"],
+   "inputs": [
+    "text"
+   ],
    "efforts": {
     "state": "unknown"
    },
@@ -51,38 +53,24 @@
   },
   {
    "id": "chatgpt-subscription",
-   "default_model": "gpt-6.2-sol",
-   "inputs": ["text", "image"],
+   "default_model": "gpt-6.3-astra",
+   "inputs": [
+    "text",
+    "image"
+   ],
    "efforts": {
     "state": "supported",
     "levels": [
+     "none",
      "low",
      "medium",
      "high",
-     "xhigh"
+     "xhigh",
+     "max"
     ],
     "default": "medium"
    },
    "models": [
-    {
-     "id": "gpt-6.2-sol",
-     "cache_preserving_effort_change": {
-      "state": "supported",
-      "evidence": "codex-route-probe-20261221 call 9: configuration_update accepted, 2035 of 2048 input tokens cached."
-     },
-     "reasoning_replay": {
-      "state": "supported",
-      "evidence": "codex-route-probe-20261221 calls 3 and 4: encrypted reasoning returned and replayed, 1977 of 2038 input tokens cached. The step loop carries no reasoning items."
-     },
-     "async_tool_calls": {
-      "state": "unknown",
-      "evidence": "Not checked on this route."
-     },
-     "persistent_reasoning": {
-      "state": "unsupported",
-      "evidence": "Documented for GPT-6.3 Astra only (persistent-reasoning guide, read 2026-12-21)."
-     }
-    },
     {
      "id": "gpt-6.3-astra",
      "cache_preserving_effort_change": {
@@ -100,6 +88,25 @@
      "persistent_reasoning": {
       "state": "unknown",
       "evidence": "codex-route-probe-20261221 call 7: this route refused the documented request with HTTP 400 and the cause was not kept."
+     }
+    },
+    {
+     "id": "gpt-6.2-sol",
+     "cache_preserving_effort_change": {
+      "state": "supported",
+      "evidence": "codex-route-probe-20261221 call 9: configuration_update accepted, 2035 of 2048 input tokens cached."
+     },
+     "reasoning_replay": {
+      "state": "supported",
+      "evidence": "codex-route-probe-20261221 calls 3 and 4: encrypted reasoning returned and replayed, 1977 of 2038 input tokens cached. The step loop carries no reasoning items."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Documented for GPT-6.3 Astra only (persistent-reasoning guide, read 2026-12-21)."
      }
     },
     {
@@ -214,6 +221,256 @@
      "persistent_reasoning": {
       "state": "unsupported",
       "evidence": "Documented for GPT-6.3 Astra only (persistent-reasoning guide, read 2026-12-21)."
+     }
+    }
+   ]
+  },
+  {
+   "id": "morph-subscription",
+   "default_model": "morph-dsv41flash-1214",
+   "inputs": [
+    "text"
+   ],
+   "efforts": {
+    "state": "supported",
+    "levels": [
+     "none",
+     "minimal",
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "default": "medium"
+   },
+   "models": [
+    {
+     "id": "morph-dsv41flash-1214",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Morph OpenAI-compatible chat route."
+     }
+    },
+    {
+     "id": "morph-dsv41flash-1214-fast",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Morph OpenAI-compatible chat route."
+     }
+    },
+    {
+     "id": "morph-glm53-744b",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Morph OpenAI-compatible chat route."
+     }
+    },
+    {
+     "id": "morph-glm53-744b-fast",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Morph OpenAI-compatible chat route."
+     }
+    },
+    {
+     "id": "morph-kimik31",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Morph OpenAI-compatible chat route."
+     }
+    },
+    {
+     "id": "morph-kimik31-fast",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Morph OpenAI-compatible chat route."
+     }
+    },
+    {
+     "id": "morph-qwen4-35b-a3b",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Morph OpenAI-compatible chat route."
+     }
+    }
+   ]
+  },
+  {
+   "id": "reflection-subscription",
+   "default_model": "Beam-501B-A23B",
+   "inputs": [
+    "text"
+   ],
+   "efforts": {
+    "state": "supported",
+    "levels": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "default": "max"
+   },
+   "models": [
+    {
+     "id": "Beam-501B-A23B",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Reflection AI OpenAI-compatible chat route."
+     }
+    }
+   ]
+  },
+  {
+   "id": "on-device",
+   "default_model": "Inkling-2-Mini-UD-Q4_K_M",
+   "inputs": [
+    "text"
+   ],
+   "efforts": {
+    "state": "supported",
+    "levels": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "default": "low"
+   },
+   "models": [
+    {
+     "id": "Inkling-2-Mini-UD-Q4_K_M",
+     "cache_preserving_effort_change": {
+      "state": "unsupported",
+      "evidence": "The Inkling 2 Mini template renders effort inside the conversation prefix."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Chat Completions route of a local engine."
+     }
+    },
+    {
+     "id": "Inkling-2-Mini-DFlash2",
+     "cache_preserving_effort_change": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "reasoning_replay": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "async_tool_calls": {
+      "state": "unknown",
+      "evidence": "Not checked on this route."
+     },
+     "persistent_reasoning": {
+      "state": "unsupported",
+      "evidence": "Chat Completions route of a local engine."
      }
     }
    ]

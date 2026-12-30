@@ -43,6 +43,9 @@ pub(crate) struct Details<'a> {
     pub(crate) service_tier: Option<&'a str>,
     pub(crate) profile: &'a str,
     pub(crate) context_ref: &'a crate::blobs::BlobRef,
+    /// The byte of the context where what the turn must do begins; absent when the whole text is the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ask_at: Option<usize>,
     pub(crate) cohort: Option<&'a crate::advice::Cohort>,
     pub(crate) documents: &'a [crate::documents::Document],
     pub(crate) thread: Option<&'a str>,

@@ -12,6 +12,7 @@ from ..memory_errors import (
     MemoryLocked,
     MemoryRefusal,
     MemoryStage,
+    MemoryWithheld,
 )
 
 __all__ = [
@@ -24,4 +25,5 @@ __all__ = [
     "MemoryLocked",
     "MemoryRefusal",
     "MemoryStage",
+    "MemoryWithheld",
 ]

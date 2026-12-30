@@ -109,7 +109,7 @@ fn reconcile(
             edit_cause_seq: None,
             disposition_resolved: is_failure_resolution.then_some(true),
         };
-        let (wake, new_input_id) = revise_monitor_wake(
+        if let Some((wake, new_input_id)) = revise_monitor_wake(
             tx,
             run,
             &occ.owner_role,
@@ -117,10 +117,13 @@ fn reconcile(
             &occ.active_input_id,
             payload,
             observed_ms,
-        )?;
-        let wake_seq = wake.seq;
-        pass.fired.push(wake);
-        (wake_seq, new_input_id)
+        )? {
+            let wake_seq = wake.seq;
+            pass.fired.push(wake);
+            (wake_seq, new_input_id)
+        } else {
+            (occ.active_wake_seq, occ.active_input_id.clone())
+        }
     } else {
         (occ.active_wake_seq, occ.active_input_id.clone())
     };
@@ -160,14 +163,17 @@ pub(super) fn live_sources(tx: &rusqlite::Transaction<'_>) -> Result<bool> {
 }
 
 pub(super) fn monitor_runs(tx: &rusqlite::Transaction<'_>) -> Result<Vec<String>> {
+    let active_phase = engine_core::lifecycle::Run::Active.phase();
     let mut statement = tx.prepare(
-        "SELECT run FROM monitors_v1
+        "SELECT m.run FROM monitors_v1 m
+         WHERE NOT EXISTS(SELECT 1 FROM run_state rs WHERE rs.run=m.run AND rs.phase != ?1)
          UNION
          SELECT o.run FROM monitor_occurrences_v1 o
          WHERE o.deleted=0 AND o.superseded=0
            AND NOT EXISTS(SELECT 1 FROM endings e WHERE e.run=o.run)
-         ORDER BY run",
+           AND NOT EXISTS(SELECT 1 FROM run_state rs WHERE rs.run=o.run AND rs.phase != ?1)
+         ORDER BY 1",
     )?;
-    let runs = statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let runs = statement.query_map([active_phase], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     Ok(runs)
 }

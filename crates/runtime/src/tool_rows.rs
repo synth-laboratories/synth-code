@@ -10,12 +10,13 @@ pub(crate) fn display(name: &str, arguments: &str) -> (&'static str, String) {
         | "hillclimb_evidence" | "research_record_query" | "research_record_summary"
         | "research_record_verify_citations" | "result_walkthrough_read" | "glyph_summarize"
         | crate::campaign_read::NAME | crate::script_launch::CREDENTIAL_LIST
-        | crate::script_result::TOOL | crate::command_result::TOOL => "read",
-        "monitor_list" => "list",
+        | crate::script_result::TOOL | crate::command_result::TOOL
+        | crate::agent_box::agent_run::core_tools::STATUS_TOOL => "read",
+        "monitor_list" | crate::tool_groups::TOOL => "list",
         "create_file" | "replace_file" => "patch",
         "hillclimb_launch" | "glyph_mount" | "workspace_evaluate" | "workspace_compare"
         | "enable_pack" | "run_bounded_comparison" | crate::script_launch::TOOL
-        | crate::command_run::TOOL => "command",
+        | crate::command_run::TOOL | crate::agent_box::agent_run::core_tools::LAUNCH_TOOL => "command",
         crate::guides::TOOL => return ("read", crate::guides::transcript_target(arguments).to_owned()),
         // Agent, panel, monitor, playbook, record and review tools act on the run, not a file.
         _ => "agent",

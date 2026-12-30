@@ -52,6 +52,31 @@ pub struct Request {
     pub command: Command,
 }
 
+/// Identify one measured result in this run, never a path or caller-supplied scores.
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResearchSample {
+    pub seq: i64,
+    pub job: String,
+    pub stdout_sha256: String,
+}
+
+/// An input for the owner, and who wrote it.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerInput {
+    #[serde(flatten)]
+    pub submission: engine_core::input_queue::Submission,
+    #[serde(default)]
+    pub sender: crate::turn_settlement::steering::Author,
+    /// An explicit owner action. Ordinary sends and saved goals never opt in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research_revision: Option<i64>,
+    /// Optional for Run research only. Core resolves the exact IDs at admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research_sample: Option<ResearchSample>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -143,8 +168,10 @@ pub enum Command {
         id: String,
         operation: String,
         message: String,
+        #[serde(default)]
+        sender: crate::turn_settlement::steering::Author,
     },
-    SubmitInput(engine_core::input_queue::Submission),
+    SubmitInput(OwnerInput),
     GetInput {
         id: String,
     },
@@ -152,6 +179,10 @@ pub enum Command {
         id: String,
     },
     WithdrawInput {
+        id: String,
+    },
+    /// Give a waiting message to its agent now.
+    GiveInput {
         id: String,
     },
     PutInputBlob {
@@ -173,11 +204,20 @@ pub enum Command {
     #[serde(rename = "monitor.control_identity")]
     MonitorControlIdentity { monitor_id: String },
     #[serde(rename = "automation.list")]
+    #[serde(deserialize_with = "empty_command")]
     AutomationList,
     #[serde(rename = "automation.control")]
     AutomationControl(crate::automations::Control),
     #[serde(rename = "automation.link")]
     AutomationLink(crate::automations::Link),
+    /// Fire a scheduled wake immediately without adding a user-visible owner message.
+    #[serde(rename = "wake.fire_now")]
+    WakeFireNow {
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+    },
     BuildWakeAuthority {
         turn: String,
         revision: String,
@@ -192,9 +232,24 @@ pub enum Command {
         after: Option<u64>,
         limit: u64,
     },
+    /// What the reviewer of waiting actions let run in the person's last window, and what waits, in every session.
+    #[serde(rename = "auto_approve.report")]
+    #[serde(deserialize_with = "empty_command")]
+    AutoApproveReport,
     /// Whether each panel Core shows is live, finished, stale or unavailable.
     #[serde(rename = "panels.standing")]
+    #[serde(deserialize_with = "empty_command")]
     PanelsStanding,
+    /// The live views that stand in the conversation, each with its data.
+    #[serde(rename = "inline.views")]
+    #[serde(deserialize_with = "empty_command")]
+    InlineViews,
+    /// What the connected tools of the run answered, for the cards in the conversation.
+    #[serde(rename = "mcp.results")]
+    McpResults { before: Option<String>, limit: Option<usize> },
+    /// The owner asks for another tool of the same server on the card of a result.
+    #[serde(rename = "mcp.follow")]
+    McpFollow(crate::mcp_bridge::follow::Follow),
     Snapshot {
         at: Option<u64>,
         before: Option<u64>,
@@ -202,7 +257,9 @@ pub enum Command {
     #[serde(rename = "hillclimb.results")]
     HillclimbResults { producer_run: Option<String> },
     #[serde(rename = "nodes.active")]
+    #[serde(deserialize_with = "empty_command")]
     ActiveNodes,
+    #[serde(deserialize_with = "empty_command")]
     Resume,
     Acknowledge {
         notice: i64,
@@ -211,10 +268,16 @@ pub enum Command {
         after: u64,
         limit: Option<u64>,
     },
+    /// Current owner goal and Core checklist. These operations never enqueue work.
+    #[serde(deserialize_with = "empty_command")]
+    Plan,
+    SetGoal { goal: String, expected_revision: i64 },
     Checkpoint {
         id: String,
         through: i64,
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apply_effort: Option<crate::settings_boundary::CompactTarget>,
     },
     Composition {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -296,6 +359,8 @@ pub enum Command {
         expected_revision: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         initial_side_models: Vec<crate::models::SideModelBinding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_core_model: Option<crate::models::InitialCoreModel>,
     },
     SetModel {
         #[serde(default)]
@@ -309,6 +374,8 @@ pub enum Command {
     },
     SetSettingsApply {
         role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compact: Option<crate::settings_boundary::CompactTarget>,
     },
     SetServiceTier {
         role: String,
@@ -332,8 +399,22 @@ pub enum Command {
         offset: u64,
         limit: u32,
     },
+    #[serde(deserialize_with = "empty_command")]
     Describe,
+    #[serde(deserialize_with = "empty_command")]
     Start,
+    /// Go on from this run's settled conversation with Core in the new run `into`. This run is unchanged.
+    Fork {
+        into: String,
+    },
+    /// Owner only. Completed Core exchanges without tools, leases, pending input or side agents.
+    #[serde(deserialize_with = "empty_command")]
+    ProjectHistory,
+    /// Install an uploaded transcript in an otherwise empty new run.
+    ProjectContinue {
+        sha256: String,
+        pages: Vec<String>,
+    },
     Trace {
         after: u64,
     },
@@ -363,6 +444,53 @@ pub enum Command {
         #[serde(default)]
         grant: Option<u64>,
     },
+    /// The person gives this run one more folder to write in.
+    FolderAdd {
+        path: String,
+    },
+    /// The person takes it back.
+    #[serde(deserialize_with = "empty_command")]
+    FolderRemove,
+    /// The folder of this run, checked now; null when there is none.
+    #[serde(deserialize_with = "empty_command")]
+    ExtraFolder,
+    /// What a box for this session would get. The person reads it before [`Command::BoxStart`].
+    BoxPlan {
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        image: Option<String>,
+        /// In place of a folder: the digest of a package that the person approved file by file, or the start of it (`agent_box::approved`).
+        #[serde(default)]
+        approved: Option<String>,
+    },
+    /// The person starts a box for this session (`crate::agent_box::session`).
+    BoxStart {
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        image: Option<String>,
+        /// In place of a folder: the digest of a package that the person approved file by file, or the start of it (`agent_box::approved`).
+        #[serde(default)]
+        approved: Option<String>,
+    },
+    /// What the box changed, against the folder as it is now.
+    #[serde(deserialize_with = "empty_command")]
+    BoxChanges,
+    /// Both sides of one of those changes.
+    BoxChange {
+        path: String,
+    },
+    /// What the package's own check command says of those changes (`agent_box::copy_back::check`).
+    BoxCheck {
+        shown: String,
+    },
+    /// The person copies those changes to the folder, exactly as `box_changes` showed them.
+    BoxCopyBack {
+        shown: String,
+    },
+    /// The person's step with another company's agent in a box of its own.
+    BoxAgent(crate::agent_box::agent_run::AgentStep),
     Execute {
         effect: String,
     },
@@ -402,4 +530,39 @@ pub enum Fact {
     Recommendation,
     #[serde(rename = "core.decision")]
     Decision,
+}
+
+/// Serde ignores leftover fields for an internally tagged unit variant. Deserialize its
+/// payload as an empty struct, preserving unit constructors and the existing wire shape.
+fn empty_command<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(input).map(|_| ())
+}
+
+#[cfg(test)]
+#[test]
+fn unit_commands_take_only_the_wire_tag() {
+    for op in [
+        "automation.list",
+        "auto_approve.report",
+        "panels.standing",
+        "inline.views",
+        "nodes.active",
+        "resume",
+        "plan",
+        "describe",
+        "start",
+        "project_history",
+        "folder_remove",
+        "extra_folder",
+        "box_changes",
+    ] {
+        let frame = format!(r#"{{"op":"{op}"}}"#);
+        let command = serde_json::from_str::<Command>(&frame).unwrap_or_else(|error| panic!("{op}: {error}"));
+        assert_eq!(serde_json::to_string(&command).as_deref().ok(), Some(frame.as_str()));
+        let extra = format!(r#"{{"op":"{op}","unknown":true}}"#);
+        assert!(serde_json::from_str::<Command>(&extra).is_err(), "{op}");
+    }
 }

@@ -126,6 +126,7 @@ fn rerun_with_interpreter(test: &str) -> Result<bool> {
         .lock()
         .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
     let status = std::process::Command::new(std::env::current_exe()?)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["--exact", &format!("journal::routing_tests::step_steer::{test}")])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
         .status()?;
@@ -159,6 +160,7 @@ fn queue_steer_to_step_turn_is_refused_and_requeued() -> Result<()> {
     }
     let fixture = fixture("steer-queue")?;
     locked(&fixture.db, |db| {
+        use_legacy_step_reservation(db)?;
         bound_queue_steer(db, "steer-a", "look at notes first")?;
         let steering = claim_steer(db)?.context("queue steer claimed")?;
         assert_eq!(steering.operation, "input:steer-a");
@@ -187,7 +189,7 @@ fn table_steer_to_step_turn_is_refused_and_submitted_as_input() -> Result<()> {
     let fixture = fixture("steer-table")?;
     locked(&fixture.db, |db| {
         use_legacy_step_reservation(db)?;
-        crate::turn_settlement::steer(db, RUN, TURN, "op-1", "prefer small edits")?;
+        crate::turn_settlement::steer(db, RUN, TURN, "op-1", "prefer small edits", crate::turn_settlement::steering::Author::Owner)?;
         let steering = claim_steer(db)?.context("table steer claimed")?;
         assert_eq!(steering.operation, "op-1");
         refuse(db, RUN, TURN, &steering.operation, &steering.message)?;
@@ -221,8 +223,8 @@ fn several_pending_steers_to_step_turn_are_all_kept() -> Result<()> {
         use_legacy_step_reservation(db)?;
         bound_queue_steer(db, "steer-1", "first")?;
         bound_queue_steer(db, "steer-2", "second")?;
-        crate::turn_settlement::steer(db, RUN, TURN, "op-a", "third")?;
-        crate::turn_settlement::steer(db, RUN, TURN, "op-b", "fourth")?;
+        crate::turn_settlement::steer(db, RUN, TURN, "op-a", "third", crate::turn_settlement::steering::Author::Owner)?;
+        crate::turn_settlement::steer(db, RUN, TURN, "op-b", "fourth", crate::turn_settlement::steering::Author::Owner)?;
         let mut refused = 0;
         while let Some(steering) = claim_steer(db)? {
             refuse(db, RUN, TURN, &steering.operation, &steering.message)?;

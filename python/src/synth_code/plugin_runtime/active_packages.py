@@ -57,6 +57,7 @@ class Activation:
     config: bytes
     approvals: bytes | None
     incarnation: tuple[int, int, int]
+    approval_incarnation: tuple[int, int, int] | None
 
 
 def read_activation(workspace: Path) -> Activation | None:
@@ -67,8 +68,8 @@ def read_activation(workspace: Path) -> Activation | None:
             config, revision = capture_at(directory, "plugins.toml")
     except FileNotFoundError:
         return None
-    approvals = ApprovalBook.of_person().raw(_layout(workspace).root)
-    return Activation(store, config, approvals, (revision.st_dev, revision.st_ino, revision.st_ctime_ns))
+    approvals, stamp = ApprovalBook.of_person().capture(_layout(workspace).root)
+    return Activation(store, config, approvals, (revision.st_dev, revision.st_ino, revision.st_ctime_ns), stamp)
 
 
 def _layout(workspace: Path) -> StoreLayout:

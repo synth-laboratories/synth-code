@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import hmac
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -13,6 +14,7 @@ from typing import cast
 
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 
+from ..project_file import ProjectFileRefused, read
 from .contracts import (
     MAX_PAYLOAD_BYTES,
     ApprovalTier,
@@ -32,6 +34,7 @@ __all__ = (
     "TypedRpcBoundary",
     "assert_no_private_sdk_imports",
     "validate_manifest_semantics",
+    "verify_skill_integrity",
 )
 
 _JSON_MAX_DEPTH = 24
@@ -174,7 +177,12 @@ class SchemaCatalog:
                     raise ValueError("expected JSON Schema object")
                 _check_json_bounds(schema, max_chars=_SCHEMA_MAX_BYTES, max_nodes=_SCHEMA_MAX_NODES)
                 _check_schema_vocabulary(schema)
-                cloned = json.loads(json.dumps(schema, allow_nan=False))
+                encoded = json.dumps(
+                    schema, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                ).encode("utf-8")
+                if len(encoded) > _SCHEMA_MAX_BYTES:
+                    raise _JsonByteBudgetError(len(encoded))
+                cloned = json.loads(encoded)
                 Draft202012Validator.check_schema(cloned)
             except (SchemaError, ValueError) as exc:
                 detail = exc.message if isinstance(exc, SchemaError) else str(exc)
@@ -506,4 +514,200 @@ def validate_manifest_semantics(manifest: PluginManifest) -> None:
             "grants.network",
             "network=true requires the network capability",
         )
+    skill_ids = {s.id for s in manifest.skills}
+    if (
+        manifest.agent is not None
+        and manifest.agent.default_skill is not None
+        and manifest.agent.default_skill not in skill_ids
+    ):
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID,
+            pid,
+            "agent.default_skill",
+            f"references undeclared skill {manifest.agent.default_skill!r}",
+            actual=manifest.agent.default_skill,
+        )
+    if manifest.mcp is not None:
+        tool_ids = {t.id for t in manifest.tools} | {t.name for t in manifest.tools}
+        for exported_tool in manifest.mcp.tools:
+            if exported_tool not in tool_ids:
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    pid,
+                    "mcp.tools",
+                    f"references undeclared tool {exported_tool!r}",
+                    actual=exported_tool,
+                )
+        for exported_skill in manifest.mcp.skills:
+            if exported_skill not in skill_ids:
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    pid,
+                    "mcp.skills",
+                    f"references undeclared skill {exported_skill!r}",
+                    actual=exported_skill,
+                )
+
+
+def _is_safe_rel_path(rel_path: str) -> bool:
+    return bool(rel_path) and "\x00" not in rel_path and not rel_path.startswith("/") and "\\" not in rel_path and ".." not in Path(rel_path).parts
+
+
+def _skill_bytes(plugin_dir: Path, name: str, plugin_id: str, field: str) -> bytes:
+    try:
+        data = read(plugin_dir, name, limit=MAX_PAYLOAD_BYTES)
+    except ProjectFileRefused as error:
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID, plugin_id, field, error.code.words
+        ) from error
+    if data is None:
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID, plugin_id, field, f"file {name!r} is missing"
+        )
+    return data
+
+
+def verify_skill_integrity(manifest: PluginManifest, plugin_dir: Path) -> dict[str, str]:
+    """Verify declared `[[skills]]` SHA-256 and byte-size digests and safe containment fail-closed."""
+    root = plugin_dir.resolve()
+    verified: dict[str, str] = {}
+    for skill in manifest.skills:
+        if not _is_safe_rel_path(skill.path):
+            raise SdkValidationError(
+                SdkErrorCode.MANIFEST_INVALID,
+                manifest.id,
+                f"skills.{skill.id}.path",
+                f"skill file {skill.path!r} must be a safe relative POSIX path",
+            )
+        target = plugin_dir / skill.path
+        if target.is_symlink():
+            raise SdkValidationError(
+                SdkErrorCode.MANIFEST_INVALID,
+                manifest.id,
+                f"skills.{skill.id}.path",
+                f"skill file {skill.path!r} cannot be a symlink",
+            )
+        ref_set = set(skill.references)
+        extra_digests = sorted(set(skill.reference_digests) - ref_set)
+        if extra_digests:
+            raise SdkValidationError(
+                SdkErrorCode.MANIFEST_INVALID,
+                manifest.id,
+                f"skills.{skill.id}.reference_digests",
+                f"undeclared skill reference digest entries: {', '.join(extra_digests)}",
+            )
+        extra_sizes = sorted(set(skill.reference_sizes) - ref_set)
+        if extra_sizes:
+            raise SdkValidationError(
+                SdkErrorCode.MANIFEST_INVALID,
+                manifest.id,
+                f"skills.{skill.id}.reference_sizes",
+                f"undeclared skill reference size entries: {', '.join(extra_sizes)}",
+            )
+        needs_digest = skill.sha256 is not None or skill.size_bytes is not None
+        if not target.exists():
+            if needs_digest or skill.references or skill.reference_digests or skill.reference_sizes:
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    manifest.id,
+                    f"skills.{skill.id}.path",
+                    f"pinned skill file {skill.path!r} is missing",
+                )
+            continue
+        if not target.is_file() or not target.resolve().is_relative_to(root):
+            raise SdkValidationError(
+                SdkErrorCode.MANIFEST_INVALID,
+                manifest.id,
+                f"skills.{skill.id}.path",
+                f"skill file {skill.path!r} must be a regular file inside plugin root",
+            )
+        data = _skill_bytes(plugin_dir, skill.path, manifest.id, f"skills.{skill.id}.path")
+        actual_size = len(data)
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if skill.size_bytes is not None and actual_size != skill.size_bytes:
+            raise SdkValidationError(
+                SdkErrorCode.MANIFEST_INVALID,
+                manifest.id,
+                f"skills.{skill.id}.size_bytes",
+                f"skill file {skill.path!r} size mismatch",
+                expected=skill.size_bytes,
+                actual=actual_size,
+            )
+        if skill.sha256 is not None and not hmac.compare_digest(actual_sha, skill.sha256):
+            raise SdkValidationError(
+                SdkErrorCode.MANIFEST_INVALID,
+                manifest.id,
+                f"skills.{skill.id}.sha256",
+                f"skill file {skill.path!r} SHA-256 digest mismatch",
+                expected=skill.sha256,
+                actual=actual_sha,
+            )
+        verified[skill.path] = actual_sha
+        for ref_rel in sorted(skill.references):
+            if not _is_safe_rel_path(ref_rel):
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    manifest.id,
+                    f"skills.{skill.id}.references",
+                    f"skill reference {ref_rel!r} must be a safe relative POSIX path",
+                )
+            ref_target = plugin_dir / ref_rel
+            if ref_target.is_symlink() or not ref_target.is_file() or not ref_target.resolve().is_relative_to(root):
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    manifest.id,
+                    f"skills.{skill.id}.references",
+                    f"skill reference {ref_rel!r} must be a regular file inside plugin root",
+                )
+            expected_ref_sha = skill.reference_digests.get(ref_rel)
+            if skill.sha256 is not None and expected_ref_sha is None:
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    manifest.id,
+                    f"skills.{skill.id}.reference_digests",
+                    f"pinned skill reference {ref_rel!r} must declare a sha256 digest",
+                )
+            ref_data = _skill_bytes(plugin_dir, ref_rel, manifest.id, f"skills.{skill.id}.references")
+            ref_size = len(ref_data)
+            ref_sha = hashlib.sha256(ref_data).hexdigest()
+            expected_ref_size = skill.reference_sizes.get(ref_rel)
+            if expected_ref_size is not None and ref_size != expected_ref_size:
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    manifest.id,
+                    f"skills.{skill.id}.reference_sizes",
+                    f"skill reference {ref_rel!r} size mismatch",
+                    expected=expected_ref_size,
+                    actual=ref_size,
+                )
+            if expected_ref_sha is not None and not hmac.compare_digest(ref_sha, expected_ref_sha):
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    manifest.id,
+                    f"skills.{skill.id}.reference_digests",
+                    f"skill reference {ref_rel!r} SHA-256 digest mismatch",
+                    expected=expected_ref_sha,
+                    actual=ref_sha,
+                )
+            verified[ref_rel] = ref_sha
+    if manifest.mcp is not None:
+        for doc_rel in manifest.mcp.docs:
+            doc_target = plugin_dir / doc_rel
+            if not _is_safe_rel_path(doc_rel) or doc_target.is_symlink():
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    manifest.id,
+                    "mcp.docs",
+                    f"declared doc {doc_rel!r} must be a safe relative path without symlinks",
+                )
+            if manifest.mcp.expose and (
+                not doc_target.is_file() or not doc_target.resolve().is_relative_to(root)
+            ):
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    manifest.id,
+                    "mcp.docs",
+                    f"exposed MCP doc {doc_rel!r} must be a regular file inside plugin root",
+                )
+    return verified
 

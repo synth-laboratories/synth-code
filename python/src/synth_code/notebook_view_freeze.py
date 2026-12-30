@@ -84,12 +84,14 @@ def _source(resolved: Resolved) -> dict[str, object]:
 def _exchanged(block: Mapping[str, object]) -> dict[str, object]:
     """A row key can name a column the author left out, and a file link opens nothing elsewhere.
 
-    The first exchange format has no standard error, and its readers refuse a field they do not know.
+    Exchange v1 carries the observed mean only. Serialize its exact field list so that
+    new local statistics neither leak into a handoff nor break older readers.
     """
     if "claim" in block:
         claim = block["claim"]
         assert isinstance(claim, dict)
-        return {**block, "claim": {name: value for name, value in claim.items() if name != "standard_error"}}
+        fields = ("state", "pairs", "complete", "mean_delta")
+        return {**block, "claim": {name: claim[name] for name in fields}}
     if "rows" not in block:
         return dict(block)
     rows = block["rows"]

@@ -251,15 +251,20 @@ impl TemperConfig {
 /// The `synth-code.toml` text that governs the journal `tx` writes: the person's copy next to
 /// it, or the shipped default. `RuntimeRoots` keeps that folder out of the repository's reach.
 pub(crate) fn policy_text(tx: &Connection) -> Result<String> {
+    Ok(own_policy_text(tx)?.unwrap_or_else(|| SHIPPED_POLICY.to_owned()))
+}
+
+/// The person's own `synth-code.toml`, where there is one.
+pub(crate) fn own_policy_text(tx: &Connection) -> Result<Option<String>> {
     let path = tx.path().and_then(|p| Path::new(p).parent()).map(|dir| dir.join(POLICY_FILE));
     if let Some(path) = path {
         match std::fs::read_to_string(&path) {
-            Ok(text) => return Ok(text),
+            Ok(text) => return Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(anyhow::Error::new(e).context(format!("read {}", path.display()))),
         }
     }
-    Ok(SHIPPED_POLICY.to_owned())
+    Ok(None)
 }
 
 /// The resolved config for the journal `tx` writes.

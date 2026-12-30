@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from . import notebook_evidence_ui as evidence_ui
 from . import notebook_experiment as experiment
@@ -197,7 +198,13 @@ def _read_experiment_runs(owner: Path, project_id: str) -> list[dict[str, Any]]:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
             raise ResearchActionError("unsafe_experiment_store", "experiments database failed safety check")
-        with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=LIMITS.notebook_database_wait_seconds)) as conn:
+        with closing(
+            sqlite3.connect(
+                f"file:{quote(str(database), safe='/:')}?mode=ro",
+                uri=True,
+                timeout=LIMITS.notebook_database_wait_seconds,
+            )
+        ) as conn:
             post = os.lstat(database)
             if (post.st_dev, post.st_ino) != (info.st_dev, info.st_ino):
                 raise ResearchActionError("unsafe_experiment_store", "experiments database changed during open")

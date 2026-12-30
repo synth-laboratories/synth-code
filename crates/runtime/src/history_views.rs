@@ -18,6 +18,10 @@ pub(crate) struct OwnerView {
     profile_revision: Option<String>,
     profile: Option<Profile>,
     checkpoint: Option<Checkpoint>,
+    /// Available only to an owner preparing a new local checkpoint. Ordinary reads
+    /// and replays neither expand the model context nor start inference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_source: Option<CheckpointSource>,
     context_usage: ContextUsage,
     /// The docs each role's latest turn was built from (`turn_context_docs`), core first.
     context_docs: Vec<ContextDoc>,
@@ -38,6 +42,10 @@ pub(crate) struct OwnerView {
     pending_effects: Vec<PendingEffect>,
     /// Standing approvals (SUB-583) and beta grants (SYN-6659) in force for this run, oldest first.
     approval_grants: Vec<crate::approval_grants::ActiveGrant>,
+    /// The one folder outside the project that the person lets this run write in.
+    extra_folder: Option<crate::extra_folder::FolderView>,
+    /// The box that the session runs in; null for a session on the Mac.
+    agent_box: Option<crate::agent_box::session::BoxView>,
 }
 
 #[derive(Serialize)]
@@ -84,10 +92,10 @@ struct SubagentPolicy {
     context_doc: Option<String>,
 }
 
-fn subagent_policy(db: &Connection) -> Result<SubagentPolicy> {
+fn subagent_policy(db: &Connection, run: &str) -> Result<SubagentPolicy> {
     use crate::temper_config::RoleClass;
     let config = crate::temper_config::load(db)?;
-    let core = config.delegation(RoleClass::Core)?;
+    let core = crate::capacity::effective_core_delegation(db, run, config.delegation(RoleClass::Core)?)?;
     let nested = config.delegation(RoleClass::Subagent)?;
     Ok(SubagentPolicy {
         max_concurrent: core.concurrent,
@@ -335,8 +343,18 @@ fn context_docs(db: &Connection, run: &str) -> Result<Vec<ContextDoc>> {
 
 #[derive(Serialize)]
 struct ContextUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compaction: Option<crate::step_context::Meter>,
     reserved_context_bytes: Option<u64>,
     last_report: Option<ContextReport>,
+    /// The answer after `last_report` whose use nobody reported, as when it was cut off.
+    unreported: Option<UnreportedAnswer>,
+}
+
+#[derive(Serialize)]
+struct UnreportedAnswer {
+    seq: u64,
+    outcome: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -399,10 +417,65 @@ fn context_usage(db: &Connection, run: &str) -> Result<ContextUsage> {
             },
         )
         .optional()?;
+    let unreported = unreported_answer(db, run)?
+        .filter(|answer| last_report.as_ref().is_none_or(|report| answer.seq > report.seq));
     Ok(ContextUsage {
+        compaction: crate::step_context::meter(db, run)?,
         reserved_context_bytes,
         last_report,
+        unreported,
     })
+}
+
+/// Core's newest ended turn, when its last request has no count. A refused turn asked nothing.
+fn unreported_answer(db: &Connection, run: &str) -> Result<Option<UnreportedAnswer>> {
+    let newest = db
+        .query_row(
+            "SELECT seq,json_extract(payload,'$.outcome.kind'),
+                    json_type(payload,'$.usage')='object' OR json_type(payload,'$.usage_ref')='object'
+                    OR json_extract(payload,'$.completed_step_usage.failed_attempt_usage')=?2
+             FROM events WHERE run=?1 AND kind='turn.finished' AND json_extract(payload,'$.role')='core'
+             ORDER BY seq DESC LIMIT 1",
+            params![run, crate::turn_settlement::FailedAttemptUsage::RetainedInCompletedSteps.as_str()],
+            |row| {
+                let answer = UnreportedAnswer { seq: row.get(0)?, outcome: row.get(1)? };
+                Ok((answer, row.get::<_, Option<bool>>(2)?.unwrap_or(false)))
+            },
+        )
+        .optional()?;
+    Ok(newest.and_then(|(answer, counted)| {
+        (!counted && answer.outcome.as_deref() != Some("refused")).then_some(answer)
+    }))
+}
+
+#[derive(Serialize)]
+struct CheckpointSource {
+    provider: &'static str,
+    model: String,
+    session_label: crate::project_rules::Label,
+    read_projects: std::collections::BTreeSet<std::path::PathBuf>,
+    objective: crate::agent_tools::plan::Snapshot,
+}
+
+fn checkpoint_source(db: &Connection, run: &str, profile: Option<&Profile>) -> Result<Option<CheckpointSource>> {
+    const PROVIDER: &str = "on-device";
+    // A checkpoint must never add a new destination for the run or spend an
+    // API balance. Lab sessions have a narrower package-specific consent.
+    if profile.is_none_or(|p| p.core.id() != PROVIDER)
+        || crate::agent_box::session::lab_package(db, run)?.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(model) = crate::models::selected(db, run, "core", PROVIDER)? else {
+        return Ok(None);
+    };
+    Ok(Some(CheckpointSource {
+        provider: PROVIDER,
+        model,
+        session_label: crate::session_label::current(db, run)?,
+        read_projects: crate::read_projects::of(db, run)?,
+        objective: crate::agent_tools::plan::latest(db, run)?,
+    }))
 }
 
 pub(crate) fn read(
@@ -478,6 +551,11 @@ pub(crate) fn read(
     ensure!(runs.len() <= ITEMS_MAX, "owner_view_runs_limit");
     ensure!(nodes.len() <= ITEMS_MAX, "owner_view_nodes_limit");
     let (side_activity, automation) = crate::state_view::agent_snapshot(db, run, cursor)?;
+    let checkpoint_source = if checkpoint_id.is_some() && checkpoint.is_none() {
+        checkpoint_source(db, run, profile.as_ref())?
+    } else {
+        None
+    };
     Ok(crate::journal_reply::CommandReply::from(OwnerView {
         runs,
         cursor,
@@ -485,6 +563,7 @@ pub(crate) fn read(
         profile_revision,
         profile,
         checkpoint,
+        checkpoint_source,
         context_usage: context_usage(db, run)?,
         context_docs: context_docs(db, run)?,
         context_documents,
@@ -492,12 +571,14 @@ pub(crate) fn read(
         side_activity,
         automation,
         provider_pauses: crate::state_view::provider_pauses(db, run)?,
-        subagents: subagent_policy(db)?,
+        subagents: subagent_policy(db, run)?,
         guides: guides(db, run)?,
         plugins: plugin_states(db, run)?,
         nodes,
         pending_effects,
         approval_grants: crate::approval_grants::active(run)?,
+        extra_folder: crate::extra_folder::view(db, run)?,
+        agent_box: crate::agent_box::session::view(db, run)?,
     }))
 }
 
@@ -512,6 +593,12 @@ pub(crate) struct PendingEffect {
     action: crate::files::Action,
     /// Whether a standing approval may decide this card, or why only the owner may (SUB-583).
     standing: crate::approval_grants::standing::Standing,
+    /// Only the person answers it: no mode and no standing approval does, whatever a client is set to.
+    persons_alone: bool,
+    /// The agent that asked and the agents above it: whom a standing approval on this card covers.
+    asker: crate::approval_grants::holder::Asker,
+    /// What the reviewer said of this action. It decides nothing.
+    advice: Option<crate::auto_approve::Advice>,
     bytes: u64,
     phase: String,
     proposed_seq: u64,
@@ -576,8 +663,13 @@ fn pending(db: &Connection, run: &str) -> Result<Vec<PendingEffect>> {
                 step,
                 call_id,
             )| {
+                let asker = crate::approval_grants::holder::of(db, run, &effect_id)?;
                 Ok(PendingEffect {
-                    standing: crate::approval_grants::standing::of(db, run, &effect_id)?,
+                    standing: crate::approval_grants::standing::of(db, run, &effect_id, &asker)?,
+                    // A card that cannot be read is left to the person; the rest of the view still shows.
+                    persons_alone: crate::effect_delivery::persons_alone(db, run, &effect_id).unwrap_or(true),
+                    asker,
+                    advice: crate::auto_approve::advice(db, run, &effect_id, &digest)?,
                     effect_id,
                     digest,
                     tool,

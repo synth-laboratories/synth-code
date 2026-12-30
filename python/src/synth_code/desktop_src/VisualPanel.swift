@@ -212,7 +212,7 @@ enum VisualPanelURLPolicy {
 
   static func isAllowedNavigation(_ url: URL, allowedOrigin: URL?, nonce: String?) -> Bool {
     guard isValid(url: url, nonce: nonce) else { return false }
-    guard let allowedOrigin else { return true }
+    guard let allowedOrigin, isValid(url: allowedOrigin, nonce: nonce) else { return false }
     guard let origin = URLComponents(url: allowedOrigin, resolvingAgainstBaseURL: false),
       let target = URLComponents(url: url, resolvingAgainstBaseURL: false)
     else { return false }
@@ -244,9 +244,15 @@ enum VisualPanelURLPolicy {
       <meta http-equiv="Content-Security-Policy" content="\(csp)">
       <style>
       html, body {
-        margin: 0; padding: 12px; background: transparent; color: #f7f7f8;
+        margin: 0; padding: 14px 16px; background: transparent; color: #f7f7f8;
         font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px;
+        line-height: 1.5; font-variant-numeric: tabular-nums;
+        -webkit-font-smoothing: antialiased;
       }
+      h3 { margin: 0 0 8px; font-size: 14px; font-weight: 600; letter-spacing: -0.015em; }
+      p { margin: 0 0 10px; color: #d4d4d9; }
+      ul { margin: 0; padding-left: 18px; }
+      li { margin: 4px 0; }
       </style>
       </head>
       <body>\(body)</body>
@@ -502,6 +508,9 @@ final class SPV1FrameReader {
     guard fileType == S_IFREG else {
       throw SPV1ReadError.notRegularFile
     }
+    guard linkStat.st_uid == Darwin.getuid(), (linkStat.st_mode & 0o077) == 0 else {
+      throw SPV1ReadError.ioError(EACCES)
+    }
     guard linkStat.st_size >= Int64(SPV1Header.byteCount) else {
       throw SPV1ReadError.fileTooSmall(Int(max(0, linkStat.st_size)))
     }
@@ -522,6 +531,9 @@ final class SPV1FrameReader {
     }
     guard (openStat.st_mode & S_IFMT) == S_IFREG else {
       throw SPV1ReadError.notRegularFile
+    }
+    guard openStat.st_uid == Darwin.getuid(), (openStat.st_mode & 0o077) == 0 else {
+      throw SPV1ReadError.ioError(EACCES)
     }
     guard openStat.st_size >= Int64(SPV1Header.byteCount) else {
       throw SPV1ReadError.fileTooSmall(Int(max(0, openStat.st_size)))
@@ -697,7 +709,7 @@ private final class VisualPanelPollTimer {
 
   var isActive: Bool { timer != nil }
 
-  func start(interval: TimeInterval, handler: @escaping @MainActor () -> Void) {
+  func start(interval: TimeInterval, handler: @escaping @MainActor @Sendable () -> Void) {
     stop()
     let clampedMs = max(16, Int((interval * 1000.0).rounded()))
     let source = DispatchSource.makeTimerSource(queue: .main)
@@ -739,11 +751,12 @@ final class SurfaceFrameView: NSView {
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
     wantsLayer = true
-    layer?.backgroundColor = Ink.color(0x16161b, 0.72).cgColor
+    layer?.backgroundColor = Ink.color(0x141519, 0.78).cgColor
     surfaceLayer.contentsGravity = .resizeAspect
     surfaceLayer.masksToBounds = true
     layer?.addSublayer(surfaceLayer)
     emptyLabel.alignment = .center
+    emptyLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
     emptyLabel.textColor = Ink.muted
     addSubview(emptyLabel)
   }
@@ -784,7 +797,7 @@ final class SurfaceFrameView: NSView {
   }
 
   override func draw(_ dirtyRect: NSRect) {
-    Ink.color(0x16161b, 0.72).setFill()
+    Ink.color(0x141519, 0.78).setFill()
     dirtyRect.fill()
     guard let image = currentCGImage,
       image.width > 0, image.height > 0,
@@ -869,17 +882,21 @@ final class CrashOverlayBanner: NSView {
     restartButton = Button("Restart", onRestart)
     super.init(frame: .zero)
     wantsLayer = true
-    layer?.cornerRadius = 9
+    layer?.cornerRadius = 10
     layer?.cornerCurve = .continuous
     layer?.borderWidth = 1
+    layer?.shadowColor = NSColor.black.cgColor
+    layer?.shadowOpacity = 0.14
+    layer?.shadowRadius = 8
+    layer?.shadowOffset = CGSize(width: 0, height: -2)
     mark.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)?
-      .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+      .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
     mark.contentTintColor = StateTone.err.color
-    heading.font = .systemFont(ofSize: 13, weight: .medium)
+    heading.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
     heading.textColor = WorkspaceType.body
     heading.lineBreakMode = .byTruncatingTail
     restartButton.controlSize = .regular
-    restartButton.font = .systemFont(ofSize: 13)
+    restartButton.font = .systemFont(ofSize: 13, weight: .medium)
     for view in [mark, heading, restartButton] { addSubview(view) }
     isHidden = true
   }
@@ -888,7 +905,7 @@ final class CrashOverlayBanner: NSView {
 
   override func updateLayer() {
     layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
-    layer?.borderColor = NSColor.separatorColor.cgColor
+    layer?.borderColor = StateTone.err.color.withAlphaComponent(0.42).cgColor
   }
 
   func show(reason: String) {
@@ -1034,7 +1051,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
   let kindBadge = label("", secondary: true)
   let trustBadge = label("", secondary: true)
   let standingMark = PanelStandingMark()
-  private(set) lazy var arrangeButton = makeHeaderButton("Layout") { [weak self] in self?.layoutMenu() }
+  private(set) lazy var arrangeButton = makeHeaderButton("Layout") { [weak self] in self?.openLayoutMenu() }
   private(set) lazy var dockButton = makeHeaderButton("Dock") { [weak self] in self?.toggleDock() }
   private(set) lazy var hideButton = makeHeaderButton("Hide") { [weak self] in self?.hideWarm() }
   private(set) lazy var retireButton = makeHeaderButton("×") { [weak self] in self?.retire() }
@@ -1074,6 +1091,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     didSet { dataHost?.model.messageBox = messageBox }
   }
   var onHideWarm: ((String) -> Void)?
+  var onKeepAsPill: ((_ panel: String, _ floating: Bool) -> Void)?
   var onRetire: ((String) -> Void)?
   var onRestart: ((String) -> Void)?
   var onCrash: ((String) -> Void)?
@@ -1175,35 +1193,42 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     button.contentTintColor = Ink.lavender
     button.wantsLayer = true
     button.layer?.cornerRadius = 6
-    button.layer?.backgroundColor = Ink.color(0xffffff, 0.07).cgColor
+    button.layer?.cornerCurve = .continuous
+    button.layer?.backgroundColor = Ink.color(0xffffff, 0.08).cgColor
+    button.layer?.borderWidth = 0.5
+    button.layer?.borderColor = Ink.color(0xffffff, 0.09).cgColor
     return button
   }
 
   private func configureHeader() {
     header.wantsLayer = true
-    header.layer?.backgroundColor = Ink.color(0x1f1f24, 0.72).cgColor
+    header.layer?.backgroundColor = Ink.color(0x1f1f24, 0.78).cgColor
     divider.wantsLayer = true
-    divider.layer?.backgroundColor = Ink.color(0xffffff, Ink.contrast ? 0.5 : 0.1).cgColor
+    divider.layer?.backgroundColor = Ink.color(0xffffff, Ink.contrast ? 0.5 : 0.12).cgColor
 
-    titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+    titleLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
     titleLabel.textColor = Ink.paper
     titleLabel.lineBreakMode = .byTruncatingTail
 
-    ownerRoleLabel.font = .systemFont(ofSize: 11, weight: .regular)
+    ownerRoleLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
     ownerRoleLabel.textColor = Ink.muted
     ownerRoleLabel.lineBreakMode = .byTruncatingTail
 
-    kindBadge.font = .systemFont(ofSize: 11, weight: .semibold)
+    kindBadge.font = .systemFont(ofSize: 11, weight: .medium)
     kindBadge.textColor = Ink.lavender
     kindBadge.alignment = .center
     kindBadge.wantsLayer = true
     kindBadge.layer?.cornerRadius = 5
+    kindBadge.layer?.cornerCurve = .continuous
     kindBadge.layer?.backgroundColor = Ink.color(0xffffff, 0.08).cgColor
+    kindBadge.layer?.borderWidth = 0.5
+    kindBadge.layer?.borderColor = Ink.color(0xffffff, 0.1).cgColor
 
-    trustBadge.font = .systemFont(ofSize: 11, weight: .medium)
+    trustBadge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     trustBadge.alignment = .center
     trustBadge.wantsLayer = true
-    trustBadge.layer?.cornerRadius = 5
+    trustBadge.layer?.cornerRadius = 6
+    trustBadge.layer?.cornerCurve = .continuous
     trustBadge.layer?.borderWidth = 0.75
 
     header.toggleSize = { [weak self] in self?.arrange(.expand) }
@@ -1436,7 +1461,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
 
     if descriptor.kind == .glyph, let html = descriptor.inlineHTML, descriptor.url == nil {
       navigationGuard.allowedOrigin = nil
-      navigationGuard.nonce = descriptor.nonce
+      navigationGuard.nonce = nil
       navigationGuard.allowInlineAboutBlank = true
       webView.loadHTMLString(VisualPanelURLPolicy.sandboxedInlineHTML(html), baseURL: nil)
       return
@@ -1459,7 +1484,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
       policyNotice.isHidden = false
     } else if let html = descriptor.inlineHTML {
       navigationGuard.allowedOrigin = nil
-      navigationGuard.nonce = descriptor.nonce
+      navigationGuard.nonce = nil
       navigationGuard.allowInlineAboutBlank = true
       webView.loadHTMLString(VisualPanelURLPolicy.sandboxedInlineHTML(html), baseURL: nil)
     }
@@ -1500,12 +1525,7 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
 
   private func headerTint(_ trust: VisualPanelTrust) -> NSColor {
     guard isDocumentPanel, !(hasAppLook && isDark) else { return trust.badgeTint }
-    switch trust {
-    case .compiledOnly: return Ink.color(0x815311)
-    case .semanticallyVerified, .humanApproved: return Ink.color(0x14604f)
-    case .provisionalUnderstanding, .timedCredit: return Ink.color(0x524c80)
-    case .staleInvalidated: return Ink.color(0x925611)
-    }
+    return trust.badgeTintLight
   }
 
   // The host always paints trust and the window controls outside the web view.
@@ -1518,23 +1538,25 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     header.appearance = native ? nil : NSAppearance(named: paper ? .aqua : .darkAqua)
     crashBanner.appearance = header.appearance
     shell.effectiveAppearance.performAsCurrentDrawingAppearance {
-      header.layer?.backgroundColor = (native ? .textBackgroundColor : paper ? NSColor.white : Ink.color(0x1f1f24, 0.72)).cgColor
+      header.layer?.backgroundColor = (native ? .textBackgroundColor : paper ? NSColor.white : Ink.color(0x1f1f24, 0.78)).cgColor
       divider.layer?.backgroundColor = (native ? .separatorColor : paper
-        ? Ink.color(Ink.contrast ? 0x787a76 : 0xe9e9e6)
-        : Ink.color(0xffffff, Ink.contrast ? 0.5 : 0.1)).cgColor
+        ? Ink.color(Ink.contrast ? 0x787a76 : 0xe5e6e3)
+        : Ink.color(0xffffff, Ink.contrast ? 0.5 : 0.12)).cgColor
     }
-    titleLabel.textColor = native ? WorkspaceType.body : paper ? Ink.color(0x222421) : Ink.paper
+    titleLabel.textColor = native ? WorkspaceType.body : paper ? Ink.color(0x161815) : Ink.paper
     titleLabel.toolTip = [state.descriptor.title, provenance].joined(separator: " · ")
     titleLabel.setAccessibilityHelp(provenance)
     ownerRoleLabel.isHidden = paper
-    trustBadge.font = .systemFont(ofSize: 11, weight: .medium)
-    trustBadge.layer?.borderWidth = paper ? 0 : 0.75
+    trustBadge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    trustBadge.layer?.borderWidth = paper ? 0.6 : 0.85
     let tint = headerTint(state.descriptor.trust)
     trustBadge.textColor = tint
-    trustBadge.layer?.backgroundColor = tint.withAlphaComponent(paper ? 0 : 0.14).cgColor
-    trustBadge.layer?.borderColor = tint.withAlphaComponent(0.45).cgColor
+    trustBadge.layer?.backgroundColor = tint.withAlphaComponent(paper ? 0.09 : 0.16).cgColor
+    trustBadge.layer?.borderColor = tint.withAlphaComponent(paper ? 0.28 : 0.48).cgColor
     for button in [hideButton, retireButton, arrangeButton, dockButton] {
-      button.layer?.backgroundColor = Ink.color(0xffffff, paper ? 0 : 0.07).cgColor
+      button.layer?.backgroundColor = Ink.color(0xffffff, paper ? 0 : 0.08).cgColor
+      button.layer?.borderWidth = paper ? 0 : 0.5
+      button.layer?.borderColor = Ink.color(0xffffff, paper ? 0 : 0.09).cgColor
       button.contentTintColor = paper ? controls : Ink.lavender
       if !paper { button.imagePosition = .noImage }
     }
@@ -1614,12 +1636,12 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     arrangeButton.isHidden = isEmbedded
     let mark: NSView? = !trustBadge.isHidden ? trustBadge : standingMark.isHidden ? nil : standingMark
     let markW = trustBadge.isHidden ? standingMark.width
-      : min(132, max(44, ceil(trustBadge.intrinsicContentSize.width) + 14))
+      : min(136, max(48, ceil(trustBadge.intrinsicContentSize.width) + 16))
     let controlsEdge = isEmbedded ? dockButton.frame.minX : arrangeButton.frame.minX
     let markEdge = mark == nil ? controlsEdge : controlsEdge - 8 - markW
     mark?.frame = NSRect(x: markEdge, y: 11, width: markW, height: 18)
 
-    let kindW = min(74, max(48, ceil(kindBadge.intrinsicContentSize.width) + 12))
+    let kindW = min(76, max(48, ceil(kindBadge.intrinsicContentSize.width) + 14))
     kindBadge.frame = NSRect(x: markEdge - 6 - kindW, y: 11, width: kindW, height: 18)
 
     kindBadge.isHidden = isDocumentPanel || width < 408
@@ -1630,9 +1652,9 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     // NSTextField adds horizontal cell insets to the measured glyph run.
     let cellWidth = titleLabel.cell?.cellSize.width ?? titleLabel.intrinsicContentSize.width
     let titleW = isDocumentPanel ? min(available, ceil(cellWidth) + 12) : available
-    titleLabel.frame = NSRect(x: 14, y: 11, width: titleW, height: 18)
+    titleLabel.frame = NSRect(x: 14, y: 10, width: titleW, height: 19)
     if isDocumentPanel, let mark {
-      mark.frame.origin.x = min(mark.frame.minX, titleLabel.frame.maxX + 1)
+      mark.frame.origin.x = min(mark.frame.minX, titleLabel.frame.maxX + 4)
     }
     ownerRoleLabel.frame = NSRect(x: titleLabel.frame.maxX + 6, y: 12, width: roleW, height: 16)
 
@@ -1702,7 +1724,11 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
     case expand = "Expand"
   }
 
-  private func layoutMenu() {
+  private func openLayoutMenu() {
+    layoutMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: arrangeButton)
+  }
+
+  func layoutMenu() -> NSMenu {
     let menu = NSMenu()
     if isDocumentPanel {
       let source = menu.addItem(withTitle: provenance, action: nil, keyEquivalent: "")
@@ -1724,7 +1750,12 @@ final class VisualPanelWindow: NSObject, NSWindowDelegate {
       let hide = menu.addItem(withTitle: "Hide", action: #selector(hideFromMenu), keyEquivalent: "")
       hide.target = self
     }
-    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: arrangeButton)
+    menu.addItem(.separator())
+    PillMenu.addKeep(to: menu) { [weak self] floating in
+      guard let self else { return }
+      self.onKeepAsPill?(self.panelId, floating)
+    }
+    return menu
   }
 
   @objc private func hideFromMenu() {
@@ -2449,8 +2480,10 @@ private struct MacPillSurfacesSnapshot: Decodable, Sendable {
   let chips: [MacPillChipEntry]
   let windows: [MacPillWindowEntry]
   let companionPanels: MacPillCompanionPanels?
+  let pills: [PillItem]
 
   enum CodingKeys: String, CodingKey {
+    case pills
     case schema
     case revision
     case adapterId = "adapter_id"
@@ -2467,6 +2500,7 @@ private struct MacPillSurfacesSnapshot: Decodable, Sendable {
     chips = try c.decode([MacPillChipEntry].self, forKey: .chips)
     windows = try c.decodeIfPresent([MacPillWindowEntry].self, forKey: .windows) ?? []
     companionPanels = try c.decodeIfPresent(MacPillCompanionPanels.self, forKey: .companionPanels)
+    pills = try c.decodeIfPresent([PillItem].self, forKey: .pills) ?? []
   }
 }
 
@@ -2692,11 +2726,34 @@ final class VisualPanelMux {
 
   /// False while the session's stream is down: no panel may then say that its rows are current.
   var confirmed = true {
-    didSet { if confirmed != oldValue { panels.values.forEach { $0.refreshHeader(confirmed: confirmed) } } }
+    didSet {
+      if confirmed != oldValue { panels.values.forEach { $0.refreshHeader(confirmed: confirmed) } }
+      pills.confirmed = confirmed
+    }
   }
+  /// The panels that the person keeps small, and the lines that agents set.
+  let pills = PanelPills()
 
   init(maxVisible: Int = 3) {
     self.maxVisible = max(1, maxVisible)
+    pills.onClose = { [weak self] in self?.hidePill($0) }
+  }
+
+  /// The person makes PANEL small, in the main window's row or over other apps.
+  func keepAsPill(_ panelId: String, floating: Bool) {
+    guard let panel = panels[panelId], !panel.isRetired else { return }
+    let face = panel.state.descriptor.pillFace
+    let place = floating ? PillPlace.over(panel.window) : nil
+    let previous = suppressUserActions
+    suppressUserActions = true
+    panel.hideWarm()
+    suppressUserActions = previous
+    pills.keep(panelId, as: face, at: place)
+  }
+
+  private func hidePill(_ panelId: String) {
+    pills.drop(panelId)
+    onHideRequested?(panelId)
   }
 
   weak var mainWindow: NSWindow?
@@ -2760,6 +2817,9 @@ final class VisualPanelMux {
     window.onHideWarm = { [weak self] id in
       self?.handlePanelHiddenWarm(id)
     }
+    window.onKeepAsPill = { [weak self] id, floating in
+      self?.keepAsPill(id, floating: floating)
+    }
     window.onRetire = { [weak self] id in
       self?.handlePanelRetired(id)
     }
@@ -2820,6 +2880,7 @@ final class VisualPanelMux {
     if let anchor, anchor === mainWindow { standBesideMainWindow() }
     if userInitiated { focusedPanelId = panelId }
     if !suppressNotifications && !suppressUserActions {
+      pills.drop(panelId)
       onFocusRequested?(panelId)
     }
     notifyChange()
@@ -2985,6 +3046,7 @@ final class VisualPanelMux {
     for id in order where !incoming.contains(id) {
       _ = retire(id)
     }
+    if descriptors.isEmpty { pills.publish([]) }
     order = descriptors.map(\.panelId)
     for descriptor in descriptors {
       _ = register(descriptor)
@@ -3419,6 +3481,7 @@ final class VisualPanelMux {
     }
 
     lastSnapshotRevision = snapshot.revision
+    pills.publish(snapshot.pills)
 
     var shownIds: [String] = []
     var hiddenIds: [String] = []

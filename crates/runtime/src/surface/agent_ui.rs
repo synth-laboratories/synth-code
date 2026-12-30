@@ -16,7 +16,7 @@ use std::{
 use crate::{
     journal::append_explicit,
     run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
-    surface::{panel_receipt::{PanelChange, PanelReceipt}, retained_measurement::{self, RetainedMeasurement}, swift_panel::{self, PanelRequest, SwiftPanel}},
+    surface::{inline_view::{self, Anchor, InlineSpec}, panel_receipt::{PanelChange, PanelReceipt}, retained_measurement::{self, RetainedMeasurement}, swift_panel::{self, PanelRequest, SwiftPanel}},
     tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused, refused_with},
     turn_steps::StepKey,
 };
@@ -177,6 +177,14 @@ enum Action {
         #[serde(deserialize_with = "Deserialize::deserialize")]
         panel: Option<PanelRequest>,
     },
+    InlineView {
+        expected_revision: i64,
+        id: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        view: Option<InlineSpec>,
+    },
+    /// The person opens or closes a view in the conversation. An agent cannot.
+    InlineShown { expected_revision: i64, id: String, shown: bool },
     Panel { expected_revision: i64, id: String, view: Option<PanelView> },
     Layout { expected_revision: i64, tiling: Option<Tiling> },
     Expand { expected_revision: i64, target: ToolTarget, expanded: bool },
@@ -371,6 +379,7 @@ impl Action {
             Self::Observe => return None,
             Self::Notice { expected_revision, .. } | Self::Checklist { expected_revision, .. }
             | Self::SwiftPanel { expected_revision, .. }
+            | Self::InlineView { expected_revision, .. } | Self::InlineShown { expected_revision, .. }
             | Self::Pill { expected_revision, .. } | Self::Panel { expected_revision, .. }
             | Self::Layout { expected_revision, .. } | Self::Expand { expected_revision, .. }
             | Self::Follow { expected_revision, .. } | Self::Focus { expected_revision, .. }
@@ -463,6 +472,20 @@ fn transition(
                 ui.swift_panels.remove(id);
             }
         }
+        Action::InlineView { id, view, .. } if identity(id) && !id.starts_with("auto:") => {
+            if let Some(view) = view {
+                // A step of this turn may have no row yet: this call itself is one.
+                let stands = match view.anchor.as_ref().filter(|at| at.turn != turn) {
+                    Some(at) => tool_exists(db, run, &ToolTarget { turn: at.turn.clone(), tool: at.tool.clone() })?,
+                    None => true,
+                };
+                if !stands || !inline_view::source_registered(db, run, &view.source)? {
+                    return Ok(Some(Code::UiTargetUnknown));
+                }
+                if inline_view::too_many_live(db, run, id)? { return Ok(Some(Code::UiPanelLimit)); }
+            }
+        }
+        Action::InlineShown { id, .. } if owner && identity(id) => {}
         Action::Panel { id, view, .. } if identity(id) => {
             if let Some(view) = view {
                 let binding = format!("{}:{}", view.source.as_str(), view.view.as_str());
@@ -539,8 +562,8 @@ fn transition(
         }
         _ => return Ok(Some(Code::ToolArgumentsInvalid)),
     }
-    // Notices are immutable transcript entries and carry no layout state.
-    if !matches!(action, Action::Notice { .. }) {
+    // Notices and inline views belong to the conversation and carry no layout state.
+    if !matches!(action, Action::Notice { .. } | Action::InlineView { .. } | Action::InlineShown { .. }) {
         state.undo_from = state.revision + 1;
     }
     Ok(None)
@@ -562,6 +585,9 @@ struct Observation {
     #[serde(flatten)]
     state: State,
     sources: Vec<ObservedSource>,
+    /// What `inline_view` can show: each registered stream with the metrics it has sent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    data_sources: Vec<inline_view::DataSource>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     glyph_status: Vec<super::view::ObservedGlyphStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -571,6 +597,8 @@ struct Observation {
 #[derive(Serialize)]
 struct PanelObservation<'a> {
     revision: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    data_sources: Vec<inline_view::DataSource>,
     swift_panels: &'a BTreeMap<String, SwiftPanel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     owner_mounts: Vec<ObservedOwnerMount>,
@@ -649,7 +677,7 @@ pub(crate) fn dispatch(
         "SELECT EXISTS(SELECT 1 FROM agent_ui_full_turns WHERE run=? AND turn=?)",
         params![step.run, step.turn], |row| row.get(0),
     )?;
-    let action = match serde_json::from_str::<Arguments>(call.arguments) {
+    let mut action = match serde_json::from_str::<Arguments>(call.arguments) {
         Ok(arguments) => arguments.request,
         Err(error) if asks_for_a_swift_panel(call.arguments) => {
             return Ok(refused_with(Code::ToolArgumentsInvalid, swift_panel::refusal(&error)));
@@ -658,10 +686,17 @@ pub(crate) fn dispatch(
     };
     let swift = swift_enabled(tx, step.run, step.turn)?;
     let panel_only = policy == Policy::MacPanels || (!full && swift);
-    if (matches!(action, Action::SwiftPanel { .. }) && (!swift || step.actor != "core"))
-        || (panel_only && (step.actor != "core" || !matches!(action, Action::SwiftPanel { .. } | Action::Observe)))
+    if matches!(action, Action::InlineShown { .. }) { return Ok(refused(Code::UnknownTool)); }
+    if (matches!(action, Action::SwiftPanel { .. } | Action::InlineView { .. }) && (!swift || step.actor != "core"))
+        || (panel_only && (step.actor != "core" || !matches!(action, Action::SwiftPanel { .. } | Action::InlineView { .. } | Action::Observe)))
     {
         return Ok(refused(Code::UnknownTool));
+    }
+    if let Action::InlineView { view: Some(view), .. } = &mut action {
+        if let Some(rule) = view.broken() {
+            return Ok(refused_with(Code::ToolArgumentsInvalid, inline_view::refusal(rule)));
+        }
+        view.anchor.get_or_insert_with(|| Anchor { turn: step.turn.to_owned(), tool: call.call_id.to_owned() });
     }
     let mut state = snapshot(tx, step.run, i64::MAX)?;
     if !full && !swift && !matches!(action, Action::Observe | Action::Notice { .. } | Action::Checklist { .. }) {
@@ -676,6 +711,7 @@ pub(crate) fn dispatch(
         if !full && swift {
             return complete(&PanelObservation {
                 revision: state.revision,
+                data_sources: if step.actor == "core" { inline_view::sources(tx, step.run)? } else { Vec::new() },
                 swift_panels: &state.presentation.swift_panels,
                 owner_mounts,
             });
@@ -701,7 +737,8 @@ pub(crate) fn dispatch(
         } else {
             Vec::new()
         };
-        return complete(&Observation { state, sources, glyph_status, owner_mounts });
+        let data_sources = if step.actor == "core" { inline_view::sources(tx, step.run)? } else { Vec::new() };
+        return complete(&Observation { state, sources, data_sources, glyph_status, owner_mounts });
     };
     if !full && matches!(&action, Action::Checklist { items, .. } if items.is_empty()) {
         return Ok(refused(Code::ToolArgumentsInvalid));
@@ -804,6 +841,8 @@ pub enum OwnerAction {
     Reject { expected_revision: i64 },
     Close { expected_revision: i64, id: String },
     Undo { expected_revision: i64 },
+    /// Open or close a view that stands in the conversation.
+    ShowInline { expected_revision: i64, id: String, shown: bool },
     ExpandGroup { expected_revision: i64, id: GroupId, expanded: bool },
 }
 
@@ -815,11 +854,12 @@ pub(crate) fn owner(
     let expected = match &action {
         OwnerAction::Accept { expected_revision } | OwnerAction::Reject { expected_revision }
         | OwnerAction::Close { expected_revision, .. } | OwnerAction::Undo { expected_revision }
-        | OwnerAction::ExpandGroup { expected_revision, .. } => *expected_revision,
+        | OwnerAction::ExpandGroup { expected_revision, .. } | OwnerAction::ShowInline { expected_revision, .. } => *expected_revision,
     };
     anyhow::ensure!(state.revision == expected,
         DomainRefusalCode::UiRevisionConflict.signed(Some(run), "ui_revision_eq", state.revision, expected));
-    let pending = state.pending.take();
+    // Opening a view answers nothing, so a question that waits for the person stays open.
+    let pending = if matches!(action, OwnerAction::ShowInline { .. }) { None } else { state.pending.take() };
     let turn = match &pending {
         Some(pending) => Some(pending.turn.clone()),
         None => tx.query_row(
@@ -847,6 +887,7 @@ pub(crate) fn owner(
             state.undo_from = state.revision + 1;
             Action::Observe
         }
+        OwnerAction::ShowInline { id, shown, .. } => Action::InlineShown { expected_revision: expected, id, shown },
         OwnerAction::Undo { .. } => Action::Layout { expected_revision: expected, tiling: None },
         OwnerAction::Close { id, .. } => {
             let panel = state.presentation.panels.get(&id).ok_or_else(|| {

@@ -141,9 +141,13 @@ Studio.register('inbox', async function render(ui) {
   // A decision is shown once, under "Needs you", with its number there; the rest is listed here.
   const numbered = new Map(quickItems.map(item => [item.id, item.quickKey]));
   const quickKey = id => numbered.has(id) ? h("span", { class: "kbd" }, numbered.get(id)) : null;
-  const decided = id => id.startsWith("proposal:") ? edits.some(item => "proposal:" + item.proposal_id === id)
-    : id.startsWith("decision:") ? decisions.some(item => "decision:" + item.id === id)
-    : id.startsWith("access:") && delegated.some(item => "access:" + item.event_id === id);
+  const cards = Array.isArray(attention?.cards) ? attention.cards : [];
+  const hasCards = cards.length > 0 && typeof NotebookDecisionCards !== "undefined";
+  const cardIds = new Set(hasCards ? cards.map(item => item.id) : []);
+  const decided = id => cardIds.has(id)
+    || (id.startsWith("proposal:") ? edits.some(item => "proposal:" + item.proposal_id === id)
+      : id.startsWith("decision:") ? decisions.some(item => "decision:" + item.id === id)
+      : id.startsWith("access:") && delegated.some(item => "access:" + item.event_id === id));
   const others = quickItems.filter(item => !decided(item.id));
   const stateOf = item => item.kind === "errored" && item.status_label.startsWith("Failed · ")
     ? "Failed · " + ui.reason(item.status_label.slice(9).replaceAll(" ", "_")) : item.status_label;
@@ -179,7 +183,7 @@ Studio.register('inbox', async function render(ui) {
         h("div", { class: "row attention-item", "data-attention-id": item.id, "data-kind": item.kind },
           h("span", { class: "kbd" }, item.quickKey),
           h("span", { class: "pill " + item.tone }, stateOf(item)),
-          h("span", { class: "grow attention-title" }, item.title),
+          h("span", { class: "grow attention-title" }, NotebookMath.brief(h, item.title)),
           item.can_cancel && item.turn_id
             ? button("Cancel", async () => {
               await call("attention/cancel_queued", { turn_id: item.turn_id, all_projects: allProjects });
@@ -238,23 +242,25 @@ Studio.register('inbox', async function render(ui) {
 
   const groups = inbox.groups || [];
   const localEdits=edits.reduce((count,item)=>count+item.pending_count,0);
-  const blockTitle=id=>project.pages.flatMap(p=>p.blocks).find(b=>b.id===id)?.text.slice(0,96);
+  const blockTitle=id=>NotebookMath.line(project.pages.flatMap(p=>p.blocks).find(b=>b.id===id)?.text).slice(0,96);
   // What waits for a decision comes first, then what is under way.
+  const cardOptions = { quickKey, openThread, recentThread: ui.recentThread, recentInbox: ui.recentInbox };
   const needs = card("Needs you",
-    edits.map(item=>h("div",{class:"item stack"},
+    hasCards ? NotebookDecisionCards.render(ui, cards, cardOptions) : null,
+    !hasCards ? edits.map(item=>h("div",{class:"item stack"},
       row(quickKey("proposal:"+item.proposal_id),status(item.interrupted ? "Interrupted edit" : "Proposed edit","warn"),
         h("strong",{},item.author),status(project.title)),
       h("div",{},item.kind==="file" ? item.target :
         item.kind==="promote" ? "Notebook promotion" : blockTitle(item.target) || "Notebook block"),
       row(status(item.pending_count+" pending"),
-        button("Review changes",()=>show("review",{proposal_id:item.proposal_id,promotion:null}))))),
+        button("Review changes",()=>show("review",{proposal_id:item.proposal_id,promotion:null}))))) : null,
     summary.edit_count>localEdits ? button("All changes",()=>show("review",{promotion:null})) : null,
     Object.entries(elsewhere).map(([id,count])=>{
       const matches=recent.filter(project=>project.id===id);
       return row(status(count+" pending","warn"),matches.length===1 ?
         button("Open in "+matches[0].title,()=>ui.recentInbox(id),"quiet") : status("Project unavailable","warn"));
     }),
-    delegated.map(item=>h("div",{class:"item stack"},
+    !hasCards ? delegated.map(item=>h("div",{class:"item stack"},
       row(quickKey("access:"+item.event_id),status(item.kind==="complete" ? "Scratchpad finding" : label(item.kind),"warn"),
         h("strong",{},item.agent_name),status(project.title)),
       h("blockquote",{},item.payload.text),
@@ -263,13 +269,13 @@ Studio.register('inbox', async function render(ui) {
         ? button("Open scratchpad",()=>show("access",{tab:"scratch",scratchID:item.payload.target}))
         : button("Review details",()=>show("access",{tab:"inbox",offset:0})),
         button("Acknowledge",()=>decideLocal(item,"acknowledged"),"quiet"),
-        button("Dismiss",()=>decideLocal(item,"dismissed"),"quiet")))),
+        button("Dismiss",()=>decideLocal(item,"dismissed"),"quiet")))) : null,
     (summary.view_requests || []).map(item=>h("div",{class:"item"},row(status("Run request","warn"),
       h("strong",{},item.agent_name),h("span",{class:"grow"},blockTitle(item.view_id) || "View"),
       button("Review",()=>show("views",{viewID:item.view_id,plan:null}))))),
     local.pending_count > delegated.length ?
       button("All local reviews",()=>show("access",{tab:"inbox",offset:0})) : null,
-    total === 0 ? status("No pending decisions", "good") :
+    hasCards ? null : total === 0 ? status("No pending decisions", "good") :
       h("div",{class:"list"}, ...groups.map(group =>
         h("div",{class:"item"},
           row(h("strong",{class:"grow"},group.thread_title),status(group.pending_count + " pending","warn")),
@@ -319,7 +325,7 @@ Studio.register('inbox', async function render(ui) {
         }
         return h("div",{class:"item" + (thread.id===state.threadID ? " selected" : "")},
           row(fold,
-          h("strong",{class:"grow"},thread.title),
+          h("strong",{class:"grow"},NotebookMath.brief(h,thread.title)),
           status(mode(thread),tone(mode(thread)))),
           row(thread.analyst && status(thread.analyst), thread.parent_id && status("Fork"),
             thread.turn_counts?.queued > 0 && status(thread.turn_counts.queued + " queued"),
@@ -348,7 +354,7 @@ Studio.register('inbox', async function render(ui) {
   });
   const thread = current.thread;
   const busy = current.turns.some(turn=>turn.mode==="queue" && turn.state==="delivered");
-  const opened = card(thread.title,
+  const opened = card(NotebookMath.line(thread.title),
     row(status(mode(selectedThread),tone(mode(selectedThread))),
       button("Open chat",async()=>show('ask',{thread_id:thread.id}),state.fork || state.editingTurn || pausePreview ? "" : "primary"),
       button("Plan",()=>show("plan",{threadID:thread.id}),"quiet"),
@@ -393,8 +399,8 @@ Studio.register('inbox', async function render(ui) {
         row(["claimed","delivered"].includes(turn.state) && turn.started_at ?
           NotebookParts.elapsed(status,"Running",turn.started_at*1000,()=>true,"good") : status(turnState(turn),turn.state==="failed" ? turn.error==="cancelled" ? "" : "bad" : turnState(turn)==="Running" ? "good" : ""),status(turn.mode==="steer"?"Steer":"Task"),
           turn.selection && status("Linked selection")),
-        h("div",{class:"turn-request"},NotebookMath.prose(h,turn.instruction)),
-        turn.answer && NotebookMath.prose(h,turn.answer),
+        h("div",{class:"turn-request"},NotebookMath.prose(h,turn.instruction,NotebookMath.saidBefore(current.turns,turn))),
+        turn.answer && NotebookMath.prose(h,turn.answer,NotebookMath.saidBefore(current.turns,turn,true)),
         turn.selection && detail("Selection",turn.selection),
         turn.citations?.length>0 && detail("Citations",turn.citations),
         turn.state==="queued" && (state.editingTurn===turn.id ?

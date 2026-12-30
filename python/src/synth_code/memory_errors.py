@@ -19,6 +19,7 @@ __all__ = [
     "MemoryLocked",
     "MemoryRefusal",
     "MemoryStage",
+    "MemoryWithheld",
 ]
 
 SERVICE = "memory"
@@ -101,3 +102,9 @@ class MemoryGitFailed(MemoryRefusal):
     """A git command against the memory repo failed or timed out."""
 
     code = "memory_git_failed"
+
+
+class MemoryWithheld(MemoryRefusal):
+    """The entry comes from a project whose rule does not allow it here."""
+
+    code = "memory_withheld"

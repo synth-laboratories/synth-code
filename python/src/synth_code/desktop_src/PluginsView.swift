@@ -230,7 +230,7 @@ final class PluginsViewController: NSViewController, NSTableViewDataSource, NSTa
   func applyPluginsChanged(_ event: Object) {
     if let snap = event["snapshot"] as? Object { applySnapshot(snap) }
     if let rev = event["revision"] as? Int { revision = rev }
-    say(PluginLifecycle.line(action: str(event, "action"), plugin: str(event, "plugin_id")))
+    say(PluginLifecycle.line(changed: event, in: allEntries))
     if let focused = selectedPluginID { onInspect?(focused) }
   }
   func applyDetail(_ payload: Object) {
@@ -516,6 +516,19 @@ final class PluginsViewController: NSViewController, NSTableViewDataSource, NSTa
     if let idx = PluginSourceTab.allCases.firstIndex(of: tab) { sourceTabs.selectedSegment = idx }
     activeSource = tab; refreshFilter()
   }
+  /// Open the already-read local results. This action never requests marketplace access.
+  func reviewGitHubTools(_ snapshot: Object) {
+    guard !isEditingSettings, !isAuthoring else { return }
+    activeSource = .all
+    if let index = PluginSourceTab.allCases.firstIndex(of: .all) { sourceTabs.selectedSegment = index }
+    searchQuery = "github"
+    searchField.stringValue = searchQuery
+    selectedPluginID = nil
+    selectedMarketplaceListing = nil
+    clearInstalledDetail()
+    applySnapshot(snapshot)
+  }
+
   func setSearchQuery(_ query: String) { searchField.stringValue = query; searchQuery = query; refreshFilter() }
   @objc private func sourceTabSelected() {
     if PluginSourceTab.allCases.indices.contains(sourceTabs.selectedSegment) { selectSource(PluginSourceTab.allCases[sourceTabs.selectedSegment]) }

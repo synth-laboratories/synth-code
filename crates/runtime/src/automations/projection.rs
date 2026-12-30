@@ -15,6 +15,8 @@ use crate::journal_reply::CommandReply;
 use crate::monitors::model::Source;
 use crate::set_aside::{self, RowKind};
 
+mod watches;
+
 const VERSION: u32 = 1;
 const HISTORY_ROWS: u32 = 12;
 /// A schedule this far past its due time was not acted on: the runtime is not keeping up.
@@ -47,6 +49,11 @@ pub(crate) struct Row {
     label: String,
     owner_role: String,
     revision: u32,
+    /// The journal event after which it stands in the conversation; none for one older than that record.
+    created_seq: Option<i64>,
+    /// What the agent said it is for; none where it said nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purpose: Option<String>,
     kind: Kind,
     state: State,
     state_reason: Option<Reason>,
@@ -142,9 +149,12 @@ impl Row {
 }
 
 pub(crate) fn list(db: &Connection, run: &str, observed_ms: i64) -> Result<CommandReply> {
-    CommandReply::encoded(&List { version: VERSION, run, observed_at_ms: observed_ms, automations: rows(db, run, observed_ms)? })
+    let mut automations = rows(db, run, observed_ms)?;
+    automations.extend(watches::rows(db, run)?);
+    CommandReply::encoded(&List { version: VERSION, run, observed_at_ms: observed_ms, automations })
 }
 
+/// The automations alone, as the agents' own tool reads them.
 pub(crate) fn rows(db: &Connection, run: &str, observed_ms: i64) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     for key in store::present(db, run)? {
@@ -171,6 +181,8 @@ fn unreadable_row(Unreadable { key, cause }: Unreadable) -> Row {
         label: key.label,
         owner_role: key.owner_role,
         revision: key.revision,
+        created_seq: None,
+        purpose: None,
         kind: Kind::Unreadable,
         state: State::Failed,
         state_reason: Some(ReasonCode::Unreadable.because(cause)),
@@ -225,6 +237,8 @@ fn row(db: &Connection, item: Automation, observed_ms: i64) -> Result<Row> {
     let controls = controls(|action| control::permitted(&item, action));
     Ok(Row {
         last_checked_ms: last_checked(db, &item)?,
+        created_seq: watches::created_seq(db, &item)?,
+        purpose: None,
         kind: item.definition.kind(),
         id: item.id,
         label: item.label,

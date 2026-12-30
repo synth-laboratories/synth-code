@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from .accounting import cut_without_count
 from .agent_incidents import AgentIncidents
 from .agent_labels import (
     CHECK_LABELS,
@@ -21,6 +22,7 @@ from .agent_labels import (
     Check,
     Handoff,
     clock_label,
+    lost_answers_label,
     wake_label,
 )
 from .agent_messages import AgentMessages
@@ -85,7 +87,10 @@ class _Turn:
     reads: list[str] = field(default_factory=list)
     check: _Check | None = None
     finished: bool = False
+    # The answer was cut off and has no count: what is known is from the requests before it.
+    cut: bool = False
     tokens: TokenCounts | None = None
+    repeated: int = 0
     receipts: Usage | None = None
 
     def add_receipt(self, receipt: Mapping[str, object]) -> None:
@@ -95,7 +100,12 @@ class _Turn:
     def usage_label(self) -> str:
         if not self.finished:
             return ""
+        return " · ".join(filter(None, (self._tokens(), lost_answers_label(self.repeated))))
+
+    def _tokens(self) -> str:
         label = TOKENS_UNAVAILABLE if self.tokens is None else _tokens_label(self.tokens)
+        if self.cut:
+            return f"{label} · cut answer not counted" if self.tokens is not None else label
         # A price is shown only when every step of the turn was seen and carried one.
         if self.whole and self.receipts is not None and self.receipts.kind is UsageKind.REPORTED:
             label += f" · {format_decimal_usd(self.receipts.cost_usd)}"
@@ -169,7 +179,7 @@ class AgentProgress:
             self._delivered(data.get("inbox_events", ()))
         elif kind == "agent.message" and data["to"] == _CORE and data["summary"]:
             self._sent[self._key(data["from"])] = _Sent(event["seq"], Handoff.SENT)
-        elif kind == "message.completed" and data.get("role") == _CORE and data.get("phase") == "final":
+        elif kind == "message.completed" and data.get("role") == _CORE:
             for decision, node in _MARKER.findall(data.get("text") or ""):
                 if node in self._sent:
                     self._sent[node].advance(_MARKED[decision])
@@ -198,8 +208,10 @@ class AgentProgress:
         elif kind == "side_digest.skipped_unchanged":
             turn.check = _Check(Check.UNCHANGED, _instant(event.get("at")))
         elif kind == "turn.finished":
-            turn.finished = True
-            turn.tokens = TokenCounts.from_mapping(data.get("usage"))
+            turn.finished, turn.cut = True, cut_without_count(data)
+            turn.repeated = data.get("repeated_calls") or 0
+            before = (data.get("completed_step_usage") or {}) if turn.cut else data
+            turn.tokens = TokenCounts.from_mapping(before.get("usage"))
 
     def _delivered(self, events: Iterable[int]) -> None:
         included = set(events)
@@ -225,6 +237,7 @@ class AgentProgress:
             if recorded.get("finished_at") and not turn.finished:
                 turn.finished = True
                 turn.tokens = TokenCounts.from_mapping(recorded)
+                turn.repeated = recorded.get("repeated_calls") or 0
             if "stall" in recorded:  # an older runtime does not say
                 self.incidents.restore_stall(row["role"], row["turn"], recorded["stall"])
             if handoff := recorded.get("handoff"):

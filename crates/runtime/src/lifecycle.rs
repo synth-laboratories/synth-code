@@ -70,7 +70,7 @@ pub fn end(db: &mut Connection, run: &str, id: &str, cancel: bool) -> Result<End
             r.get::<_, Option<i64>>(0)
         })?
         .ok_or_else(|| DomainRefusalCode::UnknownRun.required(Some(run), "run_exists"))?;
-    let active:u32=tx.query_row(&format!("SELECT (SELECT count(*) FROM jobs WHERE run=?1 AND phase IN({}))+(SELECT count(*) FROM module_jobs WHERE run=?1 AND state IN (?2,?3,?4))+(SELECT count(*) FROM advice WHERE run=?1 AND state IN (?2,?3,?4))+(SELECT count(*) FROM nodes WHERE run=?1 AND state=?5)+(SELECT count(*) FROM effects WHERE run=?1 AND phase IN(?6,?7,?8,?9,?10))", crate::turn_lifecycle::ACTIVE_JOB_PHASES_SQL),params![run, Job::Ready.phase(), Job::Paused.phase(), WakeLifecycle::Blocked.phase(), NodePhase::Open.as_str(), EffectPhase::Proposed.as_str(), EffectPhase::Approved.as_str(), EffectPhase::Claimed.as_str(), EffectPhase::Dispatching.as_str(), EffectPhase::InDoubt.as_str()],|r|r.get(0))?;
+    let active:u32=tx.query_row(&format!("SELECT (SELECT count(*) FROM jobs WHERE run=?1 AND phase IN({}))+(SELECT count(*) FROM module_jobs WHERE run=?1 AND state IN (?2,?3,?4))+(SELECT count(*) FROM advice WHERE run=?1 AND state IN (?2,?3,?4))+(SELECT count(*) FROM nodes WHERE run=?1 AND state=?5)+(SELECT count(*) FROM effects WHERE run=?1 AND phase IN(?6,?7,?8,?9,?10))+(SELECT count(*) FROM swarm_launches_v2 WHERE run=?1 AND notice_seq IS NULL)", crate::turn_lifecycle::ACTIVE_JOB_PHASES_SQL),params![run, Job::Ready.phase(), Job::Paused.phase(), WakeLifecycle::Blocked.phase(), NodePhase::Open.as_str(), EffectPhase::Proposed.as_str(), EffectPhase::Approved.as_str(), EffectPhase::Claimed.as_str(), EffectPhase::Dispatching.as_str(), EffectPhase::InDoubt.as_str()],|r|r.get(0))?;
     ensure!(
         cancel || active == 0,
         DomainRefusalCode::OutstandingWork.limit(
@@ -103,7 +103,12 @@ pub fn end(db: &mut Connection, run: &str, id: &str, cancel: bool) -> Result<End
         },
     )?;
     let mut parked = Vec::new();
+    let mut swarms_to_cancel: Vec<(String, String)> = Vec::new();
     if cancel {
+        swarms_to_cancel = tx
+            .prepare("SELECT swarm_id, snapshot_path FROM swarm_launches_v2 WHERE run=?1 AND notice_seq IS NULL")?
+            .query_map([run], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.execute("DELETE FROM agent_monitor WHERE run=?", [run])?;
         crate::advice::jobs::cancel_pending(
             &tx,
@@ -175,6 +180,7 @@ pub fn end(db: &mut Connection, run: &str, id: &str, cancel: bool) -> Result<End
         "INSERT INTO endings VALUES(?,?,?,?)",
         params![run, id, phase.as_str(), seq],
     )?;
+    crate::extra_folder::end_with_run(&tx, run, seq)?;
     tx.execute(
         "UPDATE run_state SET phase=? WHERE run=?",
         params![phase.as_str(), run],
@@ -185,6 +191,11 @@ pub fn end(db: &mut Connection, run: &str, id: &str, cancel: bool) -> Result<End
     // leaves it `stopping`, which restart recovery settles the same way.
     for turn in parked {
         crate::turn_settlement::settle_stopped_parked(db, run, &turn)?;
+    }
+    for (swarm_id, snapshot_path) in swarms_to_cancel {
+        if let Some(dir) = std::path::Path::new(&snapshot_path).parent() {
+            let _ = crate::swarms::cancel_in_dir(dir, &swarm_id);
+        }
     }
     Ok(EndReceipt { phase, seq })
 }

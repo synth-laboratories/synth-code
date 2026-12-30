@@ -311,6 +311,17 @@ fn only_inkling_2_mini_has_a_known_window() {
 }
 
 #[test]
+fn a_small_listed_window_leaves_room_for_the_answer_and_a_large_one_changes_nothing() {
+    let planned = limits::DEFAULT_CONTEXT_WINDOW_TOKENS;
+    assert_eq!(listed_window_tokens(planned, None), planned);
+    assert_eq!(listed_window_tokens(planned, Some(131_072)), planned);
+    assert_eq!(listed_window_tokens(planned, Some(1_000_000)), planned);
+    let small = listed_window_tokens(planned, Some(65_536));
+    let asked = small * limits::TURN_CONTEXT_CHECKPOINT_AT_PERCENT / 100 + u64::from(limits::STEP_OUTPUT_TOKENS);
+    assert!(small < planned && asked <= 65_536, "{small}");
+}
+
+#[test]
 fn ember_budget_counts_rendered_utf8_and_tool_framing() -> Result<()> {
     let input = vec![
         InputItem::FunctionCall {

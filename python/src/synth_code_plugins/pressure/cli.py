@@ -13,7 +13,7 @@ import json
 import sys
 from pathlib import Path
 
-from synth_code.memory import MemoryReadRefused, MemoryRefusal, ReadLog, journal_reads, memory_home
+from synth_code.memory import MemoryReadRefused, MemoryRefusal, ReadLog, journal_reads, memory_home, session_home
 from synth_code.memory.errors import MemoryStage
 
 from .records import FeedbackKind, FeedbackScope, RecordState
@@ -66,10 +66,11 @@ def run(args: dict, *, client, workspace: Path, pack_status: str | None) -> int:
             return 0
         log = ReadLog()
         filters = {key: args[arg] for key, arg in (("kind", "kind"), ("state", "record_state")) if args[arg]}
-        rows = call_retrieve(home, log, filters)
+        rows = call_retrieve(session_home(client, workspace), log, filters)
         reads = log.drain()
         seqs = journal_reads(client, reads, plugin=PLUGIN)
-        print(json.dumps({"records": rows, "reads": [read.payload() for read in reads], "journaled": list(seqs)}))
+        print(json.dumps({"records": rows, "reads": [read.payload() for read in reads], "journaled": list(seqs),
+                          "withheld": log.withheld, "local_only_because_origin_unreadable": list(log.origin_unreadable)}))
         return 0
     except MemoryRefusal as refusal:
         print(json.dumps({"error": refusal.payload()}), file=sys.stderr)

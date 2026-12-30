@@ -6,10 +6,14 @@ from pathlib import Path
 import sqlite3
 import sys
 
+import core
+import guidance
 from core import check, encode
 from guidance import instructions, next_step
 from schema import InvalidArguments, schema
 
+# A command started before an update can have the older core in memory.
+STRUCTURED_REFUSAL = getattr(core, "RefusalError", None)
 ERRORS = (ValueError, KeyError, TypeError, OSError, sqlite3.Error, OverflowError)
 # Only the owner grants paths and chooses a reader. Index Lite records no events.
 NOT_FOR_AGENTS = {"index": {"add", "remove", "reader", "events"}}
@@ -57,7 +61,9 @@ def respond(w, plugin, request):
         check(name in catalog, "tool_unavailable")
         op = name.split("_", 1)[1]
         data = w.call(plugin, op, params.get("arguments", {}))
-        return {"content": [{"type": "text", "text": encode(data)}], "isError": False}
+        advice = guidance.note(plugin, op, data) if hasattr(guidance, "note") else None
+        texts = [encode(data), *([advice] if advice else [])]
+        return {"content": [{"type": "text", "text": text} for text in texts], "isError": False}
     except ERRORS as error:
         return {"content": [{"type": "text", "text": encode(refusal(plugin, error))}], "isError": True}
 
@@ -73,14 +79,16 @@ def refusal(plugin, error):
         return {"error": str(error), "next": error.usage}
     code = failure(error)
     advice = next_step(plugin, code)
-    return {"error": code} | ({"next": advice} if advice else {})
+    # Such as the line that a found text is on now.
+    known = error.facts if type(error) is STRUCTURED_REFUSAL else {}
+    return {"error": code} | known | ({"next": advice} if advice else {})
 
 
 def failure(error):
     detail = str(error)
     return (
         detail
-        if type(error) == ValueError and detail.isidentifier()
+        if type(error) in (ValueError, STRUCTURED_REFUSAL) and detail.isidentifier()
         else "invalid_request_or_storage_error"
     )
 

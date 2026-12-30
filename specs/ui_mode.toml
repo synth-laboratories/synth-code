@@ -118,6 +118,8 @@ open_model = ["composer", "model_agent", "model_model"]
 open_service_tier = ["composer", "service_tier"]
 open_permissions = ["composer", "permissions"]
 open_yolo = ["composer"]
+# An explicit beta session command, with no intermediate mode or card transition.
+open_auto_allow = ["composer"]
 open_providers = ["composer", "accounts"]
 open_usage = ["composer", "usage"]
 open_mcp = ["composer", "mcp"]

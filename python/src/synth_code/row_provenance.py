@@ -69,6 +69,8 @@ class MarkdownSource:
 
     text: str
     painted: tuple[str, ...]
+    # Per row, the source of the display formula it is part of; empty when there is none.
+    formulas: tuple[str | None, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,9 +130,11 @@ def painted_text(content: str | tuple) -> str:
     return SourcedText(text, content.source) if isinstance(content, SourcedSpans) else text
 
 
-def sourced_markdown(text: str, rows: tuple[tuple, ...]) -> tuple[SourcedSpans, ...]:
+def sourced_markdown(
+    text: str, rows: tuple[tuple, ...], formulas: tuple[str | None, ...] = (),
+) -> tuple[SourcedSpans, ...]:
     """Tag every row of one Markdown render of `text` with its place in the render."""
-    block = MarkdownSource(text, tuple(_joined(row) for row in rows))
+    block = MarkdownSource(text, tuple(_joined(row) for row in rows), formulas)
     return tuple(SourcedSpans(row, MarkdownRow(block, index)) for index, row in enumerate(rows))
 
 
@@ -210,6 +214,18 @@ def _markdown_copy(block: MarkdownSource, first: int, last: int) -> str:
     return text[start : len(text) if end < 0 else end]
 
 
+def _formula_span(text: str, source: str, start: int) -> tuple[int, int] | None:
+    """Where a display formula stands in TEXT from START on, with its delimiters."""
+    found = text.find(source, start)
+    if found < 0:
+        return None
+    first, last = found, found + len(source)
+    before, after = text[:found].rstrip(), text[last:].lstrip()
+    if before.endswith(("$$", "\\[")) and after.startswith(("$$", "\\]")):
+        first, last = len(before) - 2, len(text) - len(after) + 2
+    return first, last
+
+
 @lru_cache(maxsize=LIMITS.markdown_copy_alignments_cached_max)
 def _aligned(block: MarkdownSource) -> tuple[tuple[int, int] | None, ...]:
     """Per painted row, the source span its visible characters were matched to, in order.
@@ -220,7 +236,19 @@ def _aligned(block: MarkdownSource) -> tuple[tuple[int, int] | None, ...]:
     text = block.text
     cursor = 0
     spans: list[tuple[int, int] | None] = []
-    for row in block.painted:
+    formulas = block.formulas or (None,) * len(block.painted)
+    formula: str | None = None
+    for row, source in zip(block.painted, formulas, strict=True):
+        if source is not None:
+            # Every row of a display formula stands for the whole of it, never for loose letters.
+            if source == formula:
+                spans.append(spans[-1])
+            else:
+                spans.append(span := _formula_span(text, source, cursor))
+                cursor = span[1] if span is not None else cursor
+            formula = source
+            continue
+        formula = None
         first = last = -1
         for char in row:
             if char.isspace():

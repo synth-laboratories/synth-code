@@ -4,7 +4,8 @@
 own process group with the job's literal environment, kills the whole group at the approved
 timeout (``command_timeout``) or on SIGTERM
 (lifecycle ``failed``, ending ``command_cancelled``, :func:`synth_code.command_launch.cancel`), and records ``exit.json``: ending, exit status, signal and
-duration. stdout and stderr go to their own logs and to ``output.log``. Then it writes the terminal row of the job's
+duration. When Bubblewrap did not start because a socket it closes was gone, the command starts once
+more with a new list of them; ``sandbox_not_started`` is the ending when nothing of it ran. stdout and stderr go to their own logs and to ``output.log``. Then it writes the terminal row of the job's
 Glyph run (``glyph/``, run ``job.json["run_id"]``), as ``script_supervisor`` does for scripts: the
 runtime follows that directory as the receipt's stream, so Core's ``finished``/``failed`` monitor
 wakes it once with the ending, exit status and duration.
@@ -12,24 +13,30 @@ wakes it once with the ending, exit status and duration.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import selectors
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID, uuid5
 
+from . import bubblewrap
 from .command_custody import COMMAND_LEASE, lease
+from .egress_door import WayOut, way_out
 from .limits import LIMITS
+from .panel_handoff import PANEL_CONNECTED, PANEL_SOCKET
 from .process_group import signal_group
 
 __all__ = ("main", "supervise")
@@ -40,6 +47,23 @@ WORKLOAD = "command"
 # monitor wakes. The bridge ends the stream on this row, finalized or not.
 _LIFECYCLE = {"exited": "failed", "signaled": "failed", "timeout": "failed", "cancelled": "failed",
               "output_too_large": "failed", "not_started": "failed"}
+
+
+# Added to the output of a panel's program on Linux that may have used the variable's value as a path.
+PANEL_IS_CONNECTED = (
+    f"Synth Code: {PANEL_SOCKET}={PANEL_CONNECTED} is no path. On Linux the connection to the panel is already open "
+    "as standard input (descriptor 0), and a program may open no Unix socket.\n"
+).encode()
+
+
+@dataclass(frozen=True, slots=True)
+class _End:
+    """How one start of the command ended. UNSTARTED is Bubblewrap's reason when the command never ran."""
+
+    ending: str
+    status: int | None
+    code: str | None
+    unstarted: str | None = None
 
 
 class _Cancelled(Exception):
@@ -300,7 +324,6 @@ def supervise(root: Path) -> dict:
     before, inventory_cause = _baseline(job.get("writes", []))
     private = _private_environment(job)
     began = time.monotonic()
-    grace_seconds = job["stop_grace_seconds"]
     signal.signal(signal.SIGTERM, _on_cancel)
     with (
         _open_log(root / "output.log") as log,
@@ -308,31 +331,95 @@ def supervise(root: Path) -> dict:
         _open_log(root / "stderr.log") as stderr,
         # Taken before the command starts, so a killed supervisor with no command lease started none.
         lease(root / COMMAND_LEASE) as held,
+        ExitStack() as opened,
     ):
-        child_env = {k: v for k, v in job["env"].items() if k != "OSC7577_TOKEN"} | private
         try:
-            process = subprocess.Popen(job["argv"], cwd=job["cwd"], env=child_env, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                                       pass_fds=(held,))
+            way = opened.enter_context(way_out(job.get("egress"), root))
+        except (OSError, RuntimeError) as error:  # Without its way out the command does not run.
+            print(f"way_out_not_started stage=proxy cause={type(error).__name__}: {error}", file=sys.stderr)
+            return _record(root, job, began, "not_started", None, "command_way_out_not_started", before, inventory_cause)
+        child_env = {k: v for k, v in job["env"].items() if k != "OSC7577_TOKEN"} | private | dict(way.environment)
+        fds = (held, *way.descriptors)
+        logs = (log, stdout, stderr)
+        try:
+            end = _run(root, job, job["argv"], child_env, logs, began, fds)
+            if end.unstarted is not None and (argv := _again(job, end.unstarted)) is not None:
+                for written in logs:  # Only Bubblewrap wrote there.
+                    written.truncate(0)
+                end = _run(root, job, argv, child_env, logs, began, fds)
+            if end.unstarted is not None:
+                for written in logs:
+                    written.truncate(0)
+                line = f"The sandbox did not start: {end.unstarted}\n".encode()
+                log.write(line)
+                stderr.write(line)
+            elif PANEL_SOCKET in child_env and _took_for_a_path(root, end):
+                log.write(PANEL_IS_CONNECTED)
+                stderr.write(PANEL_IS_CONNECTED)
+        except _Cancelled:  # Between two starts: nothing runs.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            end = _End("cancelled", None, "command_cancelled")
+        _tell_refusals(way, log, stderr)
+    return _record(root, job, began, end.ending, end.status, end.code, before, inventory_cause)
+
+
+def _tell_refusals(way: WayOut, *written: BinaryIO) -> None:
+    """Which sites the command asked for and did not get: many programs print only that a proxy refused."""
+    lines = "".join(f"{refusal}\n" for refusal in way.refusals()).encode()
+    for stream in written:
+        stream.write(lines)
+
+
+def _took_for_a_path(root: Path, end: _End) -> bool:
+    """Whether a panel's program ended on the socket it was refused, which it needs only for a path."""
+    if sys.platform != "linux" or end.ending != "exited" or not end.status:
+        return False
+    printed = (root / "output.log").read_text(encoding="utf-8", errors="replace")
+    return os.strerror(errno.EPERM) in printed or "EPERM" in printed or PANEL_CONNECTED in printed
+
+
+def _again(job: dict, reason: str) -> list[str] | None:
+    """The argv for the one other start, when a socket that the sandbox closes was gone before it was mounted."""
+    try:
+        return bubblewrap.relisted(job["argv"], tuple(map(Path, job["shown"])), reason, network=job["network"],
+                                   reach=job["reach"])
+    except bubblewrap.SandboxRefused:
+        return None
+
+
+def _run(root: Path, job: dict, argv: list[str], env: dict[str, str], logs: tuple[BinaryIO, BinaryIO, BinaryIO],
+         began: float, fds: tuple[int, ...]) -> _End:
+    grace_seconds = job["stop_grace_seconds"]
+    log, stdout, stderr = logs
+    with _start_witness(argv) as (watched, passed, started):
+        try:
+            with _panel(env) as (given, seen):
+                process = subprocess.Popen(watched, cwd=job["cwd"], env=seen, stdin=given,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                                           pass_fds=(*fds, *passed))
         except OSError as error:  # Nothing ran, so this is a failure and never an unknown outcome.
             print(f"command_not_started stage=spawn cause={type(error).__name__}: {error}", file=sys.stderr)
-            return _record(root, job, began, "not_started", None, "command_not_started", before, inventory_cause)
+            return _End("not_started", None, "command_not_started")
         try:
             (root / "command.pid").write_text(str(process.pid), encoding="utf-8")
             status = _collect_output(process, log, stdout, stderr, began + job["timeout_seconds"],
                                      job["read_chunk_bytes"], job["output_bytes_max"],
                                      ends_with_command=job["ends_with_command"])
-            ending, code = ("exited", None) if status >= 0 else ("signaled", f"command_signal_{-status}")
+            if status > 0 and not started():
+                reason = (root / "stderr.log").read_text(encoding="utf-8", errors="replace").strip()
+                print(f"sandbox_not_started stage=bubblewrap cause={reason}", file=sys.stderr)
+                return _End("not_started", None, "sandbox_not_started", reason or "no reason given")
+            return _End("exited", status, None) if status >= 0 else _End("signaled", status, f"command_signal_{-status}")
         except subprocess.TimeoutExpired:
             _kill_group(process, grace_seconds)
-            status, ending, code = process.returncode, "timeout", "command_timeout"
+            return _End("timeout", process.returncode, "command_timeout")
         except _Cancelled:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             _kill_group(process, grace_seconds)
-            status, ending, code = process.returncode, "cancelled", "command_cancelled"
+            return _End("cancelled", process.returncode, "command_cancelled")
         except _OutputTooLarge:
             _kill_group(process, grace_seconds)
-            status, ending, code = process.returncode, "output_too_large", "command_output_too_large"
+            return _End("output_too_large", process.returncode, "command_output_too_large")
         except OSError:
             _kill_group(process, grace_seconds)
             raise
@@ -341,7 +428,53 @@ def supervise(root: Path) -> dict:
                 process.stdout.close()
             if process.stderr is not None:
                 process.stderr.close()
-    return _record(root, job, began, ending, status, code, before, inventory_cause)
+
+
+@contextmanager
+def _panel(env: dict[str, str]) -> Iterator[tuple[int, dict[str, str]]]:
+    """The command's standard input and ENV. On Linux a panel's program gets the connection to its panel there.
+
+    The panel waits a short time for the first line, and a program may take longer to start, so the line
+    that proves who connects is sent here.
+    """
+    path = env.get(PANEL_SOCKET)
+    if path is None or sys.platform != "linux":
+        yield subprocess.DEVNULL, env
+        return
+    with socket.socket(socket.AF_UNIX) as panel:
+        panel.connect(path)
+        hello = {"type": "hello", "panel_id": env["SYNTH_PANEL_ID"], "nonce": env["SYNTH_PANEL_NONCE"]}
+        panel.sendall(json.dumps(hello).encode() + b"\n")
+        yield panel.fileno(), env | {PANEL_SOCKET: PANEL_CONNECTED}
+
+
+@contextmanager
+def _start_witness(argv: list[str]) -> Iterator[tuple[list[str], tuple[int, ...], Callable[[], bool]]]:
+    """ARGV, the descriptors it needs, and whether the command ran, asked after the end.
+
+    Bubblewrap itself says so on a pipe that the command does not get: it reports an ``exit-code``
+    only when the command's own program was started. An exit status or printed words can be the command's.
+    On a system without Bubblewrap the answer is always yes.
+    """
+    program = str(bubblewrap.BWRAP)
+    if sys.platform != "linux" or program not in argv:
+        yield argv, (), lambda: True
+        return
+    source, target = os.pipe()
+    os.set_blocking(source, False)
+
+    def started() -> bool:
+        try:
+            return b'"exit-code"' in os.read(source, LIMITS.research_job_read_chunk_bytes)
+        except BlockingIOError:
+            return False
+
+    try:
+        after = argv.index(program) + 1
+        yield [*argv[:after], "--json-status-fd", str(target), *argv[after:]], (target,), started
+    finally:
+        os.close(source)
+        os.close(target)
 
 
 def _record(root: Path, job: dict, began: float, ending: str, status: int | None, code: str | None,

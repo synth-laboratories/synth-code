@@ -51,6 +51,7 @@ The preview includes these fields
 - `files` lists each path, byte length, SHA-256 and complete decoded text
   for supported text formats. Static binary PDF and PNG entries have null text.
 - `issues` lists a path and a stable screening code for blocked bytes.
+- `index_notices` says why a selected Synth Index citation has no text, such as no signed-in account. It is for the review and is not in the package.
 - `ready` indicates whether the reviewed selection can be exported.
 
 Only selected blocks appear. The page title, selected child hierarchy and
@@ -175,9 +176,9 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python python3 -m unittest discover -s test
 
 | Action | Parameters | Behavior |
 | --- | --- | --- |
-| `index_query_preview` | `selection_block_ids`, optional `audience_scope`, `max_selection_bytes`, `collections`, `limit`, `endpoint_configured`, `offline` | Builds a bounded, preview-only scoped query payload (`preview_only: true`, `network: false`); refuses empty or whole-notebook requests. |
-| `index_pin` | `citation`, optional `anchor_block_id` | Validates and pins an external citation record into the project evidence ledger. |
-| `index_citations` | optional `anchor_block_id` | Lists pinned citation records for the current project (optionally filtered to one block). |
+| `index_query_preview` | `selection_block_ids` (whole notes) or `parts` (each a `block_id` with one of `paragraphs`, `passage` or `whole_note: true`), not both; optional `audience_scope`, `max_selection_bytes`, `collections`, `limit`, `endpoint_configured`, `offline` | Builds a bounded, preview-only scoped query payload (`preview_only: true`, `network: false`); refuses empty or whole-notebook requests. |
+| `index_pin` | `citation`, optional `anchor_block_id` | Validates and pins an external citation record into the project evidence ledger. The record comes from the page and not from a search by the signed-in account, so it saves the reference, revision and digest, and no title or excerpt. |
+| `index_citations` | optional `anchor_block_id` | Lists pinned citations for the current project (optionally filtered to one block). `withheld` and `why` say why a pin's text is not returned. If a pin is not revoked, the installed `synth-code notebook index-account` is asked first which account is signed in. That is one free request by that command; the notebook process itself opens no connection and never sees the sign-in. |
 | `swarms_brief_preview` | `question_block_id`, optional `selected_attachment_paths`, `budget_cap_usd`, `audience`, `max_wall_seconds`, `max_branches`, `stop_on_conclusive_evidence` | Prepares a canonical, SHA-256-digested investigation brief with explicit budget and stop criteria (`preview_only: true`, `notebook_uploaded: false`, `network: false`). |
 | `swarms_attach` | `investigation_id`, `run_ids`, optional `branch_summary`, `brief`, `status`, `audience` | Verifies optional brief provenance digests and attaches a durable investigation receipt locally. |
 | `swarms_reattach` | `investigation_id`, optional `live_status`, `offline` | Reconstructs offline-inspectable reattach status from the stored local receipt without network I/O. |

@@ -24,7 +24,10 @@ def applicable(home: MemoryHome, sink: ReadSink,
         winners = [decode(resolved) for resolved in store.list()]
         retired = {w.entry.supersedes for w in winners
                    if w.entry.status is Status.ADOPTED and w.entry.supersedes is not None}
+        shown = {resolved.entry.id for resolved in store.readable()}
         for winner in winners:
+            if winner.entry.id not in shown:
+                continue
             if winner.entry.status is Status.ADOPTED and winner.entry.id not in retired:
                 found.append(decode(store.read(winner.entry.id)))
     return tuple(found)

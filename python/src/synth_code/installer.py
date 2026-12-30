@@ -18,6 +18,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -26,14 +27,16 @@ import textwrap
 import time
 import tomllib
 import zipfile
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
 
 # The files install.sh fetches, all from this package's folder.
 STANDALONE_FILES = (
@@ -66,7 +69,9 @@ else:  # Run as a file. Its folder goes last, so nothing beside it can stand in 
     )
 
 # The release this installer ships with. The site cannot offer a new install anything older.
-INSTALLER_RELEASE = "0.0.7"
+INSTALLER_RELEASE = "0.0.9"
+# Earliest 0.0.9 reader that enforces plugin revocation holds and disconnected ChatGPT profiles.
+_COMPAT_READER_MIN = "0.0.9.dev16"
 RELEASES_URL = "https://www.usesynth.ai/synth-code"
 RELEASE_HOSTS = frozenset({"www.usesynth.ai", "usesynth.ai"})
 WHEEL_HOST = "files.pythonhosted.org"
@@ -82,6 +87,7 @@ DAY_SECONDS = 86_400
 # Keep this in sync with src/history_startup.rs; the bootstrap also runs standalone.
 JOURNAL_VERSION = 2
 JOURNAL_APPLICATION_ID = 0x53594332
+SHORT_SOCKET_ROOT = "/tmp"
 # Caps and timeouts. This file ships standalone and cannot import synth_code.limits;
 # each constant mirrors a `source = "installer"` entry in limits.toml (installer_<name>),
 # and tests/test_limits.py fails when they differ.
@@ -93,7 +99,7 @@ WHEEL_LOCK_BYTES_MAX = 512 * 1024
 UV_CAUSE_CHARS_MAX = 400
 PROGRESS_BAR_CELLS_MAX = 32
 STABLE_VERSION = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
-NIGHTLY_VERSION = re.compile(r"\d+\.\d+\.\d+\.dev\d{10}", re.ASCII)
+NIGHTLY_VERSION = re.compile(r"\d+\.\d+\.\d+\.dev[1-9]\d{0,3}", re.ASCII)
 SHA256 = re.compile(r"[a-f0-9]{64}")
 GLYPH_WHEEL = re.compile(
     r"synth_glyph-\d+\.\d+\.\d+-py3-none-(macosx_11_0_arm64|linux_x86_64|manylinux_2_28_x86_64)\.whl",
@@ -154,7 +160,8 @@ class Screen:
 
 
 def _directory(variable: str, default: Path) -> Path:
-    return Path(os.environ.get(variable, default)).expanduser().absolute()
+    raw = (os.environ.get(variable) or "").strip()
+    return (Path(raw) if raw else default).expanduser().absolute()
 
 
 def _root() -> Path:
@@ -230,21 +237,37 @@ def _index() -> dict:
         )) from cause
 
 
+# The systems the wheels are built for: macOS 15 (Darwin 24) and glibc 2.34. scripts/package.py refuses
+# a Linux wheel whose programs need another glibc than this one.
+DARWIN_MIN = 24
+GLIBC_MIN = (2, 34)
+MACOS_TAG = "macosx_15_0_arm64"
+LINUX_TAG = "manylinux_{}_{}_x86_64".format(*GLIBC_MIN)
+# Every updater up to 0.0.7 and 0.0.8.dev3 takes a Linux wheel of exactly this name and no other. So each
+# release publishes its Linux wheel under both names, and the release list gives this one as the platform's wheel
+# and LINUX_TAG's beside it, under RENAMED. The second name may be dropped from 0.1.0 on: whoever still has one of
+# those versions then needs the install command. Dropping it means this constant and what uses it.
+EARLIER_LINUX_TAG = "manylinux_2_39_x86_64"
+RENAMED = "renamed"
+# Releases up to 0.0.7 have the earlier name only; they can still be asked for.
+LINUX_WHEEL_TAG = re.compile(r"manylinux_(\d+)_(\d+)_x86_64", re.ASCII)
+
+
 def _platform() -> tuple[str, str]:
     system = platform.system()
     machine = platform.machine()
     if (system, machine) == ("Darwin", "arm64"):
-        return "darwin/arm64", "macosx_15_0_arm64"
+        return "darwin/arm64", MACOS_TAG
     if (system, machine) == ("Linux", "x86_64"):
-        return "linux/x86_64", "manylinux_2_39_x86_64"
+        return "linux/x86_64", LINUX_TAG
     raise InstallRefused("unsupported_platform", "platform", (
         f"Synth Code runs on Apple silicon Macs and x86-64 Linux. This computer is {system}/{machine}."
     ))
 
 
-# The systems the wheels are built for: macosx_15_0 (Darwin 24) and manylinux_2_39.
-DARWIN_MIN = 24
-GLIBC_MIN = (2, 39)
+def _glibc(libc: str | None) -> tuple[int, int] | None:
+    found = re.fullmatch(r"glibc (\d+)\.(\d+).*", libc or "")
+    return (int(found[1]), int(found[2])) if found else None
 
 
 def _check_system(system: str, kernel: str, libc: str | None) -> None:
@@ -253,11 +276,12 @@ def _check_system(system: str, kernel: str, libc: str | None) -> None:
         if int(kernel.split(".")[0]) < DARWIN_MIN:
             raise InstallRefused("macos_too_old", "platform", "Synth Code needs macOS 15 or later.")
         return
-    found = re.fullmatch(r"glibc (\d+)\.(\d+).*", libc or "")
+    found = _glibc(libc)
     if found is None:
         raise InstallRefused("glibc_missing", "platform", "Synth Code needs a Linux with glibc, such as Ubuntu 24.04. This one uses another C library.")
-    if (int(found[1]), int(found[2])) < GLIBC_MIN:
-        raise InstallRefused("glibc_too_old", "platform", f"Synth Code needs glibc 2.39 or later, as in Ubuntu 24.04. This computer has {libc}.")
+    if found < GLIBC_MIN:
+        needed = "{}.{}".format(*GLIBC_MIN)
+        raise InstallRefused("glibc_too_old", "platform", f"Synth Code needs glibc {needed} or later, as in Ubuntu 22.04. This computer has {libc}.")
 
 
 def _libc() -> str | None:
@@ -286,6 +310,21 @@ class GlyphRelease:
         raise InstallRefused("release_index_invalid", "resolve", f"Invalid Glyph wheel for {platform_name}")
 
 
+def _wheel_tag(artifact: dict, version: str, tag: str) -> str:
+    """The platform tag of the listed wheel: this release's own, or an older Linux release's if it runs here."""
+    listed = str(artifact.get("wheel")).removesuffix(".whl").rsplit("-", 1)[-1]
+    older = LINUX_WHEEL_TAG.fullmatch(listed)
+    if tag != LINUX_TAG or older is None:
+        return tag
+    needed = (int(older[1]), int(older[2]))
+    libc = _libc()
+    if (_glibc(libc) or GLIBC_MIN) < needed:
+        raise InstallRefused("glibc_too_old", "resolve", (
+            f"Synth Code {version} needs glibc {needed[0]}.{needed[1]} or later. This computer has {libc}."
+        ))
+    return listed
+
+
 @dataclass(frozen=True)
 class Release:
     version: str
@@ -312,8 +351,12 @@ class Release:
                 raise TypeError
         except (KeyError, TypeError) as cause:
             raise InstallRefused("release_unavailable", "resolve", f"There is no v{version} for {target}. Releases: {REPOSITORY_URL}/releases") from cause
-        filename = f"synth_code-{version}-py3-none-{tag}.whl"
-        wheel_hash, runtime_hash = artifact.get("wheel_sha256"), artifact.get("runtime_sha256")
+        runtime_hash = artifact.get("runtime_sha256")
+        renamed = artifact.get(RENAMED)
+        if isinstance(renamed, dict) and renamed.get("wheel") == f"synth_code-{version}-py3-none-{tag}.whl":
+            artifact = renamed
+        filename = f"synth_code-{version}-py3-none-{_wheel_tag(artifact, version, tag)}.whl"
+        wheel_hash = artifact.get("wheel_sha256")
         if (
             artifact.get("wheel") != filename
             or not all(isinstance(digest, str) and SHA256.fullmatch(digest) for digest in (wheel_hash, runtime_hash))
@@ -409,17 +452,108 @@ UV_CAUSES = (
 )
 
 
-def _run_uv(uv: str, arguments: Sequence[str], *, holds: tuple[int, ...] = ()) -> str:
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _signal_group(group: int, number: signal.Signals) -> bool:
+    """Send NUMBER to every process of GROUP; False when none is left to receive it."""
+    try:
+        os.killpg(group, number)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+        return False
+    return True
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Terminate PROC's process group cleanly: SIGTERM -> grace -> SIGKILL."""
+    if proc.poll() is not None:
+        return
+    for stop in (signal.SIGTERM, signal.SIGKILL):
+        _signal_group(proc.pid, stop)
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=DAEMON_SOCKET_TIMEOUT_SECONDS)
+            return
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=DAEMON_SOCKET_TIMEOUT_SECONDS)
+
+
+def _run_bounded_subprocess(
+    argv: Sequence[str | os.PathLike[str]],
+    *,
+    timeout: float,
+    env: Mapping[str, str] | None = None,
+    pass_fds: tuple[int, ...] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Run ARGV in a new session with bounded timeout and process-group teardown."""
+    cmd = [os.fspath(part) for part in argv]
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "stdin": subprocess.DEVNULL,
+            "timeout": timeout,
+            "start_new_session": True,
+        }
+        if env is not None:
+            kwargs["env"] = dict(env)
+        if pass_fds:
+            kwargs["pass_fds"] = pass_fds
+        return subprocess.run(cmd, check=False, **kwargs)
+
+    proc = subprocess.Popen(
+        cmd,
+        env=dict(env) if env is not None else None,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        pass_fds=pass_fds,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc)
+        with suppress(OSError, subprocess.SubprocessError):
+            proc.communicate(timeout=DAEMON_SOCKET_TIMEOUT_SECONDS)
+        raise
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def _run_uv(
+    uv: str,
+    arguments: Sequence[str],
+    *,
+    holds: tuple[int, ...] = (),
+    timeout: float | None = None,
+) -> str:
     """Run uv. It shares the descriptors in `holds`: an install lock then lasts until uv ends, even without its parent."""
     environment = {
         key: value for key, value in os.environ.items() if not key.startswith(UV_SETTINGS_IGNORED)
     }
     environment.update(NETRC=os.devnull, UV_KEYRING_PROVIDER="disabled")
+    effective_timeout = timeout if timeout is not None else PROBE_TIMEOUT_SECONDS * 15
     try:
-        result = subprocess.run(
-            [uv, "--no-config", *arguments], env=environment, capture_output=True, text=True,
-            stdin=subprocess.DEVNULL, check=False, pass_fds=holds,
+        result = _run_bounded_subprocess(
+            [uv, "--no-config", *arguments],
+            timeout=effective_timeout,
+            env=environment,
+            pass_fds=holds,
         )
+    except subprocess.TimeoutExpired as cause:
+        subcommand = " ".join(part for index, part in enumerate(arguments) if index < 2)
+        raise InstallRefused(
+            "uv_timeout",
+            "uv",
+            f"uv {subcommand} timed out after {int(effective_timeout)}s. Check the network connection and try again.",
+        ) from cause
     except OSError as cause:
         raise InstallRefused("uv_unavailable", "uv", f"{uv} does not start: {cause.strerror}. Install uv again and retry.") from cause
     if result.returncode:
@@ -453,19 +587,37 @@ def command_guard():
 def _verify_installed(generation: Path, release: Release) -> None:
     launcher = generation / "bin" / PACKAGE
     interpreter = launcher.resolve(strict=True).parent / "python"
-    probe = subprocess.run(
-        [interpreter, "-I", "-c",
-         ("import json; from synth_code.native import installed_runtime; "
-          "r = installed_runtime(); print(json.dumps([r.version, r.sha256]))")],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=PROBE_TIMEOUT_SECONDS,
-    )
+    try:
+        probe = _run_bounded_subprocess(
+            [
+                interpreter,
+                "-I",
+                "-c",
+                (
+                    "import json; from synth_code.native import installed_runtime; "
+                    "r = installed_runtime(); print(json.dumps([r.version, r.sha256]))"
+                ),
+            ],
+            timeout=PROBE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as cause:
+        raise InstallRefused(
+            "installed_runtime_invalid",
+            "verify",
+            f"v{release.version} did not start on this computer. {REPORT}",
+        ) from cause
     try:
         identity = json.loads(probe.stdout)
     except ValueError:
         identity = None
     if probe.returncode or identity != [release.version, release.runtime_sha256]:
         raise InstallRefused("installed_runtime_invalid", "verify", f"v{release.version} does not start on this computer. {REPORT}")
-    verify_launcher(launcher)
+    version = verify_launcher(launcher)
+    if version != release.version:
+        raise InstallRefused(
+            "installed_launcher_mismatch", "verify",
+            f"Expected Synth Code {release.version}, but the launcher reported {version or 'no release version'}. {REPORT}",
+        )
 
 
 def _stage(run_uv: RunUv, release: Release, generation: Path, screen: Screen, *, package_index: PackageIndex) -> None:
@@ -483,6 +635,16 @@ def _stage(run_uv: RunUv, release: Release, generation: Path, screen: Screen, *,
     lock.write_bytes(_read_wheel(wheel, release) + own.encode())
     environment = generation / "tools" / PACKAGE
     locked_environment(run_uv, environment, lock, package_index)
+    # The desktop pins the resolved console script, not the symlink in generation/bin.
+    client = environment / "bin" / PACKAGE
+    fd = os.open(client, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & stat.S_IXUSR:
+            raise InstallRefused("launcher_unavailable", "verify", "Expected a standalone executable launcher.")
+        os.fchmod(fd, info.st_mode & 0o555)
+    finally:
+        os.close(fd)
     launchers = generation / "bin"
     launchers.mkdir()
     for name in ENTRYPOINTS:
@@ -551,6 +713,7 @@ def install_release(
             sweep(root, bin_dir)
             installed = installed_release(root, bin_dir)
             running = installed.version if installed is not None else None
+            _require_reader_compatibility(release.version, state)
             if running == release.version:
                 if current.is_symlink():
                     take_over(root, bin_dir, current.resolve(), installed)
@@ -565,7 +728,9 @@ def install_release(
             generation = prepare(root, release.version)
             try:
                 _stage(partial(_run_uv, uv, holds=(held.fileno(),)), release, generation, screen, package_index=package_index)
+                _require_reader_compatibility(release.version, state)
                 with _quiet_workspaces(state, workspace):
+                    _require_reader_compatibility(release.version, state)
                     take_over(root, bin_dir, generation, installed)
                     attempt.in_place = release.version
             except BaseException:
@@ -574,18 +739,147 @@ def install_release(
     screen.progress(f"Installed v{release.version}", done=True)
 
 
+def _require_reader_compatibility(version: str | None, state: Path | None) -> None:
+    """The standalone installer cannot import the package's plugin revocation store."""
+    _require_profile_compatibility(version)
+    if version is not None and _version_key(version) >= _version_key(_COMPAT_READER_MIN):
+        return
+    home = _directory("XDG_STATE_HOME", Path.home() / ".local/state") / PACKAGE
+    try:
+        if state is not None:
+            if state.is_symlink():
+                raise PermissionError("linked workspace state")
+            _require_revocations_delivered(state)
+        # The owner can withdraw access before the runtime creates journal.sqlite.
+        try:
+            entries = os.scandir(home)
+        except FileNotFoundError:
+            return
+        with entries:
+            for entry in entries:
+                # session.state_key names a workspace even before its first journal.
+                # Never ignore or follow a linked workspace to admit an older reader.
+                if entry.is_symlink() and re.fullmatch(r"[0-9a-f]{16}", entry.name):
+                    raise PermissionError("linked workspace state")
+                if entry.is_dir(follow_symlinks=False):
+                    _require_revocations_delivered(Path(entry.path))
+        # A workspace may have moved outside this scan without leaving a link.
+        _require_revocations_delivered(home, ".revocation-holds")
+    except OSError as error:
+        raise InstallRefused(
+            "rollback_revocation_unverified", "quiesce", "Could not verify pending plugin revocations."
+        ) from error
+
+
+def _require_revocations_delivered(state: Path, folder_name: str = "plugin-revocations") -> None:
+    """Only private, empty, idle package lock files may remain after acknowledgment."""
+    try:
+        folder = os.open(state / folder_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    try:
+        info = os.fstat(folder)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("unsafe revocation directory")
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if re.fullmatch(r"[0-9a-f]{64}", entry.name):
+                    raise InstallRefused(
+                        "rollback_revocation_pending", "quiesce",
+                        "This release cannot enforce a pending plugin revocation. Confirm delivery before switching releases.",
+                    )
+                if not re.fullmatch(r"[0-9a-f]{64}\.lock", entry.name):
+                    raise OSError("unknown revocation record")
+                lock_fd = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+                try:
+                    info = os.fstat(lock_fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                            or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size):
+                        raise PermissionError("unsafe revocation lock")
+                    fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                finally:
+                    os.close(lock_fd)
+    finally:
+        os.close(folder)
+
+
+def _require_profile_compatibility(version: str | None) -> None:
+    """Older readers ignore a detached profile. Inspect only selection metadata and file existence."""
+    if version is not None and _version_key(version) >= _version_key(_COMPAT_READER_MIN):
+        return
+    root = _directory("XDG_CONFIG_HOME", Path.home() / ".config") / PACKAGE
+    try:
+        try:
+            fd = os.open(root / "chatgpt-profile.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                raise ValueError
+            raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise ValueError
+            profile = json.loads(raw)
+        if not isinstance(profile, dict):
+            raise TypeError
+        if "disconnected" not in profile:
+            return
+        if profile.get("disconnected") is not True or profile.get("choice") != "sign_in_synth_profile":
+            raise ValueError
+    except (OSError, TypeError, ValueError, RecursionError) as error:
+        raise InstallRefused("rollback_profile_unverified", "quiesce", "Could not verify the ChatGPT profile choice.") from error
+    # Prior readers (< 0.0.9) may read ~/.codex/auth.json when disconnected (MIG-01).
+    locations = [root / "chatgpt"]
+    if version is None or _version_key(version) < _version_key("0.0.9"):
+        locations.append(Path.home() / ".codex")
+    if configured := (os.environ.get("CODEX_HOME") or "").strip():
+        locations.append(Path(configured).expanduser())
+    for directory in locations:
+        try:
+            (directory / "auth.json").lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise InstallRefused("rollback_profile_unverified", "quiesce", "Could not verify the ChatGPT profile choice.") from error
+        raise InstallRefused("rollback_profile_unsupported", "quiesce", (
+            "This release could reconnect a signed-out ChatGPT account. "
+            "Choose the intended account in Synth Code before switching releases."
+        ))
+
+
+def _rollback_bin_dir() -> Path:
+    uv_bin: Path | None = None
+    if (uv := shutil.which("uv")) is not None:
+        try:
+            uv_bin = Path(_run_uv(uv, ["tool", "dir", "--bin"]))
+            if (uv_bin / PACKAGE).exists():
+                return uv_bin
+        except InstallRefused:
+            uv_bin = None
+    if (found := shutil.which(PACKAGE)) is not None:
+        return Path(found).parent
+    if uv_bin is not None:
+        return uv_bin
+    return _directory("XDG_BIN_HOME", Path.home() / ".local/bin")
+
+
 def rollback_release(state: Path, workspace: Path) -> None:
     root = _root()
     current = root / "current"
-    with _refusing(root, current / "bin"), lock(root, exclusive=True):
+    bin_dir = _rollback_bin_dir()
+    with _refusing(root, bin_dir), lock(root, exclusive=True):
         previous = current / "previous"
         if not previous.is_symlink() or not previous.exists():
             raise InstallRefused("rollback_unavailable", "rollback", (
                 "There is no earlier version to go back to. To choose one, name it: synth-code update --version X.Y.Z."
             ))
         target = previous.resolve(strict=True)
-        verify_launcher(target / "bin" / PACKAGE)
+        version = verify_launcher(target / "bin" / PACKAGE)
+        _require_reader_compatibility(version, state)
         with _quiet_workspaces(state, workspace, rollback=True):
+            _require_reader_compatibility(version, state)
             activate(current, target)
     Screen.stdout().progress("Restored previous release", done=True)
 
@@ -598,7 +892,8 @@ def _state_paths(explicit: Path | None) -> list[Path]:
     return sorted(path for path in states if (path / "journal.sqlite").is_file())
 
 
-def _busy(database: sqlite3.Connection) -> None:
+def require_quiet(database: sqlite3.Connection) -> None:
+    """Refuse while the journal holds running work or a request that waits for the person."""
     tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     phases = (
         ("provider_approvals", ("pending",), "update_approval_pending"),
@@ -625,7 +920,7 @@ def _check_workspaces(explicit: Path | None) -> None:
                 (state / "journal.sqlite").as_uri() + "?mode=ro", uri=True, timeout=JOURNAL_TIMEOUT_SECONDS,
             )
             try:
-                _busy(database)
+                require_quiet(database)
             finally:
                 database.close()
     except sqlite3.Error as cause:
@@ -634,7 +929,7 @@ def _check_workspaces(explicit: Path | None) -> None:
 
 def _connect_runtime(connection: socket.socket, state: Path) -> None:
     """Connect through a short name, because a socket address holds only 104 bytes on macOS."""
-    with tempfile.TemporaryDirectory(prefix="synth-", dir="/tmp") as folder:
+    with tempfile.TemporaryDirectory(prefix="synth-", dir=SHORT_SOCKET_ROOT) as folder:
         short = Path(folder) / "s"
         short.symlink_to(state)
         connection.connect(os.fspath(short / "agent.sock"))
@@ -674,8 +969,26 @@ def _stop_daemon(state: Path, target: Path) -> None:
         except ProcessLookupError:
             return
         # Do not signal a PID again. The bound socket closes when its owner exits.
-        if connection.recv(1) != b"":
+        try:
+            closed = connection.recv(1) == b""
+        except (ConnectionResetError, BrokenPipeError):
+            closed = True
+        if not closed:
             raise InstallRefused("daemon_shutdown_unconfirmed", "quiesce", "Daemon did not close its socket")
+
+
+def _acquire_exclusive_writer_lock(writer_path: Path, cleanup: ExitStack) -> None:
+    """Wait up to DAEMON_SOCKET_TIMEOUT_SECONDS for exclusive flock on writer.lock."""
+    writer = cleanup.enter_context(writer_path.open("rb"))
+    deadline = time.monotonic() + DAEMON_SOCKET_TIMEOUT_SECONDS
+    while True:
+        try:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError as cause:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for workspace writer.lock") from cause
+            time.sleep(0.02)
 
 
 @contextmanager
@@ -685,42 +998,75 @@ def _quiet_workspaces(explicit: Path | None, workspace: Path | None, *, rollback
             states = _state_paths(explicit)
             selected = explicit.resolve() if explicit is not None else None
             selected_target = None
-            # Reserve journal admission before checking activity. Other workspaces
-            # retain their daemons and may block a global install until they exit.
+            # Verify quiesce and journal schema, then release SQLite transactions
+            # BEFORE signaling SIGTERM so the daemon's PRAGMA wal_checkpoint(TRUNCATE)
+            # cannot deadlock against an open BEGIN IMMEDIATE transaction (SQL-001).
             for state in states:
                 database = sqlite3.connect(
                     (state / "journal.sqlite").as_uri() + "?mode=rw", uri=True, timeout=JOURNAL_TIMEOUT_SECONDS,
                 )
-                cleanup.callback(database.close)
-                database.execute("BEGIN IMMEDIATE")
-                _busy(database)
-                if rollback:
-                    journal_version, = database.execute("PRAGMA user_version").fetchone()
-                    application_id, = database.execute("PRAGMA application_id").fetchone()
-                    if journal_version != JOURNAL_VERSION or application_id != JOURNAL_APPLICATION_ID:
-                        raise InstallRefused(
-                            "rollback_journal_schema_unsupported", "quiesce",
-                            f"Rollback requires a Synth Code v2 journal. Found SQLite user_version "
-                            f"{journal_version} and application_id {application_id:#x}.",
-                        )
-                if state == selected:
-                    binding = database.execute("SELECT target FROM binding WHERE id=1").fetchone()
-                    if binding is None or Path(binding[0]).resolve() != workspace:
-                        raise InstallRefused("update_workspace_mismatch", "quiesce", "The selected state belongs to another workspace")
-                    selected_target = workspace
-                else:
-                    writer_path = state / "writer.lock"
-                    if writer_path.is_file():
-                        writer = cleanup.enter_context(writer_path.open("rb"))
-                        try:
-                            fcntl.flock(writer, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                        except BlockingIOError as cause:
+                try:
+                    database.execute("BEGIN IMMEDIATE")
+                    require_quiet(database)
+                    if rollback:
+                        journal_version, = database.execute("PRAGMA user_version").fetchone()
+                        application_id, = database.execute("PRAGMA application_id").fetchone()
+                        if journal_version != JOURNAL_VERSION or application_id != JOURNAL_APPLICATION_ID:
                             raise InstallRefused(
-                                "update_other_workspace_active", "quiesce",
-                                "Another workspace runtime is running. See them: synth-code runtimes; stop them: synth-code runtimes stop --all",
-                            ) from cause
+                                "rollback_journal_schema_unsupported", "quiesce",
+                                f"Rollback requires a Synth Code v2 journal. Found SQLite user_version "
+                                f"{journal_version} and application_id {application_id:#x}.",
+                            )
+                    if state == selected:
+                        binding = database.execute("SELECT target FROM binding WHERE id=1").fetchone()
+                        if binding is None or Path(binding[0]).resolve() != workspace:
+                            raise InstallRefused("update_workspace_mismatch", "quiesce", "The selected state belongs to another workspace")
+                        selected_target = workspace
+                    else:
+                        writer_path = state / "writer.lock"
+                        if writer_path.is_file():
+                            writer = cleanup.enter_context(writer_path.open("rb"))
+                            try:
+                                fcntl.flock(writer, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                            except BlockingIOError as cause:
+                                raise InstallRefused(
+                                    "update_other_workspace_active", "quiesce",
+                                    "Another workspace runtime is running. See them: synth-code runtimes; stop them: synth-code runtimes stop --all",
+                                ) from cause
+                finally:
+                    try:
+                        database.rollback()
+                    except sqlite3.Error:
+                        pass
+                    database.close()
             if selected is not None and selected_target is not None:
                 _stop_daemon(selected, selected_target)
+                writer_path = selected / "writer.lock"
+                if writer_path.is_file():
+                    _acquire_exclusive_writer_lock(writer_path, cleanup)
+                # Re-verify quiesce and run WAL checkpoint outside any transaction (autocommit).
+                database = sqlite3.connect(
+                    (selected / "journal.sqlite").as_uri() + "?mode=rw",
+                    uri=True,
+                    timeout=JOURNAL_TIMEOUT_SECONDS,
+                    isolation_level=None,
+                )
+                try:
+                    require_quiet(database)
+                    if rollback:
+                        journal_version, = database.execute("PRAGMA user_version").fetchone()
+                        application_id, = database.execute("PRAGMA application_id").fetchone()
+                        if journal_version != JOURNAL_VERSION or application_id != JOURNAL_APPLICATION_ID:
+                            raise InstallRefused(
+                                "rollback_journal_schema_unsupported", "quiesce",
+                                f"Rollback requires a Synth Code v2 journal. Found SQLite user_version "
+                                f"{journal_version} and application_id {application_id:#x}.",
+                            )
+                    mode_row = database.execute("PRAGMA journal_mode").fetchone()
+                    if mode_row and str(mode_row[0]).lower() == "wal":
+                        database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    database.close()
             yield
     except (sqlite3.Error, TimeoutError) as cause:
         raise InstallRefused("workspace_quiesce_failed", "quiesce", "Could not confirm workspace is idle") from cause
@@ -751,7 +1097,9 @@ def bootstrap(package_index: PackageIndex = PYPI) -> None:
         install_release(None, channel=args.channel, package_index=package_index)
     uv = _uv()
     bin_dir = _run_uv(uv, ["tool", "dir", "--bin"])
-    if bin_dir not in os.get_exec_path():
+    caller_path = os.environ.get("SYNTH_CALLER_PATH")
+    exec_path = caller_path.split(os.pathsep) if caller_path is not None else os.get_exec_path()
+    if bin_dir not in exec_path:
         screen = Screen.stdout()
         if not args.no_modify_path and _try_consent("Add the uv tool directory to PATH?", yes=args.yes):
             _run_uv(uv, ["tool", "update-shell"])
@@ -798,13 +1146,23 @@ def _check_due(notice: dict, now: float) -> bool:
 
 
 def _write_notice(cache: Path, notice: dict) -> None:
-    with tempfile.NamedTemporaryFile(mode="w", dir=cache, delete=False) as stream:
-        temporary = Path(stream.name)
-        json.dump(notice, stream)
+    encoded = json.dumps(notice).encode("utf-8")
+    temporary = cache / f".release-check-{uuid4().hex}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, cache / "release-check.json")
     finally:
         temporary.unlink(missing_ok=True)
+    dir_fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _refresh_notice() -> None:

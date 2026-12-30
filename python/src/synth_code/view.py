@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import select
+import selectors
 import signal
 import socket
 import struct
@@ -25,6 +26,7 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -49,6 +51,8 @@ from .tty_modes import EnabledModes, TtyMode, signal_restore
 
 __all__ = [
     "COMPOSER_BYTES_MAX",
+    "TERM_COLS_MAX",
+    "TERM_ROWS_MAX",
     "ComposerRefusal",
     "ComposerRefusalCode",
     "ComposerStage",
@@ -61,6 +65,7 @@ __all__ = [
     "TerminalRequiredError",
     "WorkspaceViewBusy",
     "apply_composer_edit",
+    "clamp_window_size",
     "cluster_bounds",
     "composer_insert",
     "composer_paste",
@@ -82,6 +87,16 @@ __all__ = [
 _PASTE_START = "\x1b[200~"
 _PASTE_END = "\x1b[201~"
 _PASTE_IDLE_SECONDS = LIMITS.paste_idle_seconds
+TERM_ROWS_MAX = LIMITS.terminal_window_rows_max
+TERM_COLS_MAX = LIMITS.terminal_window_columns_max
+_SELECT_FD_LIMIT = getattr(select, "FD_SETSIZE", 1024)
+
+
+def clamp_window_size(rows: int, cols: int) -> tuple[int, int] | None:
+    """Bound TIOCGWINSZ dimensions so oversized PTY reports cannot crash or OOM curses."""
+    if rows <= 0 or cols <= 0:
+        return None
+    return min(rows, TERM_ROWS_MAX), min(cols, TERM_COLS_MAX)
 _COMPOSER_FORMAT_CHARS = frozenset(("\u00a0", "\u200c", "\u200d"))
 _LEFT_PRESS = re.compile(r"\x1b\[<0;([1-9][0-9]*);([1-9][0-9]*)M")
 _WHEEL_REPORT = re.compile(r"\x1b\[<(64|65);([1-9][0-9]*);[1-9][0-9]*M")
@@ -209,18 +224,31 @@ class TerminalInput:
             rows, cols, _, _ = struct.unpack(
                 "HHHH", fcntl.ioctl(self.fd, termios.TIOCGWINSZ, bytes(8))
             )
-            if rows > 0 and cols > 0:
-                return rows, cols
+            return clamp_window_size(rows, cols)
         except OSError:
             pass
         return None
 
     def poll(self, timeout_ms: int | None) -> bool:
         wait_s = None if timeout_ms is None else max(0.0, timeout_ms / 1000.0)
-        ready, _, _ = select.select(
-            [self.fd, self.wake_r, *self.external_wake], [], [],
-            0.0 if self.buf else wait_s,
-        )
+        timeout = 0.0 if self.buf else wait_s
+        watched = [self.fd, self.wake_r, *self.external_wake]
+        high_fd = False
+        for item in watched:
+            try:
+                num = item if isinstance(item, int) else item.fileno()
+            except (AttributeError, OSError, ValueError):
+                continue
+            if num >= _SELECT_FD_LIMIT:
+                high_fd = True
+                break
+        if high_fd:
+            with selectors.DefaultSelector() as selector:
+                for item in watched:
+                    selector.register(item, selectors.EVENT_READ)
+                ready = [key.fileobj for key, _ in selector.select(timeout)]
+        else:
+            ready, _, _ = select.select(watched, [], [], timeout)
         if self.wake_r in ready:
             try:
                 while self.wake_r.recv(256):
@@ -782,7 +810,12 @@ def tty_diagnostics(log_path: Path):
             os.dup2(saved_err, err_fd)
             os.close(saved_err)
         os.close(log_fd)
-        if log_path.stat().st_size:
+        try:
+            size = log_path.stat().st_size
+        except FileNotFoundError:
+            # The session directory can disappear during hangup. Keep the original exit.
+            size = 0
+        if size:
             sys.stderr.write(f"synth-code: terminal diagnostics were written to {log_path}\n")
             sys.stderr.flush()
         else:
@@ -832,6 +865,20 @@ def restore_curses(steps: tuple[Callable[[], object], ...]) -> None:
             continue
 
 
+def _stop_cleanly(screen: curses.window, tty_fd: int) -> signal.Handlers | Callable | int | None:
+    """Give the shell a plain terminal on Ctrl+Z, and take the screen again on `fg`. Returns the former handler."""
+    from .external_editor import curses_suspended
+
+    def stop(signum: int, _frame: object) -> None:
+        with curses_suspended(screen, partial(os.write, tty_fd)):
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+            signal.signal(signum, stop)
+
+    former = signal.signal(signal.SIGTSTP, stop)
+    return signal.SIG_DFL if former is None else former
+
+
 def _run_curses(fn, *args, mouse=False, environ: Mapping[str, str] = os.environ):
     tty_fd, in_fd = sys.stdout.fileno(), sys.stdin.fileno()
     saved_out = termios.tcgetattr(tty_fd) if os.isatty(tty_fd) else None
@@ -842,13 +889,22 @@ def _run_curses(fn, *args, mouse=False, environ: Mapping[str, str] = os.environ)
 
     def leave() -> None:
         """Leave the full screen and give the line settings back. A signal runs this too."""
-        restore_curses((
-            lambda: screen.keypad(False), curses.echo, curses.nl, curses.nocbreak, curses.endwin,
-        ))
+        try:
+            restore_curses((
+                lambda: screen.keypad(False), curses.echo, curses.nl, curses.nocbreak, curses.endwin,
+            ))
+        except (OSError, termios.error):
+            pass
         if saved_in is not None:
-            termios.tcsetattr(in_fd, termios.TCSANOW, saved_in)
+            try:
+                termios.tcsetattr(in_fd, termios.TCSANOW, saved_in)
+            except (OSError, termios.error):
+                pass
         if saved_out is not None:
-            termios.tcsetattr(tty_fd, termios.TCSANOW, saved_out)
+            try:
+                termios.tcsetattr(tty_fd, termios.TCSANOW, saved_out)
+            except (OSError, termios.error):
+                pass
 
     modes.teardown.append(leave)
     try:
@@ -857,16 +913,17 @@ def _run_curses(fn, *args, mouse=False, environ: Mapping[str, str] = os.environ)
         curses.nonl()
         for fd in {tty_fd, in_fd}:
             if os.isatty(fd):
-                # The tty's own "disabled" control value (255 on macOS). Writing 0 instead
-                # would make a NUL byte, e.g. inside a paste, raise SIGINT and kill the TUI.
+                # Use the tty's disable value. NUL can occur in a paste.
                 vdisable = os.fpathconf(fd, "PC_VDISABLE")
                 raw_cc = termios.tcgetattr(fd)
                 raw_cc[0] &= ~(termios.ICRNL | termios.IXON)
                 raw_cc[3] &= ~(termios.ECHO | termios.ICANON)
-                raw_cc[6][termios.VINTR] = vdisable
-                raw_cc[6][termios.VMIN] = 1
-                raw_cc[6][termios.VTIME] = 0
+                # On Darwin Ctrl+O otherwise discards the next screen updates.
+                for control in (termios.VINTR, getattr(termios, "VDISCARD", termios.VINTR)):
+                    raw_cc[6][control] = vdisable
+                raw_cc[6][termios.VMIN], raw_cc[6][termios.VTIME] = 1, 0
                 termios.tcsetattr(fd, termios.TCSANOW, raw_cc)
+        curses.def_prog_mode()
         screen.keypad(True)
         if not environ.get("NO_COLOR") and curses.has_colors():
             curses.start_color()
@@ -880,6 +937,7 @@ def _run_curses(fn, *args, mouse=False, environ: Mapping[str, str] = os.environ)
         modes.enable(TtyMode.BRACKETED_PASTE)
         if mouse:
             modes.enable(TtyMode.MOUSE)
+            modes.teardown.append(partial(signal.signal, signal.SIGTSTP, _stop_cleanly(screen, tty_fd)))
         with signal_restore(modes):
             return fn(screen, *args)
     finally:
@@ -896,11 +954,17 @@ class InputHistory:
         self.index: int | None = None
         self.end = 0
         self.draft = "", 0
+        self.operation: str | None = None
+        self.preview: str | None = None
 
     def observe(self, event):
         kind, payload = event["kind"], event["payload"]
         parts = None
         if kind == "input.received":
+            # Plain prompt recall has no recipient. A steer still belongs to its
+            # original turn, even after that turn finishes or the view restarts.
+            if payload.get("delivery") == "turn_only":
+                return
             written = written_parts(payload)
             text = input_text(written)
             if any(part["type"] == "blob" for part in written):
@@ -928,15 +992,24 @@ class InputHistory:
         """The sent parts of the entry ``move`` just recalled, when it carried a paste blob."""
         return None if self.index is None else self.parts[self.index]
 
+    def for_resume(self, draft: str, caret: int, operation: str) -> tuple[str, int, str]:
+        """Keep the unsent edit while browsing. An edited recall becomes its own draft."""
+        if self.draft[0] and self.preview == draft and self.operation is not None:
+            return *self.draft, self.operation
+        return draft, caret, operation
+
     def reset(self):
         self.index = None
         self.draft = "", 0
+        self.operation = None
+        self.preview = None
 
-    def move(self, direction, draft, caret):
+    def move(self, direction, draft, caret, *, operation: str | None = None):
         if self.index is None:
             if direction > 0 or not self.entries:
                 return None
             self.draft = draft, caret
+            self.operation = operation
             self.end = len(self.entries)
             self.index = self.end
         index = max(0, self.index + direction)
@@ -947,8 +1020,8 @@ class InputHistory:
             self.reset()
             return original
         self.index = index
-        text = self.entries[index]
-        return text, len(text)
+        self.preview = self.entries[index]
+        return self.preview, len(self.preview)
 
 
 @dataclass(frozen=True)
@@ -1063,6 +1136,12 @@ def _view_basename(run: str, name: str) -> str:
     return hashlib.sha256(json.dumps([run, name]).encode()).hexdigest()
 
 
+def saved_view_exists(state: Path, run: str, name: str) -> bool:
+    """Whether RUN was ever opened in the view NAME."""
+    lock = state / "views" / (_view_basename(run, name) + ".lock")
+    return lock.is_file() and not lock.is_symlink()
+
+
 def desktop_panels_enabled(state: Path, run: str) -> bool:
     # Ask needs a live terminal to handle the prompt. Never self-confirm on the Mac pipe.
     path = state / "views" / (_view_basename(run, "main") + ".json")
@@ -1088,14 +1167,19 @@ def workspace_view(state: Path, run: str, name: str | None):
     basename = _view_basename(run, name)
     path = folder / (basename + ".json")
     with (folder / (basename + ".lock")).open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                raise
-            raise WorkspaceViewBusy(
-                f"View {name!r} for run {run!r} is already open."
-            ) from exc
+        deadline = time.monotonic() + 0.2
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise WorkspaceViewBusy(
+                        f"View {name!r} for run {run!r} is already open."
+                    ) from exc
+                time.sleep(0.01)
         previous = {}
         if path.exists():
             try:
@@ -1119,7 +1203,9 @@ def workspace_view(state: Path, run: str, name: str | None):
 
 
 def label(event):
+    from .context_checkpoint import CHECKPOINT_LABEL
     from .file_edit_facts import is_file_edit
+    from .renderer_events import EventKind
     from .side_quiet import ACTED_OUTCOME, SIDE_OUTCOME_KIND, is_quiet_side_message
     from .slash import public_role
 
@@ -1132,6 +1218,18 @@ def label(event):
         event["kind"] == "message.completed" and is_quiet_side_message(payload)
     ):
         return f"{public_role(payload['role'])}  quiet check"
+    if event["kind"] in (EventKind.RESEARCH_COMPARISON, EventKind.RESEARCH_COMPARISON_REJECTED):
+        from .research_comparison import item as comparison_item
+
+        if experiment := comparison_item(event):
+            return " · ".join(filter(None, (experiment.get("label"), experiment["text"])))
+        return "Experiment unavailable"
+    if event["kind"] in (EventKind.GOAL_CHANGED, EventKind.PLAN_UPDATED):
+        from .run_plan import summary
+
+        return summary(payload)
+    if event["kind"] == EventKind.CHECKPOINT_WRITTEN:
+        return f"{public_role(payload['role'])}  {CHECKPOINT_LABEL}"
     if event["kind"] == "message.completed":
         text = payload.get("text")
         if text is None:
@@ -1176,6 +1274,7 @@ _PROMPT_FIELDS = {
     "user.message": "summary",
     "user.steer": "summary",
     "terminal.command": "summary",
+    "step.checkpoint_written": "text",
 }
 
 

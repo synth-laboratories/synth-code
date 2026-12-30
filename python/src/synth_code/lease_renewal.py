@@ -16,9 +16,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
+from .account_check import AccountCheck
 from .account_http import SERVICE_HTTP, AdapterError, FreeUsageRefusal
 from .limits import LIMITS
 from .shoal import EXPIRED_SESSION_CODES
+from .sign_in_token import AuthorityRefusal
 
 # Renew this many seconds before the lease expires; earlier calls use the current lease.
 RENEW_BEFORE_SECONDS = LIMITS.lease_renewal_threshold_seconds
@@ -48,6 +50,9 @@ _SIGN_IN_AGAIN = frozenset(
     }
 )
 
+# Reasons that end by themselves, with the same sign-in.
+_PASSING = frozenset({"busy", "unreachable"})
+
 MESSAGES = {
     "allowance": (
         "Your Inkling usage is used up for now, so the session could not be renewed. "
@@ -57,10 +62,13 @@ MESSAGES = {
         "Your Synth sign-in no longer allows renewing the Inkling session. "
         "Run /login synth or synth-code login to continue."
     ),
+    "busy": (
+        "Another Synth Code program was using your Synth sign-in, so the Inkling session was not renewed yet. "
+        "You are still signed in. Next step: send your message again."
+    ),
     "unreachable": (
         "Synth Code could not reach Synth to renew your Inkling session. "
-        "Next step: check your connection and send your message again; "
-        "if it keeps failing, run /login synth."
+        "You are still signed in. Next step: check your connection and send your message again."
     ),
 }
 
@@ -110,6 +118,7 @@ class LeaseRenewalFailed(AdapterError):
         self.stage = "lease_renewal"
         self.message = MESSAGES[reason]
         self.first = first
+        self.passes = reason in _PASSING
         self.__cause__ = cause
 
 
@@ -122,7 +131,7 @@ def _reason(error: AdapterError | OSError) -> str | None:
         return "allowance"
     if base in _SIGN_IN_AGAIN or (base == SERVICE_HTTP and error.kind.status in (401, 403)):
         return "sign_in"
-    if error.uncertain or (base == SERVICE_HTTP and (error.kind.status or 500) >= 500):
+    if error.uncertain or base == SERVICE_HTTP and error.kind.status is None or AccountCheck.of(error.kind).passes:
         return None
     return "sign_in"
 
@@ -233,6 +242,10 @@ class LeaseRenewer:
                 reason = _reason(error)
                 if reason is not None:
                     self._record(stored, reason, error, latched=True)
+                    return False
+                if isinstance(error, AdapterError) and error.kind.base == AuthorityRefusal.CREDENTIAL_STORE_BUSY:
+                    # The lock was already waited for; a second wait would only hold up the call.
+                    self._record(stored, "busy", error, latched=False)
                     return False
             if wait is not None:
                 self._clock.sleep(wait)

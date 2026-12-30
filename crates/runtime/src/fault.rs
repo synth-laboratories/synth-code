@@ -49,8 +49,8 @@ fault_codes! {
     AccessDenied => ("access_denied", "Provider access denied"),
     ProviderUnavailable => ("provider_unavailable", "Provider unavailable"),
     // The service took the request and cannot say whether it answered. Its usage is uncertain, so
-    // nothing asks again by itself: only the owner does.
-    AnswerLost => ("answer_lost", "The model service lost the answer"),
+    // after the bounded repeats of `step_transport`, which end at the first output, only the owner asks again.
+    AnswerLost => ("answer_lost", "Answer lost"),
     // A settled answer that the output limit cut, again after the turn went on from the first one.
     OutputLimitReached => ("output_limit_reached", "The answer was too long"),
     // A failure without a code of ours. `ProviderFault::words` says what is known about it.
@@ -72,6 +72,10 @@ fault_codes! {
     FlexUnavailable => ("flex_unavailable", "Provider flex service unavailable"),
     ServerOverloaded => ("server_overloaded", "Provider overloaded"),
     ModelNotFound => ("model_not_found", "Provider model unavailable"),
+    // The person has not let this model get the project's text (`python/synth_code/model_access.py`). Nothing was sent.
+    ModelNotAllowed => ("model_not_allowed", "Nothing was sent. This model needs your yes for this project: /model-access"),
+    // The look for secrets in the finished request broke (`python/synth_code/outgoing.py`). Nothing was sent.
+    SecretsUnchecked => ("secrets_unchecked", "Nothing was sent. The check for secrets broke. Send it again, or report it with /feedback"),
     ModelProviderMismatch => ("model_provider_mismatch", "Provider thread bound to another provider or model"),
     PolicyCapacityUnavailable => ("policy_capacity_unavailable", "Provider policy capacity unavailable"),
     CyberPolicy => ("cyber_policy", "Provider refused under its cyber policy"),
@@ -118,6 +122,8 @@ impl FaultCode {
                     | Self::UpstreamProviderSpendLimitExceeded
                     | Self::AccessDenied
                     | Self::ModelProviderMismatch
+                    | Self::ModelNotAllowed
+                    | Self::SecretsUnchecked
                     | Self::Unauthorized
                     | Self::ContextWindowExceeded
                     | Self::CyberPolicy
@@ -369,7 +375,7 @@ mod tests {
     #[test]
     fn a_lost_answer_has_its_own_words_and_holds_nothing_back() -> anyhow::Result<()> {
         let row = shown(r#"{"code":"answer_lost","stage":"provider","retryable":false,"upstream_status":null,"shoal_response_id":"resp_1","cause":"worker_execution_uncertain"}"#)?;
-        assert_eq!(row["label"], "The model service lost the answer");
+        assert_eq!(row["label"], "Answer lost");
         assert_eq!(row["code"], "answer_lost");
         assert_eq!(row["retryable"], false);
         // The owner may ask again at once: it is no refusal, and it pauses no provider.

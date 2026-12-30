@@ -559,6 +559,108 @@ pub(crate) fn turn_started(
     Ok(())
 }
 
+/// Close open `roots` and all of their recursive open descendants as `Shutdown`, stopping any
+/// active (`Running` or `AwaitingApproval`) turns owned by cancelled nodes. Returns parked turn
+/// IDs that the caller must pass to `turn_settlement::settle_stopped_parked` after commit.
+fn close_subtree_nodes(
+    tx: &Transaction,
+    run: &str,
+    roots: &[String],
+    cause: i64,
+    reason_text: &str,
+    operation: &str,
+) -> Result<Vec<String>> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut to_close: Vec<(i64, String)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut descendants = tx.prepare(
+        "WITH RECURSIVE tree(id) AS (
+             SELECT id FROM nodes WHERE run=?1 AND id=?2
+             UNION ALL
+             SELECT n.id FROM nodes n JOIN tree t ON n.parent=t.id WHERE n.run=?1
+         )
+         SELECT n.depth, n.id FROM nodes n JOIN tree t USING(id)
+         WHERE n.run=?1 AND n.state=?3 ORDER BY n.depth DESC, n.id",
+    )?;
+    for root in roots {
+        let rows = descendants
+            .query_map(params![run, root, NodePhase::Open.as_str()], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (depth, id) in rows {
+            if seen.insert(id.clone()) {
+                to_close.push((depth, id));
+            }
+        }
+    }
+    drop(descendants);
+    if to_close.is_empty() {
+        return Ok(Vec::new());
+    }
+    to_close.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, node) in &to_close {
+        close_fact(tx, run, node, cause, None, AgentStatus::Shutdown, reason_text)?;
+    }
+    let turns = tx
+        .prepare(
+            "SELECT j.id,j.seq,j.phase FROM jobs j JOIN turns t USING(run,id)
+             JOIN nodes n ON n.run=t.run AND n.id=t.role
+             WHERE j.run=?1 AND j.phase IN (?2,?3) AND n.state=?4 ORDER BY j.seq",
+        )?
+        .query_map(
+            params![
+                run,
+                JobPhase::Running.as_str(),
+                JobPhase::AwaitingApproval.as_str(),
+                NodePhase::Cancelled.as_str()
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut parked = Vec::new();
+    for (turn, reservation, phase) in turns {
+        if phase == JobPhase::AwaitingApproval.as_str() {
+            crate::turn_settlement::stop_parked(
+                tx,
+                run,
+                &turn,
+                reservation,
+                cause,
+                CancelReason::User,
+                operation,
+            )?;
+            parked.push(turn);
+        } else {
+            crate::turn_lifecycle::stop(tx, run, &turn, reservation, cause, CancelReason::User)?;
+        }
+    }
+    Ok(parked)
+}
+
+/// W25G-004: propagate cancellation of a parent turn to every open delegated child node
+/// (and recursive descendants) opened by `turn`, stopping their running or parked turns.
+pub(crate) fn close_descendants_for_turn(
+    tx: &Transaction,
+    run: &str,
+    turn: &str,
+    cause: i64,
+    reason_text: &str,
+) -> Result<Vec<String>> {
+    let roots = tx
+        .prepare(
+            "SELECT n.id FROM nodes n
+             JOIN events o ON o.run=n.run AND o.seq=n.opened
+             WHERE n.run=?1 AND n.state=?2 AND json_extract(o.payload,'$.opened_by_turn')=?3
+             ORDER BY n.depth DESC, n.id",
+        )?
+        .query_map(params![run, NodePhase::Open.as_str(), turn], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    close_subtree_nodes(tx, run, &roots, cause, reason_text, turn)
+}
+
 pub(crate) fn turn_settled(
     tx: &Transaction,
     run: &str,
@@ -567,9 +669,9 @@ pub(crate) fn turn_settled(
     seq: i64,
     outcome: AgentStatus,
     left: Left<'_>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     if !is_open(tx, run, role)? {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let delegated: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM node_assignments WHERE run=? AND node=? AND turn=?)",
@@ -579,8 +681,14 @@ pub(crate) fn turn_settled(
     if delegated {
         let settlement = turn_settlement_cause(tx, run, Some(turn), Some(seq), outcome)?;
         let text = crate::delegation::bounded(&left.closing(settlement));
+        let children = tx
+            .prepare("SELECT id FROM nodes WHERE run=?1 AND parent=?2 AND state=?3 ORDER BY depth DESC, id")?
+            .query_map(params![run, role, NodePhase::Open.as_str()], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let parked = close_subtree_nodes(tx, run, &children, seq, "parent node settled", turn)?;
         close_fact(tx, run, role, seq, Some(turn), outcome, &text)?;
         crate::delegation::report_settled(tx, run, role, Some(turn), seq, settlement, left)?;
+        return Ok(parked);
     } else {
         let status_after_turn = if outcome == AgentStatus::Shutdown {
             AgentStatus::Interrupted
@@ -589,7 +697,7 @@ pub(crate) fn turn_settled(
         };
         status(tx, run, role, seq, Some(turn), status_after_turn)?;
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
@@ -883,4 +991,160 @@ pub fn close(
         crate::turn_settlement::settle_stopped_parked(db, run, &turn)?;
     }
     Ok(ClosedNode { state: next })
+}
+
+#[cfg(test)]
+mod w25g_cancel_tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_parent_turn_closes_delegated_descendants_and_stops_their_turns() -> Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sc-w25g004-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let mut db = crate::journal::open(&dir)?;
+        let run = "r-w25g004";
+        db.execute("INSERT INTO runs(run) VALUES(?1)", [run])?;
+        db.execute("INSERT INTO run_state(run, phase) VALUES(?1, 'active')", [run])?;
+        {
+            let tx = db.transaction()?;
+            let start_seq = append_explicit(
+                &tx,
+                run,
+                "run.started",
+                0,
+                json!({}),
+                FactMetadata {
+                    actor: ActorRef::Engine,
+                    cause: CauseRef::System("test"),
+                    subject: SubjectId::Run(run),
+                    turn: None,
+                    kind_version: 1,
+                },
+            )?;
+            // Parent turn running on core.
+            let p_seq = append_explicit(
+                &tx,
+                run,
+                "turn.reserved",
+                start_seq,
+                json!({"id": "turn-parent", "role": "core"}),
+                FactMetadata {
+                    actor: ActorRef::Engine,
+                    cause: CauseRef::System("test"),
+                    subject: SubjectId::Turn("turn-parent"),
+                    turn: Some("turn-parent"),
+                    kind_version: 1,
+                },
+            )?;
+            tx.execute("INSERT INTO turns VALUES(?1,'turn-parent','core',?2,NULL)", params![run, p_seq])?;
+            tx.execute("INSERT INTO jobs VALUES(?1,'turn-parent',?2,'rev1','inkling-2-mini','running')", params![run, p_seq])?;
+
+            // Child node opened by turn-parent, plus grandchild node opened under child.
+            let c_open = append_explicit(
+                &tx,
+                run,
+                "node.opened",
+                p_seq,
+                json!({"node": "sub-1", "parent": "core", "opened_by_turn": "turn-parent"}),
+                FactMetadata {
+                    actor: ActorRef::Agent("core"),
+                    cause: CauseRef::Turn("turn-parent"),
+                    subject: SubjectId::Node("sub-1"),
+                    turn: Some("turn-parent"),
+                    kind_version: 1,
+                },
+            )?;
+            tx.execute(
+                "INSERT INTO nodes VALUES(?1,'sub-1','core','task',1,?2,'open',NULL)",
+                params![run, c_open],
+            )?;
+            let gc_open = append_explicit(
+                &tx,
+                run,
+                "node.opened",
+                c_open,
+                json!({"node": "sub-1-a", "parent": "sub-1", "opened_by_turn": "turn-child"}),
+                FactMetadata {
+                    actor: ActorRef::Agent("sub-1"),
+                    cause: CauseRef::Node("sub-1"),
+                    subject: SubjectId::Node("sub-1-a"),
+                    turn: None,
+                    kind_version: 1,
+                },
+            )?;
+            tx.execute(
+                "INSERT INTO nodes VALUES(?1,'sub-1-a','sub-1','subtask',2,?2,'open',NULL)",
+                params![run, gc_open],
+            )?;
+
+            // Both child and grandchild have active running turns.
+            let c_turn_seq = append_explicit(
+                &tx,
+                run,
+                "turn.reserved",
+                gc_open,
+                json!({"id": "turn-child", "role": "sub-1"}),
+                FactMetadata {
+                    actor: ActorRef::Engine,
+                    cause: CauseRef::Node("sub-1"),
+                    subject: SubjectId::Turn("turn-child"),
+                    turn: Some("turn-child"),
+                    kind_version: 1,
+                },
+            )?;
+            tx.execute("INSERT INTO turns VALUES(?1,'turn-child','sub-1',?2,NULL)", params![run, c_turn_seq])?;
+            tx.execute("INSERT INTO jobs VALUES(?1,'turn-child',?2,'rev1','inkling-2-mini','running')", params![run, c_turn_seq])?;
+
+            let gc_turn_seq = append_explicit(
+                &tx,
+                run,
+                "turn.reserved",
+                c_turn_seq,
+                json!({"id": "turn-grandchild", "role": "sub-1-a"}),
+                FactMetadata {
+                    actor: ActorRef::Engine,
+                    cause: CauseRef::Node("sub-1-a"),
+                    subject: SubjectId::Turn("turn-grandchild"),
+                    turn: Some("turn-grandchild"),
+                    kind_version: 1,
+                },
+            )?;
+            tx.execute("INSERT INTO turns VALUES(?1,'turn-grandchild','sub-1-a',?2,NULL)", params![run, gc_turn_seq])?;
+            tx.execute("INSERT INTO jobs VALUES(?1,'turn-grandchild',?2,'rev1','inkling-2-mini','running')", params![run, gc_turn_seq])?;
+            tx.commit()?;
+        }
+
+        crate::turn_settlement::cancel(&mut db, run, "turn-parent")?;
+
+        let states: Vec<(String, String)> = db
+            .prepare("SELECT id, state FROM nodes WHERE run=?1 ORDER BY id")?
+            .query_map([run], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            states,
+            vec![
+                ("sub-1".to_owned(), "cancelled".to_owned()),
+                ("sub-1-a".to_owned(), "cancelled".to_owned()),
+            ]
+        );
+        let phases: Vec<(String, String)> = db
+            .prepare("SELECT id, phase FROM jobs WHERE run=?1 ORDER BY id")?
+            .query_map([run], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            phases,
+            vec![
+                ("turn-child".to_owned(), "stopping".to_owned()),
+                ("turn-grandchild".to_owned(), "stopping".to_owned()),
+                ("turn-parent".to_owned(), "stopping".to_owned()),
+            ]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

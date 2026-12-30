@@ -8,6 +8,7 @@ final class Settings: NSObject, NSWindowDelegate {
     case signIn(AuthProviderKind)
     case signOut(AuthProviderKind)
     case recover(AuthProviderKind, String?)
+    case connectKey(String), disconnectKey(String)
   }
 
   struct Change {
@@ -45,6 +46,7 @@ final class Settings: NSObject, NSWindowDelegate {
   private var review: NSView!
   private let source: Object
   private let authSnapshots: [AuthProviderKind: AuthProviderSnapshot]
+  private let keyAccounts: [KeyAccount]
   private let cliState: CliInstallState
   private let updateState: AppUpdateState
   private let activeShortcut: Shortcut.Choice?
@@ -112,12 +114,12 @@ final class Settings: NSObject, NSWindowDelegate {
 
   init(
     shortcut active: Shortcut.Choice?, availability: String, preferences: Object?, draft: String,
-    authSnapshots: [AuthProviderKind: AuthProviderSnapshot] = [:],
+    authSnapshots: [AuthProviderKind: AuthProviderSnapshot] = [:], keyAccounts: [KeyAccount] = [],
     cliState: CliInstallState = CliBootstrap.status(),
     updateState: AppUpdateState = .disabled
   ) {
     source = preferences ?? [:]
-    self.authSnapshots = authSnapshots
+    (self.authSnapshots, self.keyAccounts) = (authSnapshots, keyAccounts)
     self.cliState = cliState
     self.updateState = updateState
     activeShortcut = active
@@ -303,6 +305,15 @@ final class Settings: NSObject, NSWindowDelegate {
     return row(provider.displayName, controls, detail: snap.conciseSummaryLine)
   }
 
+  private func keyRow(_ account: KeyAccount) -> NSView {
+    let title = account.connected ? "Disconnect" : "Connect"
+    let button = Button(title) { [weak self] in
+      self?.triggerAccountAction(account.connected ? .disconnectKey(account.provider) : .connectKey(account.provider))
+    }
+    button.setAccessibilityLabel("\(account.label) · \(title)")
+    return row(account.label, button, detail: account.state)
+  }
+
   private func cliRow() -> NSView {
     switch cliState {
     case .installed(let resolved) where resolved.source == .managed:
@@ -330,7 +341,7 @@ final class Settings: NSObject, NSWindowDelegate {
     let accounts = group([
       accountRow(for: .synth),
       accountRow(for: .chatgpt),
-    ])
+    ] + keyAccounts.map(keyRow))
     let shortcuts = group([
       row("Show pill", shortcut),
       row("Attach", keys(["⌘", "O"])),

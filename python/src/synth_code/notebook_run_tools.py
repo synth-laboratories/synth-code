@@ -10,7 +10,7 @@ import hashlib
 import json
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import TypeAlias, get_args
@@ -20,8 +20,11 @@ from . import notebook_connection as connections
 from . import notebook_mcp as mcp
 from .limits import LIMITS
 from .notebook_access import AccessError
+from .notebook_authorship import without_authors
 from .notebook_connection import Connection, ConnectionRefused, Project
 from .notebook_grant_binding import NotebookGrantBinding, NotebookMCPError
+from .notebook_lean_trial import LeanTrialRefused
+from .notebook_lean_trial_agent import LEAN_TRIAL_TOOLS, LeanTrialToolName, lean_trial
 from .notebook_limited import cut_text
 from .notebook_project import Block, NotebookProject, Page, ProjectError
 from .notebook_review import ReviewError, ReviewStore
@@ -61,6 +64,8 @@ class RunTool(StrEnum):
     WIDGET_PROPOSE = "notebook_widget_propose"
     WRITEUP_DRAFT = "notebook_writeup_draft"
     WRITEUP_CHECK = "notebook_writeup_check"
+    LEAN_TRY = "notebook_lean_try"
+    LEAN_CLOSE = "notebook_lean_close"
 
 
 class RunToolRefusal(StrEnum):
@@ -80,7 +85,7 @@ class RunToolRefused(ValueError):
 # Every refusal the notebook modules raise. Anything else is a defect, and says so.
 RefusalError: TypeAlias = (
     RunToolRefused | ConnectionRefused | NotebookMCPError | ViewError | WidgetError | ReviewError | AccessError | ProjectError
-    | ThreadError | WriteupToolError
+    | ThreadError | WriteupToolError | LeanTrialRefused
 )
 _REFUSALS = get_args(RefusalError)
 
@@ -148,7 +153,7 @@ RUN_TOOLS: tuple[ToolDefinition, ...] = (
     ),
     *(
         ToolDefinition(RunTool(str(tool.name)), tool.description, tool.input_schema, RunTool(str(tool.name)) in _READ_ONLY)
-        for tool in (*VIEW_TOOLS, *WIDGET_TOOLS, *WRITEUP_TOOLS)
+        for tool in (*VIEW_TOOLS, *WIDGET_TOOLS, *WRITEUP_TOOLS, *LEAN_TRIAL_TOOLS)
     ),
 )
 
@@ -166,6 +171,8 @@ class _Session:
     def run(self, tool: RunTool, arguments: Mapping[str, object]) -> dict[str, object]:
         if tool is RunTool.SCOPE:
             return self._scope()
+        if tool in (RunTool.LEAN_TRY, RunTool.LEAN_CLOSE):
+            return self._lean_trial(LeanTrialToolName(str(tool)), arguments)
         offered = {
             bound.name: bound
             for bound in mcp.bound_notebook_tools(
@@ -186,6 +193,10 @@ class _Session:
                 return {**data, "since_approval": self._comparison()(data["target"])}
             case _:
                 return data
+
+    def _lean_trial(self, tool: LeanTrialToolName, arguments: Mapping[str, object]) -> dict[str, object]:
+        mcp.verify_active_grant(self.project, self.owner, self.connection.grant_id, self.connection.identity.agent_id)
+        return lean_trial(self.project, self.binding, tool, **arguments)
 
     def _approved(self) -> tuple[dict[str, Page], dict[str, Block]]:
         pages, blocks = _indexed(self.project.revision(self.connection.revision).pages)
@@ -297,7 +308,14 @@ def _held(block: Block | None) -> dict[str, str]:
 def _since(before: Page | Block | None, now: Page | Block | None) -> SinceApproval:
     if now is None:
         return SinceApproval.DELETED
-    return SinceApproval.UNCHANGED if before == now else SinceApproval.CHANGED
+    return SinceApproval.UNCHANGED if _shared(before) == _shared(now) else SinceApproval.CHANGED
+
+
+def _shared(item: Page | Block | None) -> Page | Block | None:
+    """What an agent was given of it. Who wrote which word is not, so a change of that alone is no change."""
+    if isinstance(item, Page):
+        return replace(item, blocks=tuple(map(without_authors, item.blocks)))
+    return item if item is None else without_authors(item)
 
 
 def _shortened(hit: Mapping[str, object]) -> dict[str, object]:
@@ -378,6 +396,8 @@ def _outcome(tool: RunTool, failure: RefusalError | None) -> ToolOutcome:
             return ToolOutcome.MARKED
         case RunTool.VIEW_REQUEST_ACTION:
             return ToolOutcome.REQUESTED
+        case RunTool.LEAN_TRY | RunTool.LEAN_CLOSE:
+            return ToolOutcome.TRIED
         case _:
             return ToolOutcome.READ
 

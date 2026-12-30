@@ -125,10 +125,10 @@ struct Fact<'a> {
 pub(crate) fn guard<T>(
     tx: &Transaction<'_>, row: Row<'_>, observed_ms: i64, work: impl FnOnce() -> Result<T>,
 ) -> Result<Option<T>> {
-    tx.execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))?;
+    tx.execute(&format!("SAVEPOINT {SAVEPOINT}"), [])?;
     match work() {
         Ok(value) => {
-            tx.execute_batch(&format!("RELEASE {SAVEPOINT}"))?;
+            tx.execute(&format!("RELEASE {SAVEPOINT}"), [])?;
             clear(tx, row)?;
             Ok(Some(value))
         }
@@ -229,7 +229,9 @@ pub(crate) fn forget(tx: &Transaction<'_>, row: Row<'_>) -> Result<()> {
 }
 
 fn undo(tx: &Transaction<'_>) -> Result<()> {
-    Ok(tx.execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}"))?)
+    tx.execute(&format!("ROLLBACK TO {SAVEPOINT}"), [])?;
+    tx.execute(&format!("RELEASE {SAVEPOINT}"), [])?;
+    Ok(())
 }
 
 fn clear(tx: &Transaction<'_>, row: Row<'_>) -> Result<()> {
@@ -254,10 +256,10 @@ fn note(tx: &Transaction<'_>, row: Row<'_>, error: &anyhow::Error, observed_ms: 
     let cause = cause_text(error);
     let (kind, run, id) = (row.kind.as_str(), row.run, row.id);
     eprintln!("row_set_aside kind={kind} run={run} id={id}: {cause}");
-    tx.execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))?;
+    tx.execute(&format!("SAVEPOINT {SAVEPOINT}"), [])?;
     let seq = match told(tx, row, &cause, observed_ms) {
         Ok(seq) => {
-            tx.execute_batch(&format!("RELEASE {SAVEPOINT}"))?;
+            tx.execute(&format!("RELEASE {SAVEPOINT}"), [])?;
             Some(seq)
         }
         Err(refused) if is_journal_fault(&refused) => return Err(refused),

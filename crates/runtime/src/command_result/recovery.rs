@@ -12,6 +12,8 @@ pub(super) enum RecoveryHint {
     WritableRootAlreadyExists { message: &'static str },
     /// The output has the system's refusal text. Who refused, and what, is not known.
     SystemRefusalReported { reported: String, writable: Vec<String>, message: &'static str },
+    /// Python named its own start method and the call that the system refused.
+    PythonForkserverRefused { message: &'static str },
     CommandWorkerLost { message: &'static str },
     CommandExitUnreadable { message: &'static str },
 }
@@ -28,7 +30,9 @@ pub(super) fn hint(job: &Job, exit: Option<&Exit>, output: &Output<'_>, workspac
     if !exit.is_some_and(|exit| exit.ending == Ending::Exited && exit.status.is_some_and(|status| status > 0)) {
         return None;
     }
-    existing_root(job, output).or_else(|| reported_refusal(job, output, workspace))
+    existing_root(job, output)
+        .or_else(|| forkserver_refused(output))
+        .or_else(|| reported_refusal(job, output, workspace))
 }
 
 fn existing_root(job: &Job, output: &Output<'_>) -> Option<RecoveryHint> {
@@ -47,6 +51,22 @@ fn existing_root(job: &Job, output: &Output<'_>) -> Option<RecoveryHint> {
     };
     job.writes.contains(&path).then_some(RecoveryHint::WritableRootAlreadyExists {
         message: "The command reported that a declared writable path already exists. If it requires a new output, use a fresh child path under a dedicated writable parent and leave the child out of writes.",
+    })
+}
+
+/// Python ends with a refused socket right inside its `forkserver`. Any other shape of the traceback says nothing here.
+fn forkserver_refused(output: &Output<'_>) -> Option<RecoveryHint> {
+    [output.stderr, output.stdout].into_iter().flatten().find_map(|text| {
+        let mut lines = text
+            .lines()
+            .skip_while(|line| !(line.contains("/multiprocessing/forkserver.py\", line ") && line.ends_with(", in ensure_running")))
+            .skip(1);
+        let next = lines.find(|line| line.starts_with("  File \""))?;
+        let error = lines.find(|line| !line.starts_with(' '))?;
+        (next.contains("/socket.py\", line ") && next.ends_with(", in __init__") && error == "PermissionError: [Errno 1] Operation not permitted")
+            .then_some(RecoveryHint::PythonForkserverRefused {
+                message: "Python's start method forkserver needs a named Unix socket, which a command may not open. Set the start method to spawn or fork.",
+            })
     })
 }
 

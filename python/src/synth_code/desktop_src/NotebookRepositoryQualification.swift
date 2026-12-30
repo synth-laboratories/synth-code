@@ -19,20 +19,22 @@ enum NotebookRepositoryQualification {
           let reply: NotebookObject
           switch request["command"] as? String {
           case "prepare":
-            guard let path = request["source"] as? String, let digest = request["archive_sha256"] as? String else {
+            guard let path = request["source"] as? String, let folder = request["folder"] as? String,
+              let digest = request["archive_sha256"] as? String else {
               throw RepositoryRefusal(code:"missing_selection")
             }
             session = NotebookRepositorySession(service,site)
             displayed = [:]
-            reply = try await session.select(path,project:request["project"] as? String ?? "",digest:digest)
+            reply = try await session.select(path,project:request["project"] as? String ?? "",folder:folder,digest:digest)
           case "begin":
             reply = ["url":try await session.begin().absoluteString]
           case "status":
             displayed = try await session.check()
             reply = displayed
           case "send":
+            guard let agreed = request["agreed"] as? String else { throw RepositoryRefusal(code:"confirmation_changed") }
             var checkpoints = [Int]()
-            let result = try await session.send(displayed) { current,_ in checkpoints.append(current) }
+            let result = try await session.send(displayed,agreed:agreed) { current,_ in checkpoints.append(current) }
             reply = ["result":result,"checkpoints":checkpoints]
           case "cancel":
             try await session.cancel()

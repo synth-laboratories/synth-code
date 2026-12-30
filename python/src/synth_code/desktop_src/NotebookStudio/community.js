@@ -123,8 +123,8 @@ Studio.register("community", async function render(ui) {
   if (reviewed) {
     root.append(card("Investigation review",
       row(status(reviewed.kind),status(reviewed.topic),status("No run")),
-      h("h2",{},reviewed.title),h("p",{},reviewed.excerpt),
-      reviewed.context?h("p",{class:"muted"},reviewed.context):null,
+      h("h2",{},NotebookMath.brief(h,reviewed.title)),h("p",{},NotebookMath.inline(h,reviewed.excerpt)),
+      reviewed.context?h("p",{class:"muted"},NotebookMath.inline(h,reviewed.context)):null,
       row(status(reviewed.reason,"good"),status(reviewed.provenance)),
       mono(reviewed.revision),
       row(button("Open public revision",()=>community("open",{revision:reviewed.revision}),"primary"),
@@ -146,7 +146,7 @@ Studio.register("community", async function render(ui) {
         button("Dismiss",()=>act("dismiss",{revision:v.revision}),"quiet"));
       const item=h("article",{class:"brief-entry"},
         row(status(v.kind,key==="challenge"?"warn":"good"),h("span",{class:"small"},v.topic)),
-        h("strong",{},v.title),h("p",{},v.excerpt),h("span",{class:"small muted"},v.reason),controls);
+        h("strong",{},NotebookMath.brief(h,v.title)),h("p",{},NotebookMath.inline(h,v.excerpt)),h("span",{class:"small muted"},v.reason),controls);
       list.append(item);
     }
     root.append(list);

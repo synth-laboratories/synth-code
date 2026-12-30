@@ -29,6 +29,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import suppress
 from dataclasses import dataclass
@@ -176,6 +177,20 @@ def _output_bytes(output: Path) -> int:
     return total
 
 
+def _write_json_atomic(path: Path, payload: object) -> None:
+    descriptor, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
 def _prepare(root: Path, job: dict, glyph: Path, run: UUID, secrets: list[str]) -> Outcome | None:
     """Build the launch's package environment; the failed Outcome when the build failed."""
     spec = job["env"]
@@ -190,7 +205,7 @@ def _prepare(root: Path, job: dict, glyph: Path, run: UUID, secrets: list[str]) 
     except EnvInstallFailed as error:
         detail = error.detail or error.cause
         return Outcome(Ending.ENV_INSTALL_FAILED, None, f"{error.cause}: {detail}" if error.detail else detail)
-    (root / "env.json").write_text(json.dumps({"key": env.key, "built": built}), encoding="utf-8")
+    _write_json_atomic(root / "env.json", {"key": env.key, "built": built})
     return None
 
 
@@ -262,7 +277,7 @@ def supervise(root: Path, received: dict[str, str]) -> Outcome:
         outcome = Outcome(ending, status, detail)
     written = close_run(glyph, run, outcome)
     receipt = {"ending": outcome.ending.value, "status": outcome.status, "closed": written}
-    (root / "exit.json").write_text(json.dumps(receipt), encoding="utf-8")
+    _write_json_atomic(root / "exit.json", receipt)
     return outcome
 
 

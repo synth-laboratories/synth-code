@@ -20,7 +20,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .credential_files import CredentialHomes, process_homes, project_credential
 from .limits import LIMITS
+from .off_limits import OffLimits, OffLimitsUnreadable
+from .private_notes import is_store
 from .redact import redact
 
 __all__ = [
@@ -43,6 +46,7 @@ __all__ = [
     "ScopedRootReader",
     "ScopedTextMatch",
     "ScopedTextSearchResult",
+    "SensitiveFileError",
     "SizeLimitExceededError",
     "SymlinkRefusedError",
     "UndeclaredToolError",
@@ -141,6 +145,12 @@ class SymlinkRefusedError(ScopedReadError):
     """Raised when any component along the resolved path chain is a symbolic link."""
 
     code: str = "symlink_refused"
+
+
+class SensitiveFileError(ScopedReadError):
+    """Raised for a sign-in or key file, and for anything in a notebook's own store."""
+
+    code: str = "sensitive_file"
 
 
 class RevisionChangedError(ScopedReadError):
@@ -586,6 +596,10 @@ def _open_directory_chain(
     relative_path: str,
 ) -> int:
     """Open root and walk ``components`` as directories using O_NOFOLLOW + lstat."""
+    folder = root.canonical_path.joinpath(*components)
+    if (why := _off_limits(root, relative_path).why(folder)) is not None:
+        raise SensitiveFileError(f"{relative_path!r} is {why}; agents do not read it",
+                                 root_id=root.root_id, relative_path=relative_path)
     try:
         orig_stat = os.lstat(root.original_path)
     except OSError as exc:
@@ -673,12 +687,32 @@ def _open_directory_chain(
     return cur_fd
 
 
+def _off_limits(root: _RegisteredRoot, relative_path: str) -> OffLimits:
+    try:
+        return OffLimits.here(root.canonical_path)
+    except OffLimitsUnreadable as error:
+        raise SensitiveFileError(str(error), root_id=root.root_id, relative_path=relative_path) from error
+
+
+def _sensitive(root: _RegisteredRoot, relative_path: str, homes: CredentialHomes, closed: OffLimits) -> str | None:
+    """What makes RELATIVE_PATH closed to agents, or None. The root is part of the name: it may be ``~/.ssh``."""
+    if any(map(is_store, (*root.canonical_path.parts, *relative_path.split("/")))):
+        return "a notebook's private store"
+    if (why := closed.why(root.canonical_path / relative_path)) is not None:
+        return why
+    kind = project_credential(root.canonical_path, relative_path, homes)
+    return None if kind is None else f"a credential file ({kind.value})"
+
+
 def _open_regular_file_nofollow(
     root: _RegisteredRoot,
     components: tuple[str, ...],
     *,
     relative_path: str,
 ) -> tuple[int, os.stat_result]:
+    if (reason := _sensitive(root, relative_path, process_homes(), _off_limits(root, relative_path))) is not None:
+        raise SensitiveFileError(f"{relative_path!r} is {reason}; agents do not read it", root_id=root.root_id,
+                                 relative_path=relative_path)
     parent_components = components[:-1]
     leaf = components[-1]
 
@@ -1227,17 +1261,44 @@ def _parse_png_descriptor(
     if can_decode_pixels and expected_raw_len <= _MAX_PNG_DECOMPRESSED_BYTES:
         decompressor = zlib.decompressobj()
         try:
-            raw_pixels = decompressor.decompress(
-                b"".join(idat_parts), expected_raw_len + 1
-            )
-            if not decompressor.eof:
-                raw_pixels += decompressor.flush()
+            compressed = b"".join(idat_parts)
+            limit = expected_raw_len + 1
+            decompressed_chunks: list[bytes] = []
+            total_decompressed = 0
+            pending = compressed
+            while pending:
+                remaining = limit - total_decompressed
+                if remaining <= 0:
+                    break
+                piece = decompressor.decompress(pending, remaining)
+                if piece:
+                    decompressed_chunks.append(piece)
+                    total_decompressed += len(piece)
+                if decompressor.eof:
+                    break
+                tail = decompressor.unconsumed_tail
+                if not tail or (not piece and tail == pending):
+                    break
+                pending = tail
         except zlib.error as exc:
             raise InvalidImageError(
                 f"corrupted PNG zlib stream: {exc}",
                 root_id=root_id,
                 relative_path=relative_path,
             ) from exc
+        if total_decompressed > expected_raw_len or decompressor.unconsumed_tail:
+            raise InvalidImageError(
+                "decoded PNG pixel buffer length does not match IHDR dimensions",
+                root_id=root_id,
+                relative_path=relative_path,
+            )
+        if not decompressor.eof:
+            raise InvalidImageError(
+                "incomplete or truncated PNG zlib stream",
+                root_id=root_id,
+                relative_path=relative_path,
+            )
+        raw_pixels = b"".join(decompressed_chunks)
         if len(raw_pixels) != expected_raw_len:
             raise InvalidImageError(
                 "decoded PNG pixel buffer length does not match IHDR dimensions",
@@ -1776,6 +1837,7 @@ class ScopedRootReader:
         components, rel_posix = _parse_relative_components(
             relative_path, root_id=root_id, allow_root_dir=True
         )
+        homes, off_limits = process_homes(), _off_limits(root, rel_posix)
         needle = query if case_sensitive else query.lower()
         query_redacted, _ = redact(query)
 
@@ -1854,6 +1916,8 @@ class ScopedRootReader:
                 if stat.S_ISLNK(entry_stat.st_mode):
                     continue
                 child_rel = name if cur_rel == "." else f"{cur_rel}/{name}"
+                if _sensitive(root, child_rel, homes, off_limits) is not None:
+                    continue
                 if stat.S_ISDIR(entry_stat.st_mode):
                     try:
                         child_fd = os.open(name, dir_flags, dir_fd=dir_fd)

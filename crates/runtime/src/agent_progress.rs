@@ -17,6 +17,8 @@ pub(crate) struct AgentProgress {
     /// `turn.finished` usage. `None` means the provider reported none; it is never zero.
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    /// Calls sent again after a lost answer, which no token count includes.
+    repeated_calls: Option<u32>,
     handoff: Option<Handoff>,
     /// The running turn fell silent and has given no sign since. Read by `state_view::agent_snapshot`.
     pub(crate) stall: Option<OpenStall>,
@@ -35,7 +37,7 @@ pub(crate) fn read(db: &Connection, run: &str, cursor: u64, role: &str, turn: &s
         .prepare_cached(
             "SELECT clock.at,json_extract(e.payload,'$.usage.input_tokens'),
                     json_extract(e.payload,'$.usage.output_tokens'),
-                    json_extract(e.payload,'$.outcome')
+                    json_extract(e.payload,'$.outcome'),json_extract(e.payload,'$.repeated_calls')
              FROM fact_metadata f JOIN events e USING(run,seq)
              LEFT JOIN event_time clock USING(run,seq)
              WHERE f.run=?1 AND f.turn=?2 AND f.seq<=?3 AND e.kind='turn.finished'
@@ -48,6 +50,7 @@ pub(crate) fn read(db: &Connection, run: &str, cursor: u64, role: &str, turn: &s
                 outcome: outcome.and_then(|recorded| serde_json::from_str(&recorded).ok()),
                 input_tokens: row.get(1)?,
                 output_tokens: row.get(2)?,
+                repeated_calls: row.get(4)?,
                 handoff: None,
                 stall: None,
             })
@@ -85,7 +88,7 @@ mod tests {
              CREATE TABLE fact_metadata(run TEXT,seq INTEGER,turn TEXT);
              CREATE TABLE inbox(run TEXT,seq INTEGER,recipient TEXT,message TEXT,consumed INTEGER);
              INSERT INTO events VALUES
-               ('r',4,'turn.finished','{"usage":{"input_tokens":1200,"output_tokens":80}}'),
+               ('r',4,'turn.finished','{"usage":{"input_tokens":1200,"output_tokens":80},"repeated_calls":2}'),
                ('r',5,'agent.message','{"from":"scout","to":"core","summary":"private"}'),
                ('r',6,'agent.message','{"from":"other","to":"core","summary":"private"}'),
                ('r',8,'turn.finished','{"outcome":{"kind":"failed"}}');
@@ -99,6 +102,7 @@ mod tests {
             outcome: None,
             input_tokens: Some(1200),
             output_tokens: Some(80),
+            repeated_calls: Some(2),
             handoff,
             stall: None,
         };

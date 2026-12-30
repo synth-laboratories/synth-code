@@ -8,12 +8,14 @@ entries left out and points at `synth-code memory list`; nothing is cut silently
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..limits import LIMITS
-from .errors import MemoryStage
-from .git_repo import CommitId, MemoryRepo
 from .paths import CHECKED_IN_STORE, PROJECTS_DIR, MemoryHome, Scope, StoreName
-from .store import ResolvedEntry, open_store
+
+if TYPE_CHECKING:
+    from .git_repo import CommitId
+    from .store import ResolvedEntry
 
 __all__ = ["INDEX_FILE", "INDEX_OWNER", "render_index", "store_names", "write_index"]
 
@@ -77,6 +79,8 @@ def _size(text: str) -> int:
 
 
 def render_index(home: MemoryHome, *, shared: bool = False) -> str:
+    from .store import open_store
+
     rows = [
         row
         for store in store_names(home)
@@ -94,6 +98,10 @@ def render_index(home: MemoryHome, *, shared: bool = False) -> str:
 
 def write_index(home: MemoryHome) -> CommitId | None:
     """Regenerate and commit `MEMORY.md`; None when the home has no memory yet."""
+    from .errors import MemoryStage
+    from .git_repo import MemoryRepo
+    from .store import _atomic_write_text
+
     repo = MemoryRepo(home.root)
     if not home.root.is_dir():
         return None
@@ -102,7 +110,7 @@ def write_index(home: MemoryHome) -> CommitId | None:
     with repo.locked():
         text = render_index(MemoryHome(home.root), shared=True)
         path = home.root / INDEX_FILE
-        path.write_text(text, encoding="utf-8")
+        _atomic_write_text(path, text)
         return repo.commit((path,), f"index: regenerate ({MemoryStage.INDEX})")
 
 

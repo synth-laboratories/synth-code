@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ..plugin_runtime.permissions import redact_detail
@@ -14,10 +15,14 @@ from .extensions import SubagentProjector
 from .protocol import AcpErrorCode, AcpMethod, AcpProtocolError, StopReason
 from .runtime import NotificationEmitter
 
+if TYPE_CHECKING:
+    from ..mcp_host.registry import Home as McpHome
+
 __all__ = [
     "derive_operation_id",
     "emit_live_frame",
     "extract_prompt_text",
+    "forward_mcp_servers",
     "ignored_mcp_servers",
     "outcome_stop_reason",
     "phase_to_stop_reason",
@@ -81,8 +86,230 @@ def extract_prompt_text(raw_prompt: object) -> str:
     return combined
 
 
+_MCP_SERVER_NAME_RE = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+_MCP_FORBIDDEN_HEADER_NAMES = frozenset({"authorization", "proxy-authorization", "cookie", "x-api-key"})
+_MCP_SAFE_HTTP_TRANSPORTS = frozenset({"streamable_http", "http"})
+_MCP_UNSAFE_TRANSPORTS = frozenset({"sse", "http+sse", "http_sse", "websocket", "ws", "wss"})
+
+
+def _validate_mcp_server_name(raw: object) -> str:
+    if not isinstance(raw, str) or not (1 <= len(raw) <= 64):
+        raise AcpProtocolError(AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", "mcpServer name must be 1..64 chars")
+    if not (raw[0].isascii() and (raw[0].islower() or raw[0].isdigit())) or any(ch not in _MCP_SERVER_NAME_RE for ch in raw):
+        raise AcpProtocolError(
+            AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", f"mcpServer name {raw!r} contains invalid characters"
+        )
+    return raw
+
+
+def _validate_mcp_http_url(raw: object, name: str) -> str:
+    if not isinstance(raw, str) or not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise AcpProtocolError(AcpErrorCode.INVALID_PARAMS, "unsafe_mcp_server_url", f"mcpServer {name!r} has invalid url")
+    try:
+        parsed = urlsplit(raw)
+        _ = parsed.port
+    except ValueError as exc:
+        raise AcpProtocolError(
+            AcpErrorCode.INVALID_PARAMS, "unsafe_mcp_server_url", f"mcpServer {name!r} has invalid url"
+        ) from exc
+    if parsed.query or parsed.fragment or any(ch.isspace() for ch in raw):
+        raise AcpProtocolError(
+            AcpErrorCode.INVALID_PARAMS, "unsafe_mcp_server_url", f"mcpServer {name!r} requires a plain endpoint"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise AcpProtocolError(
+            AcpErrorCode.INVALID_PARAMS, "unsafe_mcp_server_url", f"mcpServer {name!r} url must not embed credentials"
+        )
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host:
+        return raw
+    if parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return raw
+    raise AcpProtocolError(
+        AcpErrorCode.INVALID_PARAMS,
+        "unsafe_mcp_server_url",
+        f"mcpServer {name!r} url must use https or loopback http",
+    )
+
+
+def forward_mcp_servers(
+    params: Mapping[str, Any],
+    *,
+    mcp_home: McpHome | None = None,
+    allowed_identities: frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Validate and forward ACP `mcpServers` cleanly, refusing unsafe transports or denied identities fail-closed."""
+    from ..mcp_host import policy as mcp_admin_policy
+    from ..mcp_host.auth import validate_account_label
+    from ..mcp_host.refusal import McpRefusal
+    from ..mcp_host.registry import ServerDef as McpServerDef
+    from ..mcp_host.stdio_sandbox import validate_argv, validate_env_map
+
+    servers = params.get("mcpServers", [])
+    if not isinstance(servers, list):
+        raise AcpProtocolError(
+            AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", "mcpServers must be a list of server descriptors"
+        )
+    forwarded: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for raw in servers:
+        if not isinstance(raw, Mapping):
+            raise AcpProtocolError(
+                AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", "each mcpServers entry must be an object"
+            )
+        name = _validate_mcp_server_name(raw.get("name"))
+        if name in seen_names:
+            raise AcpProtocolError(
+                AcpErrorCode.INVALID_PARAMS, "duplicate_mcp_server", f"duplicate mcpServer name {name!r}"
+            )
+        seen_names.add(name)
+        raw_transport = raw.get("type") or raw.get("transport")
+        if raw_transport is None:
+            raw_transport = "streamable_http" if "url" in raw else ("stdio" if "command" in raw or "argv" in raw else "")
+        if not isinstance(raw_transport, str) or not raw_transport.strip():
+            raise AcpProtocolError(
+                AcpErrorCode.INVALID_PARAMS, "unsafe_mcp_server_transport", f"mcpServer {name!r} missing transport"
+            )
+        transport = raw_transport.strip().lower()
+        if transport in _MCP_UNSAFE_TRANSPORTS:
+            raise AcpProtocolError(
+                AcpErrorCode.INVALID_PARAMS,
+                "unsafe_mcp_server_transport",
+                f"mcpServer {name!r} uses deprecated/unsafe transport {transport!r}; use streamable_http or stdio",
+            )
+        raw_headers = raw.get("headers")
+        if raw_headers is not None:
+            if not isinstance(raw_headers, (list, Mapping)):
+                raise AcpProtocolError(
+                    AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", f"mcpServer {name!r} headers must be list or object"
+                )
+            header_names = (
+                [str(k).lower() for k in raw_headers]
+                if isinstance(raw_headers, Mapping)
+                else [str(item.get("name", "")).lower() for item in raw_headers if isinstance(item, Mapping)]
+            )
+            for hname in header_names:
+                if hname in _MCP_FORBIDDEN_HEADER_NAMES:
+                    raise AcpProtocolError(
+                        AcpErrorCode.INVALID_PARAMS,
+                        "inline_secret_refused",
+                        f"mcpServer {name!r} must not pass inline auth header {hname!r}; use OAuth/account binding",
+                    )
+        account = raw.get("account")
+        if account is not None:
+            try:
+                account = validate_account_label(account)
+            except McpRefusal as exc:
+                raise AcpProtocolError(AcpErrorCode.INVALID_PARAMS, "invalid_mcp_account", exc.cause) from exc
+        if transport in _MCP_SAFE_HTTP_TRANSPORTS:
+            url = _validate_mcp_http_url(raw.get("url"), name)
+            auth = raw.get("auth", "oauth")
+            if auth not in ("oauth", "none"):
+                raise AcpProtocolError(
+                    AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", f"mcpServer {name!r} auth must be 'oauth' or 'none'"
+                )
+            server_def = McpServerDef(id=name, url=url, transport="streamable_http", auth=auth, account=account)
+            descriptor: dict[str, Any] = {
+                "name": name,
+                "transport": "streamable_http",
+                "identity": server_def.identity,
+                "url": url,
+                "auth": auth,
+            }
+            if account is not None:
+                descriptor["account"] = account
+        elif transport == "stdio":
+            raw_argv = raw.get("argv")
+            if raw_argv is None:
+                cmd = raw.get("command")
+                args = raw.get("args", [])
+                if not isinstance(cmd, str) or not isinstance(args, list):
+                    raise AcpProtocolError(
+                        AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", f"stdio mcpServer {name!r} requires command/args or argv"
+                    )
+                raw_argv = [cmd, *args]
+            if not isinstance(raw_argv, list):
+                raise AcpProtocolError(
+                    AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", f"stdio mcpServer {name!r} argv must be a list"
+                )
+            raw_env = raw.get("env", [])
+            if isinstance(raw_env, Mapping):
+                env_names: list[str] = []
+                for k, v in raw_env.items():
+                    if not isinstance(k, str) or not isinstance(v, str) or not v.startswith("secret://"):
+                        raise AcpProtocolError(
+                            AcpErrorCode.INVALID_PARAMS,
+                            "inline_secret_refused",
+                            f"stdio mcpServer {name!r} env values must be secret://<ns>/<name> references or env var names",
+                        )
+                    env_names.append(k)
+            elif isinstance(raw_env, list):
+                env_names = []
+                for item in raw_env:
+                    if isinstance(item, str):
+                        env_names.append(item)
+                    elif isinstance(item, Mapping) and isinstance(item.get("name"), str):
+                        val = item.get("value")
+                        if val is not None and (not isinstance(val, str) or not val.startswith("secret://")):
+                            raise AcpProtocolError(
+                                AcpErrorCode.INVALID_PARAMS,
+                                "inline_secret_refused",
+                                f"stdio mcpServer {name!r} env values must be secret://<ns>/<name> references",
+                            )
+                        env_names.append(item["name"])
+                    else:
+                        raise AcpProtocolError(
+                            AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", f"invalid env entry in mcpServer {name!r}"
+                        )
+            else:
+                raise AcpProtocolError(
+                    AcpErrorCode.INVALID_PARAMS, "invalid_mcp_servers", f"stdio mcpServer {name!r} env must be list or object"
+                )
+            try:
+                argv = validate_argv(tuple(raw_argv))
+                env_map = validate_env_map(tuple(env_names))
+            except McpRefusal as exc:
+                raise AcpProtocolError(AcpErrorCode.INVALID_PARAMS, "unsafe_mcp_server_stdio", exc.cause) from exc
+            if raw.get("sandbox") is False:
+                raise AcpProtocolError(
+                    AcpErrorCode.PERMISSION_DENIED,
+                    "unsafe_mcp_server_sandbox",
+                    f"stdio mcpServer {name!r} cannot disable sandbox over ACP",
+                )
+            server_def = McpServerDef(
+                id=name, transport="stdio", argv=argv, env_map=env_map, sandbox=True, auth="none"
+            )
+            descriptor = {
+                "name": name,
+                "transport": "stdio",
+                "identity": server_def.identity,
+                "argv": list(argv),
+                "env_map": list(env_map),
+                "sandbox": True,
+            }
+        else:
+            raise AcpProtocolError(
+                AcpErrorCode.INVALID_PARAMS,
+                "unsafe_mcp_server_transport",
+                f"mcpServer {name!r} has unsupported transport {transport!r}",
+            )
+        if mcp_home is not None:
+            try:
+                mcp_admin_policy.check(mcp_home, server_def)
+            except McpRefusal as exc:
+                raise AcpProtocolError(AcpErrorCode.PERMISSION_DENIED, "mcp_server_denied", exc.cause) from exc
+        if allowed_identities is not None and server_def.identity not in allowed_identities:
+            raise AcpProtocolError(
+                AcpErrorCode.PERMISSION_DENIED,
+                "mcp_server_unapproved",
+                f"mcpServer {name!r} identity is not approved",
+            )
+        forwarded.append(descriptor)
+    return forwarded
+
+
 def ignored_mcp_servers(params: Mapping[str, Any]) -> list[str]:
-    """The MCP servers the host asked for. Synth Code runs only those in its own configuration."""
+    """List names only for a bridge without a configured server policy."""
     servers = params.get("mcpServers", [])
     if not isinstance(servers, list) or not all(
         isinstance(server, Mapping) and isinstance(server.get("name"), str) for server in servers

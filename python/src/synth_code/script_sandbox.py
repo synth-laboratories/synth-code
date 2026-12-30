@@ -32,9 +32,19 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from . import bubblewrap
+from . import (
+    bubblewrap,
+    bubblewrap_filter,
+    command_reach,
+    off_limits,
+    private_notes,
+    project_git,
+    project_rules,
+)
 from .bubblewrap import SandboxRefused, SandboxUnavailable
 from .credential_files import (
     CredentialHomes,
@@ -46,9 +56,26 @@ from .credential_files import (
     seatbelt_rename_rules,
 )
 from .credential_links import with_links
+from .extra_folder import ExtraFolder
+from .known_notebooks import NotebookPlaces, known_stores, notebook_places, owner_folders
 from .limits import LIMITS
+from .off_limits import OffLimits, OffLimitsUnreadable
 from .plugin_envs import plugin_envs_root
 from .seatbelt import CONFINED_PROGRAM, HOMEBREW_LIBRARIES, OWN_SIGNALS, OWN_TERMINALS
+
+if TYPE_CHECKING:
+    from types import ModuleType
+
+    from .egress_door import Door
+
+
+def _notebook_grants() -> ModuleType | None:
+    package = __package__ or "synth_code"
+    if find_spec(f"{package}.notebook_grants") is None:
+        return None
+    from . import notebook_grants
+
+    return notebook_grants
 
 __all__ = (
     "Builder",
@@ -74,8 +101,10 @@ __all__ = (
     "interpreter",
     "package_env",
     "prepare_command_writes",
+    "reach_mounts",
     "requirement_refusal",
     "runtime_state",
+    "shown_folders",
 )
 
 _MAC_PROFILE = """(version 1)
@@ -127,7 +156,7 @@ _MACTEX_BIN = "/Library/TeX/texbin"
 
 # SYN-6712 `command_run`: an owner-approved shell command reads anything except the user's
 # credential locations, writes only the card's paths and its private temp directory, may exec
-# binaries anywhere, and has no network unless the card says `on`.
+# binaries anywhere, and has no network unless the card says `on`, or `listed` for the listed sites.
 _COMMAND_MAC_PROFILE = CONFINED_PROGRAM + """(allow mach-lookup
   (global-name "com.apple.CoreServices.coreservicesd") (global-name "com.apple.coreservices.launchservicesd"))
 """
@@ -136,6 +165,11 @@ _COMMAND_MAC_NETWORK = """(allow network-outbound (remote ip) (literal "/private
 (allow system-socket)
 (allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.SystemConfiguration.configd")
   (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent"))
+"""
+# Only the proxy of this command (`egress_door`): no name resolution and no other port. The system's certificate
+# service stays closed, because it fetches addresses that a certificate names, and so would be a second way out.
+_COMMAND_MAC_WAY_OUT = """(allow network-outbound (remote ip "localhost:{port}"))
+(allow system-socket)
 """
 # What a command may read of its own workspace's state: the outputs of its jobs.
 _JOB_OUTPUTS = "research-effects"
@@ -419,7 +453,10 @@ def command(confinement: Confinement, python: Path) -> list[str]:
         argv = [bubblewrap.require(), "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
         if confinement.network:
             argv.extend(("--share-net", "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
-                         "--ro-bind-try", "/etc/ssl", "/etc/ssl", "--ro-bind-try", "/etc/hosts", "/etc/hosts"))
+                         "--ro-bind-try", "/etc/ssl", "/etc/ssl", "--ro-bind-try", "/etc/hosts", "/etc/hosts",
+                         "--ro-bind-try", "/etc/pki/tls", "/etc/pki/tls",
+                         "--ro-bind-try", "/etc/pki/ca-trust", "/etc/pki/ca-trust",
+                         "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates"))
         argv.extend(("--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"))
         system = ("/usr", "/bin", "/lib", "/lib64")
         for path in system:
@@ -428,11 +465,14 @@ def command(confinement: Confinement, python: Path) -> list[str]:
         for root in dict.fromkeys((prefix, venv, *code, env)):
             if not any(root.is_relative_to(path) for path in system):
                 argv.extend(("--ro-bind", str(root), str(root)))
+        for target in command_reach.linked_prefixes(interpreter):
+            if target.is_dir() and not any(target.is_relative_to(path) for path in system):
+                argv.extend(("--ro-bind", str(target.resolve()), str(target)))
         argv.extend(("--ro-bind", str(confinement.snapshot), str(confinement.snapshot),
                      "--bind", str(confinement.glyph), str(confinement.glyph),
                      "--bind", str(confinement.output), str(confinement.output),
                      "--chdir", str(confinement.snapshot)))
-        return [*argv, "--", *entrypoint]
+        return bubblewrap_filter.closed([*argv, "--", *entrypoint])
     raise SandboxRefused(SandboxUnavailable.PLATFORM)
 
 
@@ -441,8 +481,16 @@ class CommandPathCode(StrEnum):
     ESCAPES_WORKSPACE = "command_path_escapes_workspace"
     CWD_MISSING = "command_cwd_missing"
     WRITE_UNAVAILABLE = "command_write_path_unavailable"
+    # The person's extra folder was taken back or exchanged, or the path in it holds a credential.
+    FOLDER_UNAVAILABLE = "command_folder_unavailable"
     # CODEX_HOME or a similar variable names the home folder or one above it.
     CREDENTIAL_HOME_TOO_WIDE = "command_credential_home_too_wide"
+    # The project, the folder it starts in, a write or a shown read touches a folder the person closed.
+    OFF_LIMITS = "command_off_limits"
+    OFF_LIMITS_UNREADABLE = "command_off_limits_list_unreadable"
+    # The person's rule for the project gives no command the network, or the rules say nothing.
+    NETWORK_CLOSED = "command_network_closed"
+    RULES_UNREADABLE = "command_project_rules_unreadable"
 
 
 class CommandPathRefused(ValueError):
@@ -456,7 +504,10 @@ class CommandPathRefused(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Surface:
-    """What one approved panel program shares with its panel: a socket and a frame file, or one local port."""
+    """What one approved panel program shares with its panel: a socket and a frame file, or one local port.
+
+    On a Mac the program connects to SOCKET. On Linux the supervisor does, and hands it the connection.
+    """
 
     socket: Path | None = None
     frame: Path | None = None
@@ -476,52 +527,144 @@ class CommandConfinement:
     credentials: CredentialHomes
     private: tuple[Path, ...]
     outputs: Path | None
+    notebooks: NotebookPlaces
     surface: Surface = Surface()
+    grant_roots: tuple[Path, ...] = ()
+    extra: ExtraFolder | None = None
+    # Set for a command of a turn a Manager message started, and when the person closed what lies outside
+    # the project (``command_reach``). The note tells the program which of the two it is.
+    project_only: bool = False
+    note: str = command_reach.NOTE
+    # The project's own git folders outside it, to read, when the person closed what lies outside.
+    git: tuple[Path, ...] = ()
+    off_limits: OffLimits = off_limits.NONE
+    # The parts of off-limits folders that the person allowed this one command to read.
+    off_limits_reads: tuple[Path, ...] = ()
+    # The proxy of a command that reaches listed sites only; NETWORK is False then.
+    way_out: Door | None = None
 
 
 def command_path(workspace: Path, relative: str) -> Path:
-    """The real path of a workspace-relative card path; refuses any symlink that leaves the workspace.
+    """The real path of a workspace-relative card path; refuses any symlink that leaves the workspace
+    unless it traverses a single owner-approved Read + Write grant under ``links/<alias>``.
 
     Missing tails are allowed (``mkdir -p out`` creates ``out``): the deepest existing ancestor is
-    resolved and must sit inside the real workspace, and the missing parts are appended lexically.
+    resolved and must sit inside the active boundary (the real workspace, or the verified ``rw``
+    grant root after crossing ``links/<alias>``), and the missing parts are appended lexically.
     """
     real = workspace.resolve(strict=True)
+    if relative.startswith("/") or "\\" in relative or "\x00" in relative:
+        raise CommandPathRefused(CommandPathCode.INVALID, relative)
     parts = [part for part in relative.split("/") if part]
     if not parts or any(part in (".", "..") for part in parts):
         raise CommandPathRefused(CommandPathCode.INVALID, relative)
+    boundary = real
     current = real
+    used_grant = False
+    rw_grants: dict[str, Path] | None = None
     for index, part in enumerate(parts):
         candidate = current / part
         if not os.path.lexists(candidate):
             return current.joinpath(*parts[index:])
         try:
-            current = candidate.resolve(strict=True)
+            resolved = candidate.resolve(strict=True)
         except (OSError, RuntimeError) as error:
             raise CommandPathRefused(CommandPathCode.INVALID, relative) from error
-        if not current.is_relative_to(real):
+        if not resolved.is_relative_to(boundary):
+            grants_mod = _notebook_grants()
+            if (
+                grants_mod is not None
+                and not used_grant
+                and index == 1
+                and parts[0] == grants_mod.LINKS_DIRNAME
+                and current == real / grants_mod.LINKS_DIRNAME
+                and candidate.is_symlink()
+            ):
+                if rw_grants is None:
+                    rw_grants = grants_mod.writable_grant_map(real)
+                granted_root = rw_grants.get(part)
+                if granted_root is not None and resolved == granted_root:
+                    boundary = granted_root
+                    used_grant = True
+                    current = resolved
+                    continue
             raise CommandPathRefused(CommandPathCode.ESCAPES_WORKSPACE, relative)
+        current = resolved
     return current
 
 
+def _card_path(workspace: Path, extra: ExtraFolder | None, path: str, credentials: CredentialHomes) -> Path:
+    """The real path of a card path in the workspace, or, when it is absolute, in the person's extra folder."""
+    if not path.startswith("/"):
+        return command_path(workspace, path)
+    if extra is None or not extra.unchanged() or (rest := extra.below(path)) is None:
+        raise CommandPathRefused(CommandPathCode.FOLDER_UNAVAILABLE, path)
+    found = command_path(extra.path, rest) if rest else extra.path
+    if credential_file(str(found), credentials):
+        raise CommandPathRefused(CommandPathCode.FOLDER_UNAVAILABLE, path)
+    return found
+
+
 def command_confinement(workspace: Path, cwd: str, writes: list[str], tmp: Path, home: Path, network: bool, *,
-                        environ: Mapping[str, str] | None = None, state: Path | None = None) -> CommandConfinement:
+                        environ: Mapping[str, str] | None = None, state: Path | None = None,
+                        extra: ExtraFolder | None = None, project_only: bool = False,
+                        off_limits_reads: Sequence[str] = ()) -> CommandConfinement:
     """Resolve a card's cwd and writes. ENVIRON says where credentials were moved to (default: this
-    process's), STATE is the runtime state of the workspace. Raises CommandPathRefused.
+    process's), STATE is the runtime state of the workspace, EXTRA the one folder outside the
+    workspace that the person gave this run. OFF_LIMITS_READS are the parts of off-limits folders that
+    the person allowed on this card. Raises CommandPathRefused.
     """
     variables = os.environ if environ is None else environ
     real = workspace.resolve(strict=True)
-    directory = real if cwd in ("", ".") else command_path(real, cwd)
-    if not directory.is_dir():
-        raise CommandPathRefused(CommandPathCode.CWD_MISSING, cwd)
     owner = home.resolve()
     credentials = credential_homes(owner, variables)
+    try:
+        rules = project_rules.rules_of(real, owner, variables)
+    except project_rules.RulesUnreadable as error:
+        raise CommandPathRefused(CommandPathCode.RULES_UNREADABLE, ".") from error
+    if network and rules.network is project_rules.Network.NONE:
+        raise CommandPathRefused(CommandPathCode.NETWORK_CLOSED, ".")
+    if rules.project_only:
+        extra = None  # It lies outside the project.
+    directory = real if cwd in ("", ".") else _card_path(real, extra, cwd, credentials)
+    if not directory.is_dir():
+        raise CommandPathRefused(CommandPathCode.CWD_MISSING, cwd)
     for place, _ in credentials.directories:
         if owner.is_relative_to(place):
             raise CommandPathRefused(CommandPathCode.CREDENTIAL_HOME_TOO_WIDE, str(place))
-    return CommandConfinement(real, directory, tuple(command_path(real, path) for path in writes),
+    grants_mod = _notebook_grants()
+    grant_roots = () if (rules.project_only or grants_mod is None) else tuple(grants_mod.writable_grant_roots(real))
+    targets = tuple(_card_path(real, extra, path, credentials) for path in writes)
+    closed, opened = _off_limits(real, owner, variables, (real, directory, *targets), off_limits_reads,
+                                 within=real if rules.project_only else None)
+    return CommandConfinement(real, directory, targets,
                               tmp.resolve(strict=True), owner, network, credentials,
                               _private_state(owner, variables, state),
-                              None if state is None else state.resolve() / _JOB_OUTPUTS)
+                              None if state is None else state.resolve() / _JOB_OUTPUTS,
+                              notebook_places(owner, variables), grant_roots=grant_roots, extra=extra,
+                              project_only=project_only or rules.project_only,
+                              note=command_reach.OWNER_NOTE if rules.project_only else command_reach.NOTE,
+                              git=project_git.outside_folders(real) if rules.project_only else (),
+                              off_limits=closed, off_limits_reads=opened)
+
+
+def _off_limits(project: Path, home: Path, environ: Mapping[str, str], used: Iterable[Path],
+                reads: Sequence[str], *, within: Path | None) -> tuple[OffLimits, tuple[Path, ...]]:
+    """The person's closed folders, and the READS that the card opens. Refuses a card that USES a closed one.
+    With WITHIN, everything outside that folder is closed as well."""
+    try:
+        closed = OffLimits.of_person(home, environ, project)
+    except OffLimitsUnreadable as error:
+        raise CommandPathRefused(CommandPathCode.OFF_LIMITS_UNREADABLE, ".") from error
+    if (inside := next((path for path in used if closed.holding(path) is not None), None)) is not None:
+        raise CommandPathRefused(CommandPathCode.OFF_LIMITS, str(inside))
+    opened = tuple(Path(path) for path in reads)
+    for path in opened:
+        # The card shows real paths: one that leads elsewhere now is not what the person allowed.
+        if closed.by_label(path) or not path.is_absolute() or path.resolve() != path or not path.exists() or not (
+                closed.holding(path) is not None or (within is not None and not path.is_relative_to(within))):
+            raise CommandPathRefused(CommandPathCode.OFF_LIMITS, str(path))
+    return closed, opened
 
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -563,16 +706,31 @@ def prepare_command_writes(confinement: CommandConfinement, *, bind: bool) -> No
     except OSError as error:
         raise CommandPathRefused(CommandPathCode.WRITE_UNAVAILABLE, ".") from error
     relative = Path(".")
+    extra = confinement.extra
     try:
-        # Reopen the canonical workspace without following symlinks in any component.
-        with _walk_directory(root, confinement.workspace.parts[1:], create=False) as workspace:
-            for path in confinement.writes:
-                relative = path.relative_to(confinement.workspace)
-                if not relative.parts:
-                    raise CommandPathRefused(CommandPathCode.INVALID, str(relative))
-                with _walk_directory(workspace, relative.parts[:-1], create=True) as parent:
-                    if bind:
-                        _prepare_bind_source(parent, relative)
+        places = (confinement.workspace, *(() if extra is None else (extra.path,)), *confinement.grant_roots)
+        handled: set[Path] = set()
+        for place in places:
+            inside = [path for path in confinement.writes if path not in handled and path.is_relative_to(place)]
+            if not inside:
+                continue
+            handled.update(inside)
+            # Reopen the canonical folder without following symlinks in any component.
+            with _walk_directory(root, place.parts[1:], create=False) as opened:
+                if extra is not None and place == extra.path and not extra.is_open_at(opened):
+                    raise CommandPathRefused(CommandPathCode.FOLDER_UNAVAILABLE, str(place))
+                for path in inside:
+                    relative = path.relative_to(place)
+                    if not relative.parts:
+                        if place in confinement.grant_roots:
+                            continue
+                        raise CommandPathRefused(CommandPathCode.INVALID, str(relative))
+                    with _walk_directory(opened, relative.parts[:-1], create=True) as parent:
+                        if bind:
+                            _prepare_bind_source(parent, relative)
+        for path in confinement.writes:
+            if path not in handled:
+                raise CommandPathRefused(CommandPathCode.ESCAPES_WORKSPACE, str(path))
     except OSError as error:
         if error.errno in (errno.ELOOP, errno.ENOTDIR):
             raise CommandPathRefused(CommandPathCode.INVALID, str(relative)) from error
@@ -611,10 +769,14 @@ def _surface_mac(surface: Surface, params: dict[str, Path]) -> str:
 
 def _command_mac(confinement: CommandConfinement, program: list[str]) -> list[str]:
     credentials = with_links(confinement.credentials, confinement.home, confinement.workspace)
+    if confinement.extra is not None:
+        credentials = with_links(credentials, confinement.home, confinement.extra.path)
     params: dict[str, Path] = {"tmp": confinement.tmp}
     params.update({f"w{i}": path for i, path in enumerate(confinement.writes)})
     params.update({f"s{i}": path for i, path in enumerate(confinement.private)})
-    above = dict.fromkeys(path for place in confinement.private for path in place.parents
+    owners = owner_folders(confinement.notebooks, confinement.private, confinement.workspace, confinement.home)
+    params.update({f"n{i}": path for i, path in enumerate(owners)})
+    above = dict.fromkeys(path for place in (*confinement.private, *owners) for path in place.parents
                           if any(path.is_relative_to(write) for write in confinement.writes))
     params.update({f"a{i}": path for i, path in enumerate(above)})
     if confinement.outputs is not None:
@@ -626,11 +788,18 @@ def _command_mac(confinement: CommandConfinement, program: list[str]) -> list[st
     opened = " ".join(f"(subpath {name})" for name in inside)
     named = [name for path, name in names.items() if credential_file(str(path), credentials)]
     surface = _surface_mac(confinement.surface, params)
+    closed, opens = f"{seatbelt_directory_rules(credentials)}(deny file-read* {state})\n", ""
+    if confinement.outputs is not None:
+        opens = '(allow file-read* (subpath (param "outputs")))\n'
+    if confinement.project_only:
+        closed, opens = command_reach.mac_closed(closed), command_reach.mac_opened(opens)
     profile = (_COMMAND_MAC_PROFILE
                + OWN_SIGNALS
-               + seatbelt_directory_rules(credentials)
-               + f"(deny file-read* {state})\n"
-               + ('(allow file-read* (subpath (param "outputs")))\n' if confinement.outputs is not None else "")
+               + (command_reach.mac_rules(confinement.workspace, confinement.home, confinement.outputs, params,
+                                          (*confinement.off_limits_reads, *confinement.git))
+                  if confinement.project_only else "")
+               + closed
+               + opens
                + "".join(f"(allow file-read* (subpath {name}))\n" for name in inside)
                + seatbelt_file_rules(credentials)
                # A credential file is readable only when the card names that file, or the job made it in its temp.
@@ -646,7 +815,10 @@ def _command_mac(confinement: CommandConfinement, program: list[str]) -> list[st
                + '(allow file-write-unlink (subpath (param "tmp")))\n'
                + OWN_TERMINALS
                + (_COMMAND_MAC_NETWORK if confinement.network else "")
-               + surface)
+               + ("" if confinement.way_out is None else _COMMAND_MAC_WAY_OUT.format(port=confinement.way_out.port))
+               + surface
+               + private_notes.seatbelt_rules([f"n{i}" for i in range(len(owners))])
+               + confinement.off_limits.seatbelt_rules(params, writes=confinement.writes, opened=confinement.off_limits_reads))
     defined = [arg for key, value in params.items() for arg in ("-D", f"{key}={value}")]
     return ["/usr/bin/sandbox-exec", *defined, "-p", profile, *program]
 
@@ -655,29 +827,71 @@ def _bind(paths: Iterable[Path]) -> list[str]:
     return [part for path in paths for part in ("--bind", str(path), str(path))]
 
 
-def _command_linux(confinement: CommandConfinement, program: list[str]) -> list[str]:
+def _command_linux(confinement: CommandConfinement, program: list[str], rules: bytes | None = bubblewrap_filter.CLOSED) -> list[str]:
+    """With the filter RULES a command makes no Unix socket, so no socket of the host is closed by name. Closing one by
+    name stops the start when its program removes it meanwhile; only a machine without a filter does that."""
     argv = [bubblewrap.require(), "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
     if confinement.network:
         argv.append("--share-net")
-    argv.extend(command_mounts(confinement))
-    return [*argv, "--chdir", str(confinement.cwd), "--", *program]
+    argv.extend(command_mounts(confinement, program, sockets=bubblewrap.SOCKET_TABLE if rules is None else None))
+    argv.extend(("--chdir", str(confinement.cwd), "--", *program))
+    return bubblewrap_filter.closed(argv, rules)
 
 
-def command_mounts(confinement: CommandConfinement, *, sockets: Path = bubblewrap.SOCKET_TABLE) -> list[str]:
+def shown_folders(confinement: CommandConfinement) -> tuple[Path, ...]:
+    """The folders that the command sees even when they lie in a hidden place, such as a temporary one."""
+    return (confinement.workspace, *(() if confinement.extra is None else (confinement.extra.path,)))
+
+
+def _reach(confinement: CommandConfinement) -> command_reach.LinuxReach | None:
+    if not confinement.project_only:
+        return None
+    return command_reach.linux_reach(confinement.workspace, confinement.home, shown=(*confinement.off_limits_reads, *confinement.git))
+
+
+def reach_mounts(confinement: CommandConfinement) -> list[str]:
+    """The part of :func:`command_mounts` that makes a command see less of a Linux disk."""
+    reach = _reach(confinement) if sys.platform == "linux" else None
+    return [] if reach is None else reach.mounts()
+
+
+def command_mounts(confinement: CommandConfinement, program: Sequence[str] = (), *,
+                   sockets: Path | None = bubblewrap.SOCKET_TABLE) -> list[str]:
     """What an approved command sees on Linux. A later mount covers an earlier one, so the order is the rule:
     the disk, the card's writes, everything closed, then only what a card or the job itself opens again.
+    Notebook stores come last: no card opens one. Raises SandboxRefused and CredentialScanLimit.
     """
-    closed = bubblewrap.hidden(confinement.home, confinement.workspace, confinement.credentials, confinement.writes)
-    argv = [*bubblewrap.host_view((confinement.workspace,), network=confinement.network, table=sockets),
-            *_bind(confinement.writes), *closed.masks()]
-    for place in confinement.private:
+    extra = () if confinement.extra is None else (confinement.extra.path,)
+    opened = confinement.off_limits_reads
+    visible = (*shown_folders(confinement), *confinement.grant_roots)
+    closed = bubblewrap.hidden(
+        confinement.home, confinement.workspace, confinement.credentials, confinement.writes, *extra,
+        *(path for path in opened if path.is_dir()))
+    private = confinement.private
+    grant_stores = tuple(
+        store for grant in confinement.grant_roots
+        for name in private_notes.STORES
+        if (store := grant / name).is_dir() and not store.is_symlink()
+    )
+    stores = list(dict.fromkeys((*closed.stores, *grant_stores, *known_stores(
+        confinement.notebooks, private, confinement.workspace, confinement.cwd, confinement.home, program))))
+    if (reach := _reach(confinement)) is not None:
+        closed, private, stores = closed.only(reach.leaves), tuple(filter(reach.leaves, private)), list(
+            filter(reach.leaves, stores))
+    there = confinement.off_limits.leaves(opened)
+    closed, stores = closed.only(there), list(filter(there, stores))
+    if len(stores) + len(closed.files) + len(closed.directories) > LIMITS.command_credential_hidden_max:
+        raise bubblewrap.CredentialScanLimit
+    argv = [*bubblewrap.host_view(visible, network=confinement.network, table=sockets, reach=[] if reach is None else reach.mounts()),
+            *_bind(confinement.writes), *confinement.off_limits.bubblewrap_masks(opened), *closed.masks()]
+    for place in private:
         if place.is_dir():
             argv.extend(("--tmpfs", str(place)))
     if confinement.outputs is not None and confinement.outputs.is_dir():
         argv.extend(("--ro-bind", str(confinement.outputs), str(confinement.outputs)))
-    shared = (path for path in (confinement.surface.socket, confinement.surface.frame) if path is not None)
+    shared = () if confinement.surface.frame is None else (confinement.surface.frame,)
     return [*argv, *_bind((*_opened(confinement), confinement.tmp)), *closed.closed_files(confinement.writes),
-            *_bind(shared)]
+            *_bind(shared), *private_notes.bubblewrap_masks(stores)]
 
 
 def command_run_argv(confinement: CommandConfinement, program: list[str]) -> list[str]:
@@ -686,6 +900,10 @@ def command_run_argv(confinement: CommandConfinement, program: list[str]) -> lis
     On Linux every write path must exist first (bwrap binds existing paths); the launcher creates
     missing ones as directories. On macOS the seatbelt rule covers a path that does not exist yet.
     """
+    if confinement.project_only:
+        program = command_reach.noted(program, confinement.note)
+    if confinement.way_out is not None:
+        program = confinement.way_out.started(program)
     if sys.platform == "darwin":
         return _command_mac(confinement, program)
     if sys.platform == "linux":

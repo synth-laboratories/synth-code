@@ -36,6 +36,8 @@ pub(crate) enum UnreportedReason {
     InvalidFromShoal,
     LegacyReceiptNull,
     IncludedInChatgptSubscription,
+    OnDevice,
+    BilledByProvider,
 }
 
 /// `accounting.py` `AccountingField`: REPORTED carries a value only; UNREPORTED
@@ -79,6 +81,38 @@ impl StepDisposition {
     }
 }
 
+/// When a step's model wrote, in milliseconds from one origin. The adapter counts from its request
+/// line; the transport moves the origin to the step's start ([`StepTiming::since_step_start`]).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StepTiming {
+    /// The service accepted the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) accepted_ms: Option<u64>,
+    /// The first and the last piece of reasoning, text or tool arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_token_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_token_ms: Option<u64>,
+    /// The whole answer was there.
+    pub(crate) answered_ms: u64,
+}
+
+impl StepTiming {
+    /// `step_ms`: from the step's start until its receipt came. What the adapter does not account for
+    /// passed before its request line: a wait for a slot, an earlier attempt, a process start.
+    pub(crate) fn since_step_start(self, step_ms: u64) -> Self {
+        let before = step_ms.saturating_sub(self.answered_ms);
+        let moved = |at: Option<u64>| at.map(|at| at.saturating_add(before));
+        Self {
+            accepted_ms: moved(self.accepted_ms),
+            first_token_ms: moved(self.first_token_ms),
+            last_token_ms: moved(self.last_token_ms),
+            answered_ms: self.answered_ms.saturating_add(before),
+        }
+    }
+}
+
 /// The complete `step.receipt` payload (envelope `version`/`kind` stripped).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +148,9 @@ pub(crate) struct StepReceipt {
     /// Set by the runtime, never by the adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) budget_wait: Option<crate::budget_settle::BudgetSettleWait>,
+    /// When the model wrote. Absent from older adapters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) timing: Option<StepTiming>,
     /// The project memory this step carried (case 12), journaled as `context.selected`.
     /// Absent from older adapters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +161,9 @@ impl StepReceipt {
     /// The receipt proves what its disposition says: a measured answer, and nothing that could start a tool.
     pub(crate) fn confirmed_unanswered(&self) -> bool {
         let usage = self.usage.as_ref().and_then(MeasuredUsage::read);
+        if self.provider == DispatchProvider::OnDevice {
+            return self.confirmed_local_stop(usage);
+        }
         let proven = match self.disposition {
             None => false,
             Some(StepDisposition::CompletedEmpty) => {
@@ -136,6 +176,41 @@ impl StepReceipt {
             && self.messages.is_empty()
             && self.function_calls.is_empty()
             && valid_shoal_response_id(&self.turn)
+    }
+
+    /// Only oMLX's measured one-token stop can settle a local empty Core step.
+    /// Bind the local response id to this step, including during journal replay.
+    fn confirmed_local_stop(&self, usage: Option<MeasuredUsage>) -> bool {
+        let key = self.request_idempotency_key.as_str();
+        self.disposition == Some(StepDisposition::CompletedEmpty)
+            && self.model == "Inkling-2-Mini-UD-Q4_K_M"
+            && self.messages.is_empty()
+            && self.function_calls.is_empty()
+            && self.turn.strip_prefix("on_device_") == Some(key)
+            && key.len() == 64
+            && key
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && self.checkpoint.is_none()
+            && self.organization.is_none()
+            && self.shoal_receipt_id.is_none()
+            && self.pricing.is_none()
+            && !self.fixture
+            && matches!(
+                self.accounting.usage_record,
+                AccountingField::Unreported {
+                    reason: UnreportedReason::OnDevice,
+                    observed_type: None
+                }
+            )
+            && matches!(&self.accounting.funding_source, AccountingField::Reported { value } if value == "local")
+            && usage.is_some_and(|usage| {
+                usage.input_tokens > 0
+                    && usage.output_tokens == 1
+                    && usage
+                        .output_tokens_details
+                        .is_none_or(|details| details.reasoning_tokens <= 1)
+            })
     }
 }
 
@@ -151,6 +226,9 @@ pub(crate) struct PartialStepReceipt {
     pub(crate) function_calls: Vec<FunctionCallRequest>,
     pub(crate) usage: Option<ProviderUsage>,
     pub(crate) history_verified: bool,
+    /// The step's text was for the model only and is left out (`checkpoint_text`).
+    #[serde(skip)]
+    pub(crate) withheld: bool,
 }
 
 #[derive(Deserialize)]
@@ -184,10 +262,30 @@ impl PartialStepReceipt {
         Ok(frame.receipt)
     }
 
+    /// The text of a finished step that the owner stopped: its calls are left out, so none can be dispatched.
+    pub(crate) fn text_of(receipt: StepReceipt) -> Self {
+        Self {
+            provider: receipt.provider,
+            turn: receipt.turn,
+            step: Some(receipt.step),
+            messages: receipt.messages,
+            function_calls: Vec::new(),
+            usage: receipt.usage,
+            history_verified: receipt.history_verified,
+            withheld: false,
+        }
+    }
+
+    /// Leave the text out: nobody read it. The receipt still proves that the provider answered.
+    pub(crate) fn withhold_text(&mut self) {
+        self.messages.clear();
+        self.withheld = true;
+    }
+
     /// The partial receipt a failed turn keeps: the text the person already read.
     /// `None` when the step had shown none.
     pub(crate) fn turn_receipt(&self) -> Option<ProviderReceipt> {
-        (!self.messages.is_empty()).then(|| ProviderReceipt {
+        (self.withheld || !self.messages.is_empty()).then(|| ProviderReceipt {
             provider: self.provider,
             model: Wire::Absent,
             thread: Wire::Null,
@@ -521,8 +619,10 @@ pub(crate) mod tests {
         ] {
             assert!(serde_json::from_str::<StepReceipt>(&bad).is_err(), "{bad}");
         }
-        let sub = wire(0, CALL, "").replace("not_reported_by_shoal", "included_in_chatgpt_subscription");
-        assert!(serde_json::from_str::<StepReceipt>(&sub).is_ok(), "{sub}");
+        for reason in ["included_in_chatgpt_subscription", "on_device", "billed_by_provider"] {
+            let sub = wire(0, CALL, "").replace("not_reported_by_shoal", reason);
+            assert!(serde_json::from_str::<StepReceipt>(&sub).is_ok(), "{sub}");
+        }
     }
 
     #[test]

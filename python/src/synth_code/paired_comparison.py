@@ -191,14 +191,18 @@ class CaseOutcome:
         return payload
 
 
+def _combined_count(first: int | None, second: int | None) -> int | None:
+    return first + second if first is not None and second is not None else None
+
+
 @dataclass(frozen=True, slots=True)
 class SpendReceipt:
     """Spend and token usage receipt attached to an evaluation run."""
 
     cost_usd: float
-    input_tokens: int = 0
-    output_tokens: int = 0
-    evaluations: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    evaluations: int | None = None
     receipt_sha256: str | None = None
     currency: str = "USD"
 
@@ -208,15 +212,15 @@ class SpendReceipt:
         object.__setattr__(self, "cost_usd", float(self.cost_usd))
         for field_name in ("input_tokens", "output_tokens", "evaluations"):
             val = getattr(self, field_name)
-            if type(val) is not int or val < 0:
+            if val is not None and (type(val) is not int or val < 0):
                 raise CohortMismatchError(MismatchReason.INVALID_SCORE, f"spend.{field_name} must be a non-negative int")
         if self.receipt_sha256 is not None:
             _require_hex64(self.receipt_sha256, "spend.receipt_sha256")
         _require_nonempty_str(self.currency, "spend.currency")
 
     @property
-    def total_tokens(self) -> int:
-        return self.input_tokens + self.output_tokens
+    def total_tokens(self) -> int | None:
+        return _combined_count(self.input_tokens, self.output_tokens)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -392,9 +396,9 @@ class SpendSummary:
     candidate_cost_usd: float
     total_cost_usd: float
     delta_cost_usd: float
-    baseline_tokens: int
-    candidate_tokens: int
-    total_evaluations: int
+    baseline_tokens: int | None
+    candidate_tokens: int | None
+    total_evaluations: int | None
     currency: str = "USD"
 
     def to_dict(self) -> dict[str, Any]:
@@ -411,14 +415,20 @@ class SpendSummary:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SpendSummary:
+        def count(name: str) -> int | None:
+            value = data[name]
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"invalid spend count: {name}")
+            return value
+
         return cls(
             baseline_cost_usd=float(data["baseline_cost_usd"]),
             candidate_cost_usd=float(data["candidate_cost_usd"]),
             total_cost_usd=float(data["total_cost_usd"]),
             delta_cost_usd=float(data["delta_cost_usd"]),
-            baseline_tokens=int(data["baseline_tokens"]),
-            candidate_tokens=int(data["candidate_tokens"]),
-            total_evaluations=int(data["total_evaluations"]),
+            baseline_tokens=count("baseline_tokens"),
+            candidate_tokens=count("candidate_tokens"),
+            total_evaluations=count("total_evaluations"),
             currency=str(data.get("currency", "USD")),
         )
 
@@ -811,7 +821,7 @@ def compare_paired_runs(
         delta_cost_usd=candidate.spend.cost_usd - baseline.spend.cost_usd,
         baseline_tokens=baseline.spend.total_tokens,
         candidate_tokens=candidate.spend.total_tokens,
-        total_evaluations=baseline.spend.evaluations + candidate.spend.evaluations,
+        total_evaluations=_combined_count(baseline.spend.evaluations, candidate.spend.evaluations),
         currency=candidate.spend.currency,
     )
 

@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use super::{EXCHANGES, Exchange, Prompt, Reply, reply};
+use super::{EXCHANGES, Earlier, Exchange, Prompt, Reply, reply};
 use crate::delegation::bounded;
 use crate::side_digest::{CORE_ROLE, DIGEST_ROWS_MAX, ToolOutcome};
 use crate::turn_actor::JobPhase;
@@ -130,17 +130,18 @@ const fn none_left_out(count: &usize) -> bool {
 /// Core's last exchanges before `before`, for a side agent that the owner asks directly.
 pub(crate) fn core_for_side(tx: &Transaction<'_>, run: &str, before: i64) -> Result<Option<String>> {
     // Core's recap is in Core's context alone, so what it covers is still news to the reader.
-    let conversation = super::after(tx, run, CORE_ROLE, before, 0)?;
-    let Some(oldest) = conversation.exchanges.first().map(|exchange| exchange.cause) else {
+    let conversation = super::after(tx, run, CORE_ROLE, Earlier::AskedBefore(before), 0, super::Window::Newest)?;
+    let Some((oldest, ran)) = conversation.exchanges.first().map(|exchange| (exchange.cause, exchange.ran)) else {
         return Ok(None);
     };
-    let earlier_exchanges_left_out = tx.query_row(
-        "SELECT count(*) FROM turns WHERE run=? AND role=? AND cause<?",
-        params![run, CORE_ROLE, oldest],
+    let own_left_out: usize = tx.query_row(
+        "SELECT count(*) FROM turns WHERE run=? AND role=? AND rowid<? AND cause<>? AND cause<?",
+        params![run, CORE_ROLE, ran, oldest, before],
         |row| row.get(0),
     )?;
+    let earlier_exchanges_left_out = own_left_out + super::forked::count_before(tx, run, oldest)?;
     let mut exchanges = Vec::with_capacity(conversation.exchanges.len());
-    for Exchange { turn, cause, prompt, reply } in conversation.exchanges {
+    for Exchange { turn, cause, prompt, reply, .. } in conversation.exchanges {
         let (asked_by, question) = match prompt {
             Prompt::Owner(text) => (AskedBy::Owner, Some(bounded(&text))),
             Prompt::Wake(_) | Prompt::Event(_) => (AskedBy::Engine, None),
@@ -171,7 +172,7 @@ pub(crate) fn side_for_core(tx: &Transaction<'_>, run: &str) -> Result<Option<St
     // The newest Core turn that `recent` no longer carries: what the owner asked before it is as old.
     let since: i64 = tx
         .query_row(
-            "SELECT cause FROM turns WHERE run=? AND role=? ORDER BY cause DESC LIMIT 1 OFFSET ?",
+            "SELECT cause FROM turns WHERE run=? AND role=? ORDER BY rowid DESC LIMIT 1 OFFSET ?",
             params![run, CORE_ROLE, EXCHANGES],
             |row| row.get(0),
         )

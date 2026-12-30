@@ -132,8 +132,8 @@ class TurnStatus:
         return max(0, int(now - self.started_at))
 
     def work_frame(self, now: float) -> str:
-        """One terminal cell while Core, or the side agent the owner asked, is actively working."""
-        if self.kind not in _WORKING:
+        """One terminal cell while Core, or the side agent the owner asked, works or waits to try again."""
+        if self.kind not in _WORKING and self.kind is not TurnStatusKind.RETRYING:
             return ""
         return _FRAMES[int(now * _MS_PER_SECOND) // _FRAME_MS % len(_FRAMES)]
 

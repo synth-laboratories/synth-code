@@ -9,7 +9,8 @@ from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import Any
 
-from synth_code.notebook_links import LinkState, NotebookLinks
+from synth_code.notebook_authorship import AUTHORSHIP_KEY, Authoring, joined, with_authors
+from synth_code.notebook_links import LinkState, NotebookLinks, pages_named
 from synth_code.notebook_outline_ops import (
     MovePosition,
     compute_bulk_delete,
@@ -43,6 +44,7 @@ _MAX_BLOCKS = LIMITS.notebook_outline_max_blocks
 _MAX_HISTORY = LIMITS.notebook_outline_max_history
 _PLAIN_METADATA = frozenset(
     {"parent_id", "collapsed", "notebook_links", "author", "created_at", "roam_author", "roam_created_at_ms"}
+    | {AUTHORSHIP_KEY}
 )
 
 
@@ -69,6 +71,7 @@ class OutlineErrorCode(StrEnum):
     MOVE_PLACE = "unknown_place_for_a_move"
     NO_SELECTION = "no_blocks_selected"
     NO_HISTORY = "no_edit_to_restore"
+    DAY_TAKEN = "the_day_has_another_page"
     PASTED_LEVEL = "pasted_line_skips_a_level"
     PASTED_SCRIPT = "pasted_text_has_a_script"
     PASTED_ACTIVE = "pasted_text_has_active_content"
@@ -142,7 +145,7 @@ def _question(
     }
 
 
-def _joined(left: Block, right: Block) -> Block:
+def _joined(left: Block, right: Block, authoring: Authoring) -> Block:
     """LEFT with RIGHT's text, references and page bindings. A question or a widget is never joined away."""
     kept, gone = block_metadata(left), block_metadata(right)
     if gone.keys() - _PLAIN_METADATA:
@@ -150,11 +153,8 @@ def _joined(left: Block, right: Block) -> Block:
     bindings = {**(gone.get("notebook_links") or {}), **(kept.get("notebook_links") or {})}
     if any(bindings[token] != target for token, target in (gone.get("notebook_links") or {}).items()):
         raise OutlineError(OutlineErrorCode.CONFLICT, "one title is bound to two pages")
-    merged = replace(
-        left,
-        text=left.text + right.text,
-        references=tuple(dict.fromkeys((*left.references, *right.references))),
-    )
+    merged = replace(left, references=tuple(dict.fromkeys((*left.references, *right.references))))
+    merged = with_authors(merged, joined(authoring.said(left), authoring.said(right)))
     return _metadata_update(merged, notebook_links=bindings) if bindings else merged
 
 
@@ -201,9 +201,15 @@ def _subtree_end(blocks: Sequence[Block], index: int) -> int:
 class OutlineEditor:
     """A revision-fenced editor. Persist every change and keep bounded session undo/redo."""
 
-    def __init__(self, project: NotebookProject, *, change_id: str | None = None) -> None:
-        """With a CHANGE_ID the editor makes one change, and the project can say later whether it was made."""
+    def __init__(
+        self, project: NotebookProject, *, change_id: str | None = None, authoring: Authoring | None = None
+    ) -> None:
+        """With a CHANGE_ID the editor makes one change, and the project can say later whether it was made.
+
+        AUTHORING says who writes. Without it nothing written here counts as anybody's.
+        """
         self.project = project
+        self.authoring = authoring or Authoring()
         self._change_id = change_id
         self.snapshot = project.read()
         for page in self.snapshot.pages:
@@ -229,7 +235,7 @@ class OutlineEditor:
             raise OutlineError(OutlineErrorCode.CONFLICT, "multiple daily pages")
         if matches:
             return self.append_block(matches[0].id, text, author=author)
-        block = _capture(text, None, author=author)
+        block = self.authoring.new(_capture(text, None, author=author))
         self._save((*self.snapshot.pages, Page(new_id(), title, (block,))))
         return block
 
@@ -246,7 +252,7 @@ class OutlineEditor:
         if len(daily) > 1:
             raise OutlineError(OutlineErrorCode.CONFLICT, "multiple daily pages")
         page = daily[0] if daily else Page(new_id(), title, ())
-        block = replace(_capture(text, None), id=identity)
+        block = self.authoring.new(replace(_capture(text, None), id=identity))
         question = _question(block, None)
         question["attachments"].append(
             {
@@ -285,7 +291,7 @@ class OutlineEditor:
         title = links.reading(link, len(token))
         if not title:
             raise OutlineError(OutlineErrorCode.PAGE_NAME, "empty page title")
-        same = [page for page in self.snapshot.pages if page.title.casefold() == title.casefold()]
+        same = pages_named(self.snapshot, title)
         if len(same) > 1:
             raise OutlineError(OutlineErrorCode.CONFLICT, "more than one page has this title")
         opened = same[0] if same else Page(new_id(), title, ())
@@ -299,6 +305,10 @@ class OutlineEditor:
             pages = tuple(changed if page.id == page_id else page for page in pages)
         self._save(pages)
         return opened
+
+    def write_pages(self, pages: Sequence[Page]) -> None:
+        """Make PAGES the pages of the notebook, as one change that one undo takes back."""
+        self._save(pages)
 
     def rename_page(self, page_id: str, title: str) -> Page:
         if not title.strip():
@@ -317,6 +327,22 @@ class OutlineEditor:
         self._save(pages)
         return self.page(page_id)
 
+    def delete_page(self, page_id: str) -> None:
+        """Take a page out of the project. Its revision keeps it, and the change that did it can be taken back.
+
+        A link to it is bound to it first, so it reads as missing and never leads to a later page of that name.
+        """
+        self.page(page_id)
+        links = NotebookLinks(self.snapshot)
+        sources = {link.source.block_id for link in links.backlinks(page_id)}
+        self._save(
+            tuple(
+                replace(page, blocks=tuple(self._bind(links, b) if b.id in sources else b for b in page.blocks))
+                for page in self.snapshot.pages
+                if page.id != page_id
+            )
+        )
+
     def page(self, page_id: str) -> Page:
         for page in self.snapshot.pages:
             if page.id == page_id:
@@ -332,7 +358,7 @@ class OutlineEditor:
         author: str | None = None,
     ) -> Block:
         page = self.page(page_id)
-        block = _capture(text, parent_id, author=author)
+        block = self.authoring.new(_capture(text, parent_id, author=author))
         index = len(page.blocks)
         if parent_id is not None:
             index = _subtree_end(page.blocks, self._index(page, parent_id))
@@ -341,10 +367,23 @@ class OutlineEditor:
         )
         return block
 
+    def capture_at(
+        self, page_id: str, text: str, *, target_id: str | None, position: MovePosition | str
+    ) -> Block:
+        """TEXT as one new block at a place of a page, in one save. Without a target it is the last block."""
+        if target_id is None:
+            return self.append_block(page_id, text)
+        page = self.page(page_id)
+        block = self.authoring.new(_capture(text, None))
+        self._replace_page(
+            replace(page, blocks=compute_move_block((*page.blocks, block), block.id, target_id, position))
+        )
+        return block
+
     def edit_text(self, page_id: str, block_id: str, text: str) -> Block:
         page = self.page(page_id)
         index = self._index(page, block_id)
-        block = replace(page.blocks[index], text=text)
+        block = self.authoring.edited(page.blocks[index], text)
         self._replace_block(page, index, block)
         return block
 
@@ -360,11 +399,12 @@ class OutlineEditor:
         index = self._index(page, block_id)
         original = page.blocks[index]
         if edited_text is not None:
-            original = replace(original, text=edited_text)
+            original = self.authoring.edited(original, edited_text, offset)
         if not 0 <= offset <= len(original.text):
             raise OutlineError(OutlineErrorCode.CARET, "caret offset")
         end = _subtree_end(page.blocks, index)
-        left = replace(original, text=original.text[:offset])
+        left_said, right_said = self.authoring.said(original).split(offset)
+        left = with_authors(original, left_said)
         right = _metadata_update(
             Block(new_id(), original.text[offset:]), parent_id=_parent(original)
         )
@@ -378,6 +418,7 @@ class OutlineEditor:
         bindings = block_metadata(original).get("notebook_links")
         if bindings:
             right = _metadata_update(right, notebook_links=bindings)
+        right = with_authors(right, right_said)
         blocks = (
             *page.blocks[:index],
             left,
@@ -401,7 +442,7 @@ class OutlineEditor:
             _metadata_update(block, parent_id=left.id) if _parent(block) == right.id else block
             for block in page.blocks[end + 1 : right_end]
         )
-        merged = _joined(left, right)
+        merged = _joined(left, right, self.authoring)
         blocks = (
             *page.blocks[:index],
             merged,
@@ -426,9 +467,9 @@ class OutlineEditor:
             raise OutlineError(OutlineErrorCode.ABOVE_CHANGED, "the block above is another one")
         block = blocks[index]
         if edited_text is not None:
-            block = replace(block, text=edited_text)
+            block = self.authoring.edited(block, edited_text)
         end = _subtree_end(blocks, index)
-        merged = _joined(above, block)
+        merged = _joined(above, block, self.authoring)
         depths = _depths(blocks)
         keeper = above
         while depths[keeper.id] > depths[block.id]:
@@ -614,6 +655,7 @@ class OutlineEditor:
             if len(added) + len(page.blocks) > _MAX_BLOCKS:
                 raise OutlineError(OutlineErrorCode.LIMIT, "too many pasted blocks")
         if added:
+            added = list(self.authoring.pasted(added))
             self._replace_page(replace(page, blocks=(*page.blocks, *added)))
         return tuple(added)
 

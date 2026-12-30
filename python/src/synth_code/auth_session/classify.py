@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Final
 
 from .. import codex_sub
+from ..account_check import sign_in_undecided
 from ..account_http import INKLING, SERVICE_HTTP, AdapterCode
 from ..shoal import EXPIRED_SESSION_CODES
 from .schema import (
@@ -194,6 +196,8 @@ def classify_error(
         return ReasonCategory.ACCOUNT_ONLY_CONSENT, RetryAction.ENABLE_INFERENCE_GRANT
     if base in _UNAVAILABLE_MODEL_CODES:
         return ReasonCategory.UNAVAILABLE_MODEL, RetryAction.CHOOSE_MODEL
+    if base not in _RETRY_LATER_CODES and sign_in_undecided(parsed):
+        return ReasonCategory.NETWORK_FAILURE, RetryAction.RETRY
     if base in _REVOKED_CODES:
         return ReasonCategory.REVOKED, RetryAction.SIGN_IN
     if base in _NETWORK_CODES:
@@ -213,6 +217,10 @@ def classify_error(
     if uncertain or (effective_status is not None and effective_status >= 500):
         return ReasonCategory.NETWORK_FAILURE, RetryAction.RETRY
     return ReasonCategory.RETRY_LATER, RetryAction.RETRY
+
+
+# The inference session has ended, and the saved sign-in opens the next one with the next message.
+RENEWS_ON_USE: Final = "renews_on_use"
 
 
 def recovery_state_for_reason(reason: ReasonCategory, *, authenticated: bool) -> RecoveryState:
@@ -266,7 +274,7 @@ def evaluate_model_eligibility(
         return False, [], ReasonCategory.REVOKED, RetryAction.SIGN_IN
     if inference_grant == "account_only":
         return False, [], ReasonCategory.ACCOUNT_ONLY_CONSENT, RetryAction.ENABLE_INFERENCE_GRANT
-    if inference_grant not in ("verified", "configured_unverified"):
+    if inference_grant not in ("verified", "configured_unverified", RENEWS_ON_USE):
         reason, action = classify_error(inference_grant)
         return False, [], reason, action
 

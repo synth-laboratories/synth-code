@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,7 @@ from .notebook_policy import PolicyError, _read_input
 from .notebook_project import NotebookProject
 from .notebook_theory_source import Declaration, TheoryError, declarations
 
-__all__ = ("EDGE_KINDS", "NODE_KINDS", "GraphError", "build_graph", "handle")
+__all__ = ("EDGE_KINDS", "NODE_KINDS", "GraphError", "backs", "build_graph", "handle")
 
 NODE_KINDS: tuple[str, ...] = (
     "question", "claim", "assumption", "evidence", "experiment", "proof", "paper", "page", "thread",
@@ -45,7 +46,7 @@ _ALLOWED_PARAMS = frozenset({
     "kinds", "only_stale", "only_open", "only_orphans", "only_unbacked",
     "focus_node_id", "hop_depth", "max_nodes",
 })
-_BACKING_KINDS = frozenset({"evidence", "experiment", "proof"})
+_BACKING_KINDS = frozenset({"evidence", "experiment", "proof", "theory"})
 _CLAIM_KINDS = frozenset({"claim", "question"})
 _MAX_NODES = LIMITS.notebook_graph_max_nodes
 _MAX_EDGES = LIMITS.notebook_graph_max_edges
@@ -196,7 +197,7 @@ def _latest_evidence(project: NotebookProject) -> list[dict[str, Any]]:
         if row.get("status") == "superseded":
             continue
         latest[row["evidence_id"]] = row
-    return list(latest.values())
+    return [pin for pin in latest.values() if not pin.get('withdrawn') and pin['status'] != 'withdrawn']
 
 
 def _resolve_ev_token(token: str, pins: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -309,6 +310,21 @@ def _scan_files(
                 edges[(nid, target, "depends_on")] = None
 
     return file_node_by_path, lean_decls, tex_texts, complete
+
+
+def backs(kind: str, work: Mapping[str, Any], *, from_work: bool) -> bool:
+    """Whether an edge of KIND between a claim and the node WORK backs the claim. FROM_WORK: the edge starts at WORK.
+
+    Evidence against a claim, evidence that failed or decided nothing, an outdated check and a proof
+    with a gap are linked to the claim, and do not back it.
+    """
+    if work["kind"] not in _BACKING_KINDS or kind in {"contradicts", "stale_dependency"}:
+        return False
+    if work["kind"] == "experiment":
+        return True
+    if from_work and kind == "depends_on":
+        return False
+    return not work.get("stale") and not work.get("open_obligations")
 
 
 def _add_edge(
@@ -493,7 +509,8 @@ def build_graph(
         ev_nid = f"evidence:{pin['evidence_id']}"
         is_stale = pin["status"] in {"stale", "missing"}
         correspondence_ok = _formal_correspondence_ok(pin)
-        open_ob = (1 if is_stale else 0) + (0 if correspondence_ok else 1)
+        is_inconclusive = pin["relation"] == "inconclusive"
+        open_ob = (1 if is_stale else 0) + (0 if correspondence_ok else 1) + (1 if is_inconclusive else 0)
         anchor_bid = pin["block_id"]
         nodes[ev_nid] = _NodeRec(
             id=ev_nid,
@@ -506,7 +523,10 @@ def build_graph(
             file_path=pin["source_path"],
             evidence_revision=pin["revision"],
         )
-        rel_edge = "supports" if pin["relation"] == "supporting" else "contradicts"
+        rel_edge = {
+            "supporting": "supports", "contrary": "contradicts",
+            "inconclusive": "depends_on", "failed": "depends_on",
+        }.get(pin["relation"], "cites")
         for target_bid in dict.fromkeys((anchor_bid, *pin.get("affected_blocks", ()))):
             target_nid = f"block:{target_bid}"
             if target_nid in nodes:
@@ -624,13 +644,12 @@ def build_graph(
 
     full_degrees: dict[str, int] = {nid: 0 for nid in nodes}
     backed_ids: set[str] = set()
-    for src, dst, _ in all_edges:
+    for src, dst, kind in all_edges:
         full_degrees[src] += 1
         full_degrees[dst] += 1
-        if nodes[dst].kind in _BACKING_KINDS:
-            backed_ids.add(src)
-        if nodes[src].kind in _BACKING_KINDS:
-            backed_ids.add(dst)
+        for claim, other in ((src, dst), (dst, src)):
+            if backs(kind, asdict(nodes[other]), from_work=other == src):
+                backed_ids.add(claim)
 
     # Apply focus hop-depth neighborhood & filters deterministically.
     hop_distances: dict[str, int] | None = None

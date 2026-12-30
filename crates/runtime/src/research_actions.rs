@@ -950,6 +950,15 @@ pub(crate) fn deliver(
     let timeout = deliver_timeout(action);
     let output = (|| -> Result<_> {
         let deadline = Instant::now() + timeout;
+        let stdout = child
+            .stdout
+            .take()
+            .context("research_effect_adapter_stdout")?;
+        let output = match read_output(stdout, 4096, deadline)? {
+            Output::Complete(output) => output,
+            Output::DeadlinePassed => anyhow::bail!("research_effect_adapter_timeout"),
+            Output::Oversize => anyhow::bail!("research_effect_adapter_reply_unavailable"),
+        };
         ensure!(
             matches!(
                 crate::child_deadline::wait_exit(&child, deadline)?,
@@ -957,19 +966,13 @@ pub(crate) fn deliver(
             ),
             "research_effect_adapter_timeout"
         );
-        let stdout = child
-            .stdout
-            .take()
-            .context("research_effect_adapter_stdout")?;
-        let Output::Complete(output) = read_output(stdout, 4096, deadline)? else {
-            anyhow::bail!("research_effect_adapter_reply_unavailable");
-        };
         Ok((child.wait()?, output))
     })();
     let (exit, output) = match output {
         Ok(reply) => reply,
         Err(error) => {
-            if let Err(cleanup) = child.kill().and_then(|()| child.wait()) {
+            let _ = child.kill();
+            if let Err(cleanup) = child.wait() {
                 return Err(ApplyFailure::InDoubt(
                     error.context(format!("research_adapter_cleanup: {cleanup}")),
                 ));

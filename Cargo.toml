@@ -6,7 +6,7 @@ exclude = ["vendor/temper"]
 resolver = "3"
 
 [workspace.package]
-version = "0.0.7"
+version = "0.0.9"
 edition = "2024"
 rust-version = "1.92"
 publish = false
@@ -22,7 +22,7 @@ expect_used = "deny"
 disallowed_types = "deny"
 
 [profile.release]
-strip = "symbols"
+strip = "debuginfo"
 lto = "thin"
 codegen-units = 1
 

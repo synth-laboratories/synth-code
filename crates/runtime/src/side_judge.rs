@@ -278,7 +278,7 @@ fn missing_reach(tx: &Transaction<'_>, run: &str, actor: &str) -> Result<String>
 /// Materialize role-specific facts into the persisted turn input before provider dispatch.
 /// Never expose local source endpoints, raw event payloads or held-out metrics to Core.
 pub(crate) fn research_context(
-    tx: &Transaction<'_>, run: &str, role: &str, direct: bool, goal: &str, text: &mut String,
+    tx: &Transaction<'_>, run: &str, role: &str, direct: bool, [goal, ask]: [&str; 2], text: &mut String,
 ) -> Result<()> {
     let actor = role;
     let role = if role == "side" { "advisor" } else { role };
@@ -326,7 +326,7 @@ pub(crate) fn research_context(
         "manager" => "research-manager",
         "advisor" => "research-advisor",
         "visualizer" => "research-visualizer",
-        "core" if research_task(text) || research_task(goal) => "research-core",
+        "core" if [text.as_str(), goal, ask].into_iter().any(research_task) => "research-core",
         "core" => return Ok(()),
         _ if research_task(goal) || research_parent(tx, run, role)? => "research-subagent",
         _ => return Ok(()),

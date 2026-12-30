@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -32,13 +33,25 @@ from synth_code_plugins._sdk.contracts import ContractError
 from synth_code_plugins._sdk.manifest import load_manifest
 from synth_code_plugins._sdk.public_adapter import owner
 
-from . import craftax_host, plugin_commands
+from . import (
+    craftax_host,
+    plugin_commands,
+)
 from .client import Client, Rejected
 from .edition import Feature, feature_available
 from .history import events
 from .limits import LIMITS
 from .plugin_envs import plugins_root
+
+
+def let_go(descriptor: int) -> None:
+    """Release an flock on ``descriptor`` and close it (kept local for pre-notebook scopes)."""
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
 from .research_events import research_event
+from .research_receipt import has_operations, operation_root, read_receipt, save_receipt
 
 __all__ = ["MountLiveness", "mount_liveness", "readback", "verify_dispatch"]
 
@@ -47,7 +60,6 @@ _SETTING_EFFECT = re.compile(r"pack-setting-[a-f0-9]{32}")
 _OPERATION = re.compile(r"[a-f0-9]{64}")
 _VIEW_SPEC = "synth-code-view.toml"
 _VIEW = "glyph-job"
-_MAX_RECEIPT_BYTES = LIMITS.research_actions_receipt_bytes_max
 _ACTIONS = {
     ("hillclimb", "launch"): ("hillclimb_launch", "paid_spend"),
     ("glyph", "mount"): ("glyph_mount", "native_approval"),
@@ -168,29 +180,12 @@ def verify_dispatch(
         raise BackendRefused(
             "plugin_approval_invalid", "dispatch", "core_owner_dispatch_required"
         )
+    if operation is not None and expected_action == "script_launch":
+        from .command_launch import person_decided
+        from .script_launch import require_person
+
+        require_person(Path(client.send("describe")["target"]), intent["arguments"], by_person=person_decided(approved))
     return intent, dispatch_id
-
-
-def _retained(state: Path, operation: str) -> Path:
-    if not _OPERATION.fullmatch(operation):
-        raise ValueError("Invalid research effect operation")
-    return state / "research-effects" / operation
-
-
-def _save(root: Path, result: dict) -> None:
-    data = json.dumps(result, separators=(",", ":"), allow_nan=False).encode()
-    if len(data) > _MAX_RECEIPT_BYTES:
-        raise ValueError("Research effect receipt exceeds its byte limit")
-    with (root / "result.partial").open("xb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
-    (root / "result.partial").replace(root / "result.json")
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _read_spec(workspace: Path, digest: str) -> bytes:
@@ -371,7 +366,7 @@ def _start_feed(
 
 def resume_glyph_feeds(client: Client, workspace: Path) -> None:
     """Reconnect read-only observers for confirmed launches in still-mounted views."""
-    if client.viewer is not None or not (client.state / "research-effects").is_dir():
+    if client.viewer is not None or not has_operations(client.state):
         return
     layout = client.send("ui_manage", action="observe", args={})["layout"]
     sources = {
@@ -402,11 +397,13 @@ def resume_glyph_feeds(client: Client, workspace: Path) -> None:
             row["kind"] == "effect.reconciled" and payload.get("result") == "succeeded"
         )
         if succeeded and payload.get("effect") in launch_effects:
-            path = _retained(client.state, payload["op_id"]) / "result.json"
-            if path.is_file():
-                launch = json.loads(path.read_bytes())
-                if launch["effect"] == payload["effect"]:
-                    confirmed[launch["run_id"]] = launch
+            path = operation_root(client.state, payload["op_id"]) / "result.json"
+            try:
+                launch = read_receipt(path)
+            except FileNotFoundError:
+                continue
+            if launch["effect"] == payload["effect"]:
+                confirmed[launch["run_id"]] = launch
 
     plugins = plugins_root()
     for source, mounted in mounts.items():
@@ -432,7 +429,7 @@ def resume_glyph_feeds(client: Client, workspace: Path) -> None:
         ):
             continue
         operation = by_sequence[mounted["cause"]]["payload"]["op_id"]
-        output = _retained(client.state, operation) / "glyph"
+        output = operation_root(client.state, operation) / "glyph"
         hillclimb = _hillclimb_executable()
         if hillclimb is not None and output.is_dir():
             feed = _start_feed(
@@ -470,12 +467,19 @@ def _wait_for_source(
 
 def _runtime_active(state: Path) -> bool:
     # The runtime keeps an exclusive lock even while there are no attached terminals.
-    with (state / "writer.lock").open("rb") as lock:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(state / "writer.lock", flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError("unsafe writer lock")
         try:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
         return False
+    finally:
+        let_go(fd)
 
 
 def _feed(
@@ -490,14 +494,21 @@ def _feed(
     *,
     resume: bool = False,
 ) -> None:
-    with (output / ".observer.lock").open("a") as lock:
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(output / ".observer.lock", flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError("unsafe observer lock")
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return  # Another terminal already owns the source observer.
         _observe_and_publish(
             state, run, workspace, dataset, output, cli, source, run_id, resume=resume
         )
+    finally:
+        let_go(fd)
 
 
 _OBSERVED_SOURCE = re.compile(r"craftax-(?:(?P<legacy>[0-9a-f]{32})|(?P<per_run>[0-9a-f]{16})-[0-9a-f]{32})")
@@ -635,7 +646,7 @@ def _revive_awaiting_mount(client: Client, mount: dict, operation: str) -> subpr
     workspace = Path(client.send("describe")["target"])
     plugins = plugins_root()
     hillclimb = _hillclimb_executable()
-    output = _retained(client.state, operation) / "glyph"
+    output = operation_root(client.state, operation) / "glyph"
     if hillclimb is None or not output.is_dir():
         raise BackendRefused(
             "glyph_mount_required", "launch", "awaiting_producer_feed_unrecoverable"
@@ -771,7 +782,7 @@ def _deliver(
         if selected is not None and not host_worker:
             _supervise_craftax(state, run, effect, operation)
             return
-        root = _retained(state, operation)
+        root = operation_root(state, operation)
         root.parent.mkdir(mode=0o700, exist_ok=True)
         root.mkdir(
             mode=0o700
@@ -812,9 +823,7 @@ def _deliver(
                 )
             assert scope is not None
             operation_id = uuid5(NAMESPACE_URL, "synth-code/hillclimb/" + effect)
-            binding = json.loads(
-                (scope / f".hillclimb-{operation_id}.json").read_bytes()
-            )
+            binding = read_receipt(scope / f".hillclimb-{operation_id}.json")
             run_id = str(UUID(binding["run_id"]))
             if run_id != mount["producer_run"]:
                 raise ValueError(
@@ -868,7 +877,7 @@ def _deliver(
                     "plugin_disabled", "mount", "approved_glyph_enable_required"
                 )
             result = _mount(client, workspace, args, root)
-        _save(root, result)
+        save_receipt(root, result)
 
 
 def main() -> int:

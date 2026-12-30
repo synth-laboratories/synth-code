@@ -13,13 +13,21 @@ use crate::monitors::model::SourceStatus;
 const JOB_STREAM_PREFIX: &str = "job-";
 const JOB_STREAM_HEX: usize = 32;
 
+fn job_prefix(source: &str) -> Option<&str> {
+    source
+        .strip_prefix(JOB_STREAM_PREFIX)
+        .filter(|hex| hex.len() == JOB_STREAM_HEX && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// Whether `source` is the stream of a launched job.
+pub(crate) fn is_job(source: &str) -> bool {
+    job_prefix(source).is_some()
+}
+
 /// The settled status of the job behind `source`, or `None` when `source` is not a job
 /// stream or its job has not settled.
 pub(crate) fn settled_status(db: &Connection, run: &str, source: &str) -> Result<Option<SourceStatus>> {
-    let Some(prefix) = source
-        .strip_prefix(JOB_STREAM_PREFIX)
-        .filter(|hex| hex.len() == JOB_STREAM_HEX && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    else {
+    let Some(prefix) = job_prefix(source) else {
         return Ok(None);
     };
     let kind: Option<String> = db

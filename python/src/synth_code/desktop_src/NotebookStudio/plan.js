@@ -99,11 +99,31 @@ Studio.register("plan", async function render(ui) {
     return null;
   })();
   const notify = (text, tone = "") => { if (typeof notice === "function") notice(text, tone); };
-  const [{threads},last] = await Promise.all([call("threads/list"),ui.loadDraft("last-thread")]);
+  const [{threads},last,wfList] = await Promise.all([
+    call("threads/list"),
+    ui.loadDraft("last-thread"),
+    call("workflow/list").catch(() => null),
+  ]);
+  if (!ui.active()) return;
+  const workflows = wfList?.workflows || [];
+  const activeWf = state.workflowID ? workflows.find(w => w.workflow_id === state.workflowID) : workflows[0];
+  const selected = activeWf ? await call("workflow/get", { workflow_id: activeWf.workflow_id }).catch(() => null) : null;
+  if (!ui.active()) return;
+  const loaded = !!activeWf && selected?.workflow?.workflow_id === activeWf.workflow_id &&
+    selected?.remaining?.workflow_id === activeWf.workflow_id && selected.workflow.project_id === ui.project.id;
+  if (loaded) state.workflowID = activeWf.workflow_id;
+  const unavailable = !wfList || (!loaded && (activeWf || state.workflowID));
+  const workflowPart = typeof NotebookWorkflowDag !== "undefined"
+    ? (() => {
+        const view = NotebookWorkflowDag.content(ui, {workflows, ...selected, unavailable}, refresh);
+        return NotebookParts.part(ui, "workflow", "Workflow DAG", view.note, ...view.nodes);
+      })()
+    : null;
   const thread = threads.find(t=>t.id===state.threadID) || threads.find(t=>t.id===last) || threads.at(-1);
   if (!thread) {
     root.append(card("Plan",status("No conversations"),
       button("New thread",()=>show("ask",{thread_id:null}))));
+    if (workflowPart) root.append(workflowPart);
     return;
   }
   state.threadID=thread.id;
@@ -135,7 +155,7 @@ Studio.register("plan", async function render(ui) {
   edit.setAttribute("rows","5");
   await ui.bindEditor(edit,key,0,()=>ui.saveDraft(key,edit.value));
   root.append(card("Plan",
-    field("Conversation",select(threads.map(t=>[t.id,t.title]),thread.id,choose)),
+    field("Conversation",select(threads.map(t=>[t.id,NotebookMath.line(t.title)]),thread.id,choose)),
     plan.refused ? status("Steps unavailable · "+ui.reason(plan.refused),"bad") :
       notebookPlanSteps(ui,plan,thread.id),
     edit,row(status(liveBridge ? "Private · Live agent" : "Private · Local model"),
@@ -145,6 +165,7 @@ Studio.register("plan", async function render(ui) {
         await sendHandoff(thread.fork_selection || null, text);
       },"quiet") : null,
       button("Open chat",()=>openTurn(thread.id,null),"quiet"))));
+  if (workflowPart) root.append(workflowPart);
 
   const parent=threads.find(t=>t.id===thread.parent_id);
   const current=branch.base_revision===project.revision;
@@ -153,10 +174,10 @@ Studio.register("plan", async function render(ui) {
       current ? null : detail("Revisions",{started:branch.base_revision,now:project.revision})));
   if (parent) {
     const common=branch.parent_turn_id;
-    lineage.append(row(button(parent.title,()=>openTurn(parent.id,common),"quiet"),
+    lineage.append(row(button(NotebookMath.line(parent.title),()=>openTurn(parent.id,common),"quiet"),
       status(common ? "From a turn" : "From selection")));
     if (thread.fork_selection) {
-      lineage.append(h("blockquote",{},thread.fork_selection.excerpt));
+      lineage.append(h("blockquote",{},NotebookQuote.shown(h,thread.fork_selection)));
       if (liveBridge) {
         lineage.append(row(button("Send to live agent",()=>sendHandoff(thread.fork_selection),"quiet")));
       }

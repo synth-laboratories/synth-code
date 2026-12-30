@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import difflib
+import errno
 import hashlib
-from collections.abc import Mapping
+import os
+import stat
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,14 +61,203 @@ class LocalChangeReceipt:
 
 
 
+def _reject_symlink_chain(root: Path, rel_path: Path, *, plugin_id: str, field: str) -> Path:
+    """Validate that `rel_path` stays inside `root` and no existing ancestor or target is a symlink."""
+    if rel_path.is_absolute() or not rel_path.parts or any(part in ("", ".", "..") for part in rel_path.parts):
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID,
+            plugin_id,
+            field,
+            "updated file path must stay inside plugin directory",
+        )
+    if root.is_symlink():
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID,
+            plugin_id,
+            field,
+            "plugin directory must not be a symlink",
+        )
+    resolved_root = root.resolve()
+    cursor = resolved_root
+    for part in rel_path.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise SdkValidationError(
+                SdkErrorCode.MANIFEST_INVALID,
+                plugin_id,
+                field,
+                "symlinks are not allowed inside plugin directory",
+            )
+    resolved_target = cursor.resolve()
+    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID,
+            plugin_id,
+            field,
+            "resolved path escapes plugin directory",
+        )
+    return cursor
+
+
+def _ensure_safe_root(root: Path, *, plugin_id: str, field: str) -> Path:
+    """Safely ensure `root` exists without traversing or creating across symlinks."""
+    if root.is_symlink():
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID,
+            plugin_id,
+            field,
+            "project root must not be a symlink",
+        )
+    if not root.exists():
+        missing_parts: list[str] = []
+        cursor = root
+        while not cursor.exists():
+            if cursor.is_symlink():
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    plugin_id,
+                    field,
+                    "symlinks are not allowed in scaffold target path",
+                )
+            parent = cursor.parent
+            if parent == cursor:
+                break
+            missing_parts.append(cursor.name)
+            cursor = parent
+        if cursor.is_symlink():
+            raise SdkValidationError(
+                SdkErrorCode.MANIFEST_INVALID,
+                plugin_id,
+                field,
+                "symlinks are not allowed in scaffold target path",
+            )
+        base = cursor.resolve()
+        walk = base
+        for part in reversed(missing_parts):
+            walk = walk / part
+            if walk.is_symlink():
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    plugin_id,
+                    field,
+                    "symlinks are not allowed in scaffold target path",
+                )
+            walk.mkdir(exist_ok=True)
+            if walk.is_symlink() or not walk.resolve().is_relative_to(base):
+                raise SdkValidationError(
+                    SdkErrorCode.MANIFEST_INVALID,
+                    plugin_id,
+                    field,
+                    "symlinks are not allowed in scaffold target path",
+                )
+    return root.resolve()
+
+
+@contextmanager
+def _parent_fd(
+    root: Path, rel: Path, *, plugin_id: str, field: str, create: bool = False,
+) -> Iterator[int]:
+    """Keep every lookup relative to a pinned directory, including rollback."""
+    if rel.is_absolute() or not rel.parts or ".." in rel.parts:
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID, plugin_id, field, "path must stay inside plugin directory",
+        )
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        parent = os.open(root.anchor, flags)
+        try:
+            for index, part in enumerate((*root.parts[1:], *rel.parts[:-1]), 1):
+                try:
+                    child = os.open(part, flags, dir_fd=parent)
+                except FileNotFoundError:
+                    if not create or index < len(root.parts):
+                        raise
+                    os.mkdir(part, mode=0o700, dir_fd=parent)
+                    child = os.open(part, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            yield parent
+        finally:
+            os.close(parent)
+    except OSError as exc:
+        if exc.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EMLINK):
+            raise
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID, plugin_id, field, "symlink or unsafe plugin path",
+        ) from exc
+
+
+def _ensure_safe_dir(root: Path, directory: Path, *, plugin_id: str, field: str) -> None:
+    resolved = _ensure_safe_root(root, plugin_id=plugin_id, field=field)
+    relative = directory.relative_to(root) / ".leaf"
+    with _parent_fd(resolved, relative, plugin_id=plugin_id, field=field, create=True):
+        return
+
+
+def _check_leaf(fd: int, plugin_id: str, field: str) -> None:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID, plugin_id, field, "expected a single-link regular plugin file",
+        )
+
+
+def _read_bytes_nofollow(path: Path, *, root: Path, plugin_id: str, field: str) -> bytes | None:
+    rel = path.relative_to(root)
+    try:
+        with _parent_fd(root, rel, plugin_id=plugin_id, field=field) as parent:
+            fd = os.open(rel.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as handle:
+                _check_leaf(fd, plugin_id, field)
+                return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def _write_bytes_nofollow(path: Path, data: bytes, *, root: Path, plugin_id: str, field: str) -> None:
+    rel = path.relative_to(root)
+    with _parent_fd(root, rel, plugin_id=plugin_id, field=field, create=True) as parent:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(rel.name, flags, 0o600, dir_fd=parent)
+        with os.fdopen(fd, "wb") as handle:
+            _check_leaf(fd, plugin_id, field)
+            os.ftruncate(fd, 0)
+            handle.write(data)
+
+
 def scaffold_plugin(
     project_root: Path,
     plugin_id: str = "craftax",
     *,
     overwrite: bool = False,
+    agent_usable: bool = False,
 ) -> ScaffoldResult:
     """Generate a working offline `.synth/plugins/<plugin_id>/` Craftax plugin project."""
+    if not plugin_id or "/" in plugin_id or "\\" in plugin_id or plugin_id in (".", ".."):
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID,
+            plugin_id,
+            plugin_id,
+            "invalid plugin_id",
+        )
+    resolved_project = _ensure_safe_root(project_root, plugin_id=plugin_id, field=str(project_root))
+    plugins_base = resolved_project / ".synth" / "plugins"
     plugin_dir = project_root / ".synth" / "plugins" / plugin_id
+    for ancestor in (project_root / ".synth", project_root / ".synth" / "plugins", plugin_dir):
+        if ancestor.is_symlink():
+            raise SdkValidationError(
+                SdkErrorCode.MANIFEST_INVALID,
+                plugin_id,
+                str(ancestor),
+                "symlinks are not allowed in scaffold target path",
+            )
+    if not plugin_dir.resolve().is_relative_to(plugins_base.resolve()):
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID,
+            plugin_id,
+            str(plugin_dir),
+            "target plugin directory escapes project root",
+        )
     if plugin_dir.exists() and not overwrite:
         raise SdkValidationError(
             SdkErrorCode.MANIFEST_INVALID,
@@ -72,13 +265,13 @@ def scaffold_plugin(
             str(plugin_dir),
             "target plugin directory already exists (pass overwrite=True to replace)",
         )
-    files_map = craftax_scaffold_files(plugin_id)
+    files_map = craftax_scaffold_files(plugin_id, agent_usable=agent_usable)
+    resolved_plugin_dir = plugins_base / plugin_id
     written: list[Path] = []
     for rel, content in sorted(files_map.items()):
-        dest = plugin_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content, encoding="utf-8")
-        written.append(dest)
+        dest = resolved_plugin_dir / rel
+        _write_bytes_nofollow(dest, content.encode("utf-8"), root=resolved_project, plugin_id=plugin_id, field=rel)
+        written.append(plugin_dir / rel)
     manifest = load_plugin_manifest(plugin_dir)
     assert_no_private_sdk_imports(plugin_dir, plugin_id=manifest.id)
     digest = compute_plugin_tree_digest(plugin_dir)
@@ -95,6 +288,13 @@ def preview_local_change(
     plugin_dir: Path, updated_files: Mapping[str, str]
 ) -> LocalChangePreview:
     """Preview unified diffs, grant changes, and compute exposure BEFORE writing or reloading."""
+    if plugin_dir.is_symlink():
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID,
+            plugin_dir.name,
+            str(plugin_dir),
+            "plugin directory must not be a symlink",
+        )
     before_manifest = load_plugin_manifest(plugin_dir)
     before_digest = compute_plugin_tree_digest(plugin_dir)
 
@@ -103,21 +303,35 @@ def preview_local_change(
     diffs: dict[str, str] = {}
     views_toml: dict[str, str] = {}
     views_dir = root / "views"
+    if views_dir.is_symlink():
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID,
+            before_manifest.id,
+            "views",
+            "symlinks are not allowed inside plugin directory",
+        )
     if views_dir.is_dir():
         for vf in sorted(views_dir.glob("*.toml")):
-            views_toml[f"views/{vf.name}"] = vf.read_text(encoding="utf-8")
+            rel_view = f"views/{vf.name}"
+            view_bytes = _read_bytes_nofollow(vf, root=root, plugin_id=before_manifest.id, field=rel_view)
+            if view_bytes is not None:
+                views_toml[rel_view] = view_bytes.decode("utf-8")
 
-    plugin_toml_text = (root / "plugin.toml").read_text(encoding="utf-8")
+    plugin_toml_bytes = _read_bytes_nofollow(
+        root / "plugin.toml", root=root, plugin_id=before_manifest.id, field="plugin.toml"
+    )
+    if plugin_toml_bytes is None:
+        raise SdkValidationError(
+            SdkErrorCode.MANIFEST_INVALID,
+            before_manifest.id,
+            "plugin.toml",
+            "plugin.toml is missing",
+        )
+    plugin_toml_text = plugin_toml_bytes.decode("utf-8")
     for rel, new_text in sorted(updated_files.items()):
-        if Path(rel).is_absolute() or ".." in Path(rel).parts:
-            raise SdkValidationError(
-                SdkErrorCode.MANIFEST_INVALID,
-                before_manifest.id,
-                rel,
-                "updated file path must stay inside plugin directory",
-            )
-        target = root / rel
-        old_text = target.read_text(encoding="utf-8") if target.is_file() else ""
+        target = _reject_symlink_chain(root, Path(rel), plugin_id=before_manifest.id, field=rel)
+        old_bytes = _read_bytes_nofollow(target, root=root, plugin_id=before_manifest.id, field=rel)
+        old_text = old_bytes.decode("utf-8") if old_bytes is not None else ""
         diff_lines = list(
             difflib.unified_diff(
                 old_text.splitlines(keepends=True),
@@ -135,8 +349,6 @@ def preview_local_change(
     candidate_manifest = parse_plugin_manifest(plugin_toml_text, views_toml=views_toml)
 
     # Compute projected digest without mutating the directory.
-    import hashlib
-
     hasher = hashlib.sha256()
     projected_contents: dict[str, bytes] = {}
     for existing in sorted(root.rglob("*")):
@@ -144,12 +356,21 @@ def preview_local_change(
             continue
         if existing.is_symlink() or not existing.is_file():
             continue
-        projected_contents[existing.relative_to(root).as_posix()] = existing.read_bytes()
+        if not existing.resolve().is_relative_to(root):
+            continue
+        rel_existing = existing.relative_to(root)
+        if any((root.joinpath(*rel_existing.parts[:idx])).is_symlink() for idx in range(1, len(rel_existing.parts) + 1)):
+            continue
+        existing_bytes = _read_bytes_nofollow(
+            existing, root=root, plugin_id=before_manifest.id, field=rel_existing.as_posix()
+        )
+        if existing_bytes is not None:
+            projected_contents[rel_existing.as_posix()] = existing_bytes
     for rel, new_text in updated_files.items():
         projected_contents[Path(rel).as_posix()] = new_text.encode("utf-8")
     for rel in sorted(projected_contents):
         file_digest = hashlib.sha256(projected_contents[rel]).hexdigest()
-        hasher.update(f"{rel}:{file_digest}\n".encode("utf-8"))
+        hasher.update(f"{rel}:{file_digest}\n".encode())
     after_digest = hasher.hexdigest()
 
     added = candidate_manifest.grants.capabilities - before_manifest.grants.capabilities
@@ -203,10 +424,9 @@ def apply_local_change(
     root = plugin_dir.resolve()
     prior_bytes: dict[str, bytes | None] = {}
     for rel, new_text in sorted(updated_files.items()):
-        dest = root / rel
-        prior_bytes[rel] = dest.read_bytes() if dest.is_file() else None
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(new_text, encoding="utf-8")
+        dest = _reject_symlink_chain(root, Path(rel), plugin_id=preview.plugin_id, field=rel)
+        prior_bytes[rel] = _read_bytes_nofollow(dest, root=root, plugin_id=preview.plugin_id, field=rel)
+        _write_bytes_nofollow(dest, new_text.encode("utf-8"), root=root, plugin_id=preview.plugin_id, field=rel)
     try:
         assert_no_private_sdk_imports(root, plugin_id=preview.plugin_id)
         reload_receipt = (
@@ -217,10 +437,13 @@ def apply_local_change(
     except SdkValidationError:
         for rel, old_data in prior_bytes.items():
             dest = root / rel
+            if dest.is_symlink():
+                continue
             if old_data is None:
-                dest.unlink(missing_ok=True)
+                with _parent_fd(root, Path(rel), plugin_id=preview.plugin_id, field=rel) as parent:
+                    os.unlink(dest.name, dir_fd=parent)
             else:
-                dest.write_bytes(old_data)
+                _write_bytes_nofollow(dest, old_data, root=root, plugin_id=preview.plugin_id, field=rel)
         raise
     return LocalChangeReceipt(
         plugin_id=preview.plugin_id,

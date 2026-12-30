@@ -11,9 +11,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import notebook_receipts
-from .notebook_conjecture import validate_notes
-from .notebook_evidence import EvidenceStore
-from .notebook_frozen_view import FROZEN_PREFIX, FrozenError, FrozenErrorCode, FrozenStage, format_time, frozen_time
+from .notebook_conjecture import DeclarationRole, validate_notes, witnessed_by
+from .notebook_evidence import EvidenceRelation, EvidenceStatus, EvidenceStore
+from .notebook_frozen_view import (
+    FROZEN_PREFIX,
+    FrozenError,
+    FrozenErrorCode,
+    FrozenStage,
+    format_time,
+    frozen_time,
+)
 from .notebook_handoff_archive import (
     archive_bytes,
     publish_bytes,
@@ -51,6 +58,8 @@ from .notebook_handoff_export import (
     _scope_digest,
     _token,
 )
+from .notebook_index_custody import PinReader
+from .notebook_index_pins import export_pins, view_pins
 from .notebook_links import NotebookLinks, plain_annotation
 from .notebook_package import (
     ARTIFACT_BYTES_MAX,
@@ -72,14 +81,22 @@ __all__ = [
     "_scope_digest", "_token", "handle",
 ]
 
+_INDEX_CITATIONS = "notebook/index-citations.json"
 
-def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> dict:
-    """Dispatch a local, explicit handoff operation with JSON-compatible output."""
+
+def handle(
+    project: NotebookProject, owner: Path, action: str, params: dict, *, index_account: PinReader = None
+) -> dict:
+    """Dispatch a local, explicit handoff operation with JSON-compatible output.
+
+    ``index_account`` is the signed-in Synth account, if the caller knows it. Without it, only the
+    references of public Index citations can leave.
+    """
     _owner(project, owner)
     if action == "preview":
-        return _preview(project, owner, params)
+        return _preview(project, owner, params, index_account)
     if action == "export":
-        return _export(project, owner, params)
+        return _export(project, owner, params, index_account)
     if action == "cancel":
         token = _token(params["token"])
         (owner / f"preview-{token}.json").unlink(missing_ok=True)
@@ -122,7 +139,7 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             return notebook_receipts.trace(manifest, files, params["claim_id"], params["point_id"])
         return _artifact(manifest, files, params["path"])
     if action == "preview_artifact":
-        manifest, files = _reviewed_files(project, owner, _token(params["token"]))
+        manifest, files = _reviewed_files(project, owner, _token(params["token"]), index_account)
         return _artifact(manifest, files, params["path"])
     raise HandoffError("unsupported handoff action")
 
@@ -204,7 +221,7 @@ def _annotations(
 
 
 def _build(
-    project: NotebookProject, owner: Path, params: dict
+    project: NotebookProject, owner: Path, params: dict, index_account: PinReader
 ) -> tuple[dict, dict[str, bytes], list]:
     snapshot = project.read()
     block_ids = _selected_ids(params, "block_ids")
@@ -268,7 +285,7 @@ def _build(
             metadata = json.loads(block.metadata) if block.metadata else {}
             parent = metadata.get("parent_id")
             retained = {"parent_id": parent} if parent in block_ids else {}
-            markdown.append(f"- {text}")
+            markdown.append("- " + text.replace("\n", "\n  "))
             retained.update(_annotations(block.id, metadata, annotations, omissions, markdown))
             if bindings:
                 retained["notebook_links"] = bindings
@@ -311,7 +328,8 @@ def _build(
             raise HandoffError("selected evidence revision is missing")
         for revision in sorted(evidence_revisions):
             pin = pins[revision]
-            if pin.block_id not in block_ids or pin.withdrawn:
+            pin_status = evidence.status(pin)
+            if pin.block_id not in block_ids or pin.withdrawn or pin_status is EvidenceStatus.WITHDRAWN:
                 raise HandoffError(
                     "selected evidence requires selected claim and nonwithdrawn revision"
                 )
@@ -355,10 +373,10 @@ def _build(
                 "author": pin.author,
                 "outcome": pin.outcome,
                 "relation": pin.relation,
-                "status": str(evidence.status(pin)),
+                "status": str(pin_status),
                 "review": pin.review,
             }
-            historical = _checked_target(pin, owner)
+            historical = _checked_target(pin, owner, project=project, snapshot=snapshot)
             if historical is not None:
                 receipt["historical_check"] = historical
             for name in ("decision", "run_id", "trial_id", "empirical_grade"):
@@ -375,6 +393,10 @@ def _build(
                     "omitted_evidence": omitted_ids,
                 }
             )
+    index = export_pins(project, block_ids, index_account)
+    omissions.extend(index.omissions)
+    if index.citations:
+        add(_INDEX_CITATIONS, "index-citations", _json({"citations": index.citations}))
     provenance = _provenance(project, owner, snapshot.project_id)
     authors = params.get("authors", [])
     if not isinstance(authors, list):
@@ -461,12 +483,27 @@ def _build(
     return manifest, files, issues
 
 
-def _checked_target(pin, owner):
-    """Only a matching private checker receipt can label a promoted local claim."""
-    if pin.kind != "formal" or not _SHA.fullmatch(pin.run_id):
+def _checked_target(pin, owner, *, project: NotebookProject | None = None, snapshot=None):
+    """Only a matching, reviewed, clean private checker receipt can label a promoted local claim."""
+    if pin.kind != "formal" or pin.relation != EvidenceRelation.SUPPORTING or not _SHA.fullmatch(pin.run_id):
         return None
-    from .notebook_theory import TheoryError
+    from dataclasses import asdict
+
+    from .notebook_lean_assumptions import AssumptionState, WitnessTarget, stored_assumptions
+    from .notebook_outline import block_metadata
+    from .notebook_theory import TheoryError, _project_receipts
     from .notebook_theory import _load as load_theory
+    from .notebook_theory_epistemic import (
+        STANDARD_AXIOMS,
+        AxiomState,
+        CompileState,
+        CorrespondenceState,
+        claim_block,
+        epistemic_summary,
+        judgment_of,
+        latest_receipt,
+        review_stale,
+    )
 
     try:
         record = load_theory(owner, pin.run_id, pin.project_id)
@@ -484,6 +521,63 @@ def _checked_target(pin, owner):
         != {k: v for k, v in plan["source_digests"].items() if k != target["file"]}
     ):
         return None
+    # Require clean axioms (no sorryAx or unapproved axioms).
+    raw_axioms = record.get("axioms")
+    allowed_axioms = set(plan.get("allowed_axioms", STANDARD_AXIOMS))
+    if not isinstance(raw_axioms, list) or "sorryAx" in raw_axioms or (set(map(str, raw_axioms)) - allowed_axioms):
+        return None
+    # Require explicit agreeing correspondence review.
+    review = record.get("review")
+    if not isinstance(review, dict) or judgment_of(review.get("correspondence")) is not CorrespondenceState.AGREES:
+        return None
+    if snapshot is not None and review_stale(snapshot, record):
+        return None
+    # Reject counterexample declarations.
+    block = claim_block(snapshot, pin.block_id) if snapshot is not None else None
+    links = block_metadata(block).get("declaration_links", ()) if block is not None else ()
+    if any(
+        isinstance(entry, dict)
+        and entry.get("file") == target["file"]
+        and entry.get("name") == target["name"]
+        and entry.get("role") == DeclarationRole.COUNTEREXAMPLE.value
+        for entry in links
+    ):
+        return None
+    # Reject unwitnessed, vacuous, or unread theorem assumptions.
+    try:
+        assumed = stored_assumptions(record)
+    except ValueError:
+        return None
+    if assumed is not None and assumed.state not in {AssumptionState.NONE, AssumptionState.INHABITED}:
+        if assumed.state in {AssumptionState.CONTRADICTION, AssumptionState.UNREAD}:
+            return None
+        if project is None or snapshot is None:
+            return None
+        receipts = _project_receipts(owner, pin.project_id)
+        theorem = WitnessTarget(target["file"], target["name"])
+        ours_project = plan.get("lean_project") or {}
+        ours_libs = (plan.get("tool_digest"), ours_project.get("compiled_stat_sha256"))
+        witnessed = False
+        for w_file, w_name in {(entry.get("file"), entry.get("name")) for entry in links if isinstance(entry, dict)}:
+            if theorem not in witnessed_by(links, w_file, w_name):
+                continue
+            found = latest_receipt(receipts, file=w_file, name=w_name, block_id=pin.block_id)
+            if found is None or asdict(theorem) not in found["preview"].get("witness_of", ()):
+                continue
+            theirs = found["preview"]
+            theirs_libs = (theirs.get("tool_digest"), (theirs.get("lean_project") or {}).get("compiled_stat_sha256"))
+            summary, _, _ = epistemic_summary(project, snapshot, found)
+            if (
+                summary["compiles"]["check_status"] == "checked"
+                and summary["compiles"]["state"] == CompileState.COMPILED
+                and summary["axioms"]["state"] == AxiomState.CLEAN
+                and plan["source_digests"].items() <= theirs["source_digests"].items()
+                and ours_libs == theirs_libs
+            ):
+                witnessed = True
+                break
+        if not witnessed:
+            return None
     return {
         "receipt_id": pin.run_id,
         "name": target["name"],
@@ -536,13 +630,13 @@ def _provenance(project: NotebookProject, owner: Path, project_id: str) -> dict 
     return manifest
 
 
-def _preview(project: NotebookProject, owner: Path, params: dict) -> dict:
+def _preview(project: NotebookProject, owner: Path, params: dict, index_account: PinReader) -> dict:
     if "frozen_at" in params:
         raise FrozenError(FrozenErrorCode.TIME_GIVEN, FrozenStage.FREEZE, "the time of freezing is not a choice")
     if params.get("views"):
         # Export rebuilds from these parameters, so the time a person reviewed is the time that ships.
         params = {**params, "frozen_at": format_time(datetime.now(UTC))}
-    manifest, files, issues = _build(project, owner, params)
+    manifest, files, issues = _build(project, owner, params, index_account)
     token = new_id()
     review = {
         "params": params,
@@ -557,6 +651,7 @@ def _preview(project: NotebookProject, owner: Path, params: dict) -> dict:
         "revision": manifest["revision"],
         "manifest": manifest,
         "issues": issues,
+        "index_notices": _index_notices(project, params, index_account),
         "ready": not issues,
         "views": opened_views(files),
         "files": [
@@ -573,14 +668,22 @@ def _preview(project: NotebookProject, owner: Path, params: dict) -> dict:
     }
 
 
+def _index_notices(project: NotebookProject, params: dict, index_account: PinReader) -> list[str]:
+    """Why a selected Index citation has no text. For the owner's review; it is not in the package."""
+    chosen = _selected_ids(params, "block_ids")
+    return sorted({
+        view.why for view in view_pins(project, index_account) if view.anchor_block_id in chosen and view.why is not None
+    })
+
+
 def _reviewed_files(
-    project: NotebookProject, owner: Path, token: str
+    project: NotebookProject, owner: Path, token: str, index_account: PinReader
 ) -> tuple[dict, dict[str, bytes]]:
     preview_path = owner / f"preview-{token}.json"
     reviewed = json.loads(read_selected(preview_path, 8 * 1024 * 1024))
     if reviewed["source_project"] != project.read().project_id:
         raise HandoffError("preview belongs to a different project")
-    manifest, files, issues = _build(project, owner, reviewed["params"])
+    manifest, files, issues = _build(project, owner, reviewed["params"], index_account)
     if (
         issues
         or manifest["revision"] != reviewed["revision"]
@@ -590,9 +693,9 @@ def _reviewed_files(
     return manifest, files
 
 
-def _export(project: NotebookProject, owner: Path, params: dict) -> dict:
+def _export(project: NotebookProject, owner: Path, params: dict, index_account: PinReader) -> dict:
     token = _token(params["token"])
-    manifest, files = _reviewed_files(project, owner, token)
+    manifest, files = _reviewed_files(project, owner, token, index_account)
     preview_path = owner / f"preview-{token}.json"
     destination = Path(params["destination"])
     if destination.is_relative_to(owner):

@@ -22,6 +22,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -56,8 +57,11 @@ pub const ENV_PANEL_ID: &str = "SYNTH_PANEL_ID";
 /// Environment variable carrying the `0o600` SHM framebuffer file path.
 pub const ENV_PANEL_SHM_PATH: &str = "SYNTH_PANEL_SHM_PATH";
 
-/// Environment variable carrying the `0o600` Unix domain control socket path.
+/// Environment variable carrying the `0o600` Unix domain control socket path, or [`PANEL_MUX_STDIN`].
 pub const ENV_PANEL_MUX_SOCK: &str = "SYNTH_PANEL_MUX_SOCK";
+
+/// The value of [`ENV_PANEL_MUX_SOCK`] for a guest whose standard input is the connected control socket.
+pub const PANEL_MUX_STDIN: &str = "fd:0";
 
 /// Environment variable carrying the per-panel 256-bit hex bearer nonce.
 pub const ENV_PANEL_NONCE: &str = "SYNTH_PANEL_NONCE";
@@ -381,7 +385,11 @@ impl PanelGuest {
 
     /// Connect to the host `panel-surface.v1` UDS socket and immediately send the `hello` handshake.
     pub fn connect(config: GuestConfig) -> io::Result<Self> {
-        let stream = UnixStream::connect(&config.mux_sock)?;
+        let stream = if config.mux_sock.as_os_str() == PANEL_MUX_STDIN {
+            UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?)
+        } else {
+            UnixStream::connect(&config.mux_sock)?
+        };
         let mut guest = Self {
             config,
             stream,

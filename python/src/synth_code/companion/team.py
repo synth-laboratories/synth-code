@@ -306,11 +306,16 @@ def _resolve(rows, target):
     return matches[0]
 
 
-def _principal():
+def _principals():
     try:
-        return side_enrollment.worker_principal()
+        return side_enrollment.worker_principals()
     except (AdapterError, OSError, ValueError, KeyError, TypeError) as error:
         raise ValueError("manager_free_required") from error
+
+
+def _named(rows, principal):
+    """Whether the first of ROWS belongs to PRINCIPAL."""
+    return bool(rows) and rows[0]["run"].startswith(f"mgr-task-{principal}-")
 
 
 def _open(session, head, status, intent, operation, principal):
@@ -366,9 +371,11 @@ def _act(session, head, status, intent, token, revision):
 
     if intent.action in ("start", "ready", "message", "assign"):
         manager._valid(intent.text)
-        principal = _principal()
+        principals = _principals()
+        # All agents of one session have one name in the journal, so a session that 0.0.7 began keeps its own.
+        principal = next((name for name in principals if _named(rows, name)), principals[0])
     else:
-        principal = None
+        principals, principal = (None,), None
 
     # Persist only the request fingerprint and identity fields. Never infer a
     # different target after losing a pipe response or restarting the app.
@@ -376,8 +383,9 @@ def _act(session, head, status, intent, token, revision):
         if "signature" in order:
             if signature != order["signature"]:
                 raise ValueError("manager_operation_conflict")
-            if order["principal"] != principal:
+            if order["principal"] not in principals:
                 raise ValueError("manager_account_changed")
+            principal = order["principal"]
         else:
             if revision != (packet["revision"] or "empty"):
                 raise ValueError("manager_worker_changed")
@@ -394,7 +402,7 @@ def _act(session, head, status, intent, token, revision):
                 row = _resolve(rows, intent.target)
                 if intent.action in {"message", "assign"} and row["state"] in {"queued", "working", "paused"}:
                     raise ValueError("manager_agent_paused" if row["state"] == "paused" else "manager_agent_busy")
-                if principal and not row["run"].startswith(f"mgr-task-{principal}-"):
+                if principal and not _named([row], principal):
                     raise ValueError("manager_account_changed")
                 worker = {k: row[k] for k in ("number", "role", "run", "generation", "availability", "position")}
             order.update(signature=signature, worker=worker, principal=principal)

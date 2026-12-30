@@ -79,14 +79,27 @@ For a separate metadata-reduced copy, include `"portable":true` in both the prev
 | `trace_evidence` | `tex_path` (or `path`), `line` (>= 1), optional `radius` (0–25, default 8) | Reverse manuscript-to-evidence traceability resolving enclosing environments, `ev:<id>` / `% synth-evidence:` pins, Lean declarations, figures, and `.bib` entries for a `.tex` line or SyncTeX location. |
 | `audit` | optional `path` (single `.tex` file, or all project `.tex` files when omitted) | Runs a static consistency and safety audit against live evidence pins, experiment runs, Lean declarations, `.bib` files, and figure assets. |
 
+`evidence_snippet`, `insert_preview` and `manuscript_preview` write the same limits after a claim: assumptions, scope, quantifiers, definitions, open obligations, evidence against the claim, a Lean result that is linked as a restricted case, and the review of the evidence. `scope.state` says where the domain of the claim is recorded:
+
+- `recorded` — on the claim itself.
+- `on_question` — only in the assumptions of the nearest question above the claim in the outline.
+- `not_recorded` — on neither. The text states no limit, and the review shows it.
+- `unavailable` — the notebook no longer has the claim.
+
+`scope.question_id` names the question whose assumptions are used, also when the claim has other notes of its own. The TeX names it in a `% synth-question:` comment, with a short digest of the assumptions. No other relation gives a claim its question.
+
+An agent gets the citations of a draft only with access to every claim, evidence revision and figure in it, and to every question that it names: `drafted_scope` holds the scope as it was when the draft was made and `scope` the scope now. A stored scope that does not name its source is a refusal. The answer leaves out the limits of each evidence item, which quote its review.
+
 `audit` classifies findings under five `AuditKind` codes:
 
-- `stale_evidence_ref` — `ev:<id>` or `% synth-evidence:` reference whose source or pinned inputs changed.
+- `stale_evidence_ref` — `ev:<id>` or `% synth-evidence:` reference whose source or pinned inputs changed, whose pin has a later revision (`revision_changed`), or whose Lean check was reviewed after it was pinned (`review_changed`). Also a `% synth-question:` comment whose question now states other assumptions (`assumptions_changed`) or is gone (`question_missing`). A comment without a digest is `assumptions_not_recorded` under `unchecked`.
 - `unverified_formal_claim` — referenced Lean declaration lacking a current verified check or correspondence review.
 - `missing_citation_key` — citation macro referencing a key absent from project `.bib` files and `\bibitem` definitions.
 - `missing_figure_asset` — `\includegraphics` target missing, symlinked, or outside the project.
 - `unsafe_tex_directive` — disallowed TeX I/O or shell directive (`\write18`, `\immediate\write`, `\openin`, `\openout`).
 
 `status` is `consistent`, `issues` or `incomplete`. `unchecked` lists everything the audit could not read, each with a `code` and a `target`: a TeX or `.bib` file in another encoding, an unreadable run record or input, and Lean files that are unreadable, too large or past the limit. An audit without issues that could not read everything is `incomplete`, never `consistent`.
+
+`notices` is information and never an issue: it changes neither `status`, `issue_count` nor `counts`. The one code is `agent_text_not_edited`: the passage under a `% synth-block:` or `% synth-evidence:` comment still has words of an agent that the owner accepted and nobody edited since, in the notebook or in the paper. It gives `file`, `line`, `target` (the notebook line) and in `detail` the `page_id`, the UTF-16 `ranges` of the line and when it was `accepted`. It names no agent and no conversation. If the record of writers can not be read, `unchecked` has `writers_unreadable`. See [who wrote each part of a line](notebook-authorship.md).
 
 `read` on `.tex` files also returns `evidence_consistency` and indexed `sections` (`line`, `title`).

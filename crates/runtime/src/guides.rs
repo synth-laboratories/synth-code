@@ -237,7 +237,7 @@ pub(crate) const INDEX_PATH: &str = "guides/index";
 /// The core tool that returns one guide in full.
 pub(crate) const TOOL: &str = "read_guide";
 
-pub(crate) const TOOL_DESCRIPTION: &str = "Read one agent guide in full by name. The guide index in your instructions lists every guide you can read, with its size and pack. Read a pack's guide before using that pack: glyph-views before writing synth-code-view.toml and calling glyph_mount (only for staged Hillclimb .toml launches, requiring both glyph and hillclimb; for local offline evals or already-registered Glyph sources use workspace_evaluate, glyph_summarize, or queue_to(role=\"visualizer\", ...)), tui-control before changing the terminal with ui.";
+pub(crate) const TOOL_DESCRIPTION: &str = "Read one agent guide in full by its name in the guide index, and open the tools it names. Read a pack's guide before using that pack: glyph-views before writing synth-code-view.toml for a staged Hillclimb launch, tui-control before changing the terminal with ui.";
 
 pub(crate) const TOOL_SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string","description":"A guide name from the guide index."}},"required":["name"],"additionalProperties":false}"#;
 
@@ -293,6 +293,12 @@ pub(crate) fn read(
         "sha256": guide.sha256(),
         "content": guide.body,
     }))
+}
+
+/// The core tools named by the guide a `read_guide` call asked for; none for a guide it refuses.
+pub(crate) fn named_tools(arguments: &str) -> Vec<&'static str> {
+    serde_json::from_str::<ReadArgs>(arguments).ok().and_then(|args| find(&args.name))
+        .filter(|guide| guide.audience() == Some(Audience::Agent)).map(Guide::tools).unwrap_or_default()
 }
 
 /// The transcript target of a `read_guide` call: the guide name, or the tool name when the

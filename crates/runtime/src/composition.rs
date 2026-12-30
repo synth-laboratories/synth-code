@@ -657,6 +657,10 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<jobs::Claim>> {
         if crate::delegation::drop_read_wake(db, &run, &id, &role, cause)? {
             continue;
         }
+        // Its account is signed out: a block here would need the owner after the sign-in.
+        if crate::accounts::waits(db, &run, &role, crate::accounts::StartedBy::Fact(cause)).unwrap_or(false) {
+            continue;
+        }
         match crate::roles::turn(db, &run, &id, &role, cause) {
             Err(error) if crate::journal_contention(&error) => return Err(error),
             Err(error)

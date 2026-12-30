@@ -16,12 +16,24 @@ from mcp import ClientSession
 from mcp.types import PaginatedRequestParams
 
 from ..limits import LIMITS
+from ..native import product_version
 from .refusal import Code, McpRefusal, Stage
 from .registry import Home, ServerDef, classify, policy_for
 
 
 def canonical(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def check_tool(raw: dict[str, Any]) -> None:
+    name = raw.get("name")
+    if not isinstance(name, str) or not name or "." in name or not name.isprintable() or any(c.isspace() for c in name):
+        raise McpRefusal(Code.TRANSPORT_FAILED, Stage.CATALOG, "ambiguous tool name")
+    if len(canonical(raw)) > LIMITS.mcp_host_stdout_bytes_max:
+        raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "tool metadata exceeds host limit")
+    for field in ("inputSchema", "outputSchema", "description", "input_schema", "output_schema"):
+        if len(canonical(raw.get(field))) > LIMITS.mcp_schema_bytes_max:
+            raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, f"tool {field} over mcp_schema_bytes_max")
 
 
 async def list_tools(session: ClientSession) -> list[dict[str, Any]]:
@@ -34,11 +46,10 @@ async def list_tools(session: ClientSession) -> list[dict[str, Any]]:
         result = await session.list_tools(params=params)
         for tool in result.tools:
             raw = tool.model_dump(mode="json", by_alias=True, exclude_none=True)
-            if len(canonical(raw.get("inputSchema", {}))) > LIMITS.mcp_schema_bytes_max:
-                raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, f"tool {tool.name!r} input schema over mcp_schema_bytes_max")
+            check_tool(raw)
+            if len(tools) >= LIMITS.mcp_catalog_tools_max:
+                raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "catalog over mcp_catalog_tools_max tools")
             tools.append(raw)
-        if len(tools) > LIMITS.mcp_catalog_tools_max:
-            raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "catalog over mcp_catalog_tools_max tools")
         cursor = result.nextCursor
         if cursor is None:
             return tools
@@ -51,6 +62,10 @@ async def list_tools(session: ClientSession) -> list[dict[str, Any]]:
 
 
 def build(server: ServerDef, instructions: str, raw_tools: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(canonical(instructions)) > LIMITS.mcp_schema_bytes_max or len(raw_tools) > LIMITS.mcp_catalog_tools_max:
+        raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "catalog exceeds metadata limit")
+    for raw in raw_tools:
+        check_tool(raw)
     policy = policy_for(server)
     tools = []
     for raw in sorted(raw_tools, key=lambda t: t["name"]):
@@ -95,10 +110,16 @@ def _pin_dir(home: Home, server: ServerDef) -> Path:
     return home.private_dir(home.state / "catalogs" / server.id)
 
 
+def _latest(server: ServerDef) -> str:
+    """The file that a new turn reads. A bundled server changes with the product, so a list that another
+    version kept is not used: the first call after an update would be refused as drift."""
+    return f"latest-{product_version()}.json" if server.bundled else "latest.json"
+
+
 def pin(home: Home, server: ServerDef, catalog: dict[str, Any]) -> None:
     directory = _pin_dir(home, server)
     name = catalog["digest"].removeprefix("sha256:")
-    for target in (directory / f"{name}.json", directory / "latest.json"):
+    for target in (directory / f"{name}.json", directory / _latest(server)):
         tmp = directory / f".{target.name}.{secrets.token_hex(4)}.tmp"
         tmp.write_bytes(canonical(catalog))
         os.replace(tmp, target)
@@ -106,19 +127,30 @@ def pin(home: Home, server: ServerDef, catalog: dict[str, Any]) -> None:
 
 def forget_latest(home: Home, server: ServerDef) -> None:
     """Make the next `catalog` op fetch. A turn that pinned a digest still finds its own file."""
-    (home.state / "catalogs" / server.id / "latest.json").unlink(missing_ok=True)
+    (home.state / "catalogs" / server.id / _latest(server)).unlink(missing_ok=True)
 
 
 def pinned(home: Home, server: ServerDef, digest: str | None) -> dict[str, Any] | None:
     directory = home.state / "catalogs" / server.id
     if digest is None:
-        path = directory / "latest.json"
+        path = directory / _latest(server)
     else:
         name = digest.removeprefix("sha256:")
         if not re.fullmatch(r"[0-9a-f]{64}", name):
             return None
         path = directory / f"{name}.json"
-    return json.loads(path.read_bytes()) if path.is_file() else None
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict) or data.get("identity") != server.identity or data.get("server") != server.id:
+        return None
+    if len(canonical(data.get("instructions"))) > LIMITS.mcp_schema_bytes_max:
+        return None
+    if not isinstance(data.get("tools"), list) or len(data["tools"]) > LIMITS.mcp_catalog_tools_max:
+        return None
+    for tool in data["tools"]:
+        check_tool(tool)
+    return data
 
 
 # Standard BM25 constants (Robertson/Zaragoza).
@@ -138,11 +170,14 @@ def _hit(server: str, tool: dict[str, Any]) -> dict[str, Any]:
 def _exact(catalogs: list[dict[str, Any]], query: str, permits) -> list[dict[str, Any]]:
     """A query equal to a tool name, or to `server.tool`, names that tool: it ranks first."""
     wanted = query.strip()
+    owner, dot, name = wanted.partition(".")
     return [
         _hit(catalog["server"], tool)
         for catalog in catalogs
         for tool in catalog["tools"]
-        if permits(catalog["server"], tool["name"]) and wanted in (tool["name"], f"{catalog['server']}.{tool['name']}")
+        if permits(catalog["server"], tool["name"])
+        and (not dot or catalog["server"] == owner)
+        and tool["name"] == (name if dot else wanted)
     ]
 
 
@@ -159,6 +194,8 @@ def shown(catalogs: list[dict[str, Any]], always: dict[str, tuple[str, ...]], pe
 def search(catalogs: list[dict[str, Any]], query: str, limit: int, permits) -> list[dict[str, Any]]:
     """Exact names first, then BM25 over tool names (weighted double) and full descriptions."""
     exact = _exact(catalogs, query, permits)
+    if re.fullmatch(r"[a-z0-9][a-z0-9_-]*[.][^.\s]+", query.strip()):
+        return exact[:limit]
     named = {(hit["server"], hit["tool"]) for hit in exact}
     docs = []
     for catalog in catalogs:

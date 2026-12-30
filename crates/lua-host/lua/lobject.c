@@ -11,6 +11,7 @@
 
 
 #include <float.h>
+#include <limits.h>
 #include <locale.h>
 #include <math.h>
 #include <stdarg.h>
@@ -89,6 +90,7 @@ lu_byte luaO_codeparam (unsigned int p) {
 l_mem luaO_applyparam (lu_byte p, l_mem x) {
   int m = p & 0xF;  /* mantissa */
   int e = (p >> 4);  /* exponent */
+  lua_assert(x >= 0);
   if (e > 0) {  /* normalized? */
     e--;  /* correct exponent */
     m += 0x10;  /* correct mantissa; maximum value is 0x1F */
@@ -258,16 +260,29 @@ static lua_Number lua_strx2number (const char *s, char **endptr) {
   *endptr = cast_charp(s);  /* valid up to here */
   e *= 4;  /* each digit multiplies/divides value by 2^4 */
   if (*s == 'p' || *s == 'P') {  /* exponent part? */
-    int exp1 = 0;  /* exponent value */
+    unsigned exp1 = 0;  /* exponent value */
     int neg1;  /* exponent sign */
     s++;  /* skip 'p' */
     neg1 = isneg(&s);  /* sign */
     if (!lisdigit(cast_uchar(*s)))
       return l_mathop(0.0);  /* invalid; must have at least one digit */
-    while (lisdigit(cast_uchar(*s)))  /* read exponent */
-      exp1 = exp1 * 10 + *(s++) - '0';
-    if (neg1) exp1 = -exp1;
-    e += exp1;
+    while (lisdigit(cast_uchar(*s))) {  /* read exponent */
+      if (exp1 < (UINT_MAX - 9) / 10)  /* avoid overflows */
+        exp1 = exp1 * 10 + cast_uint(*s - '0');
+      s++;
+    }
+    if (neg1) {
+      if (e < cast_int(exp1 - cast_uint(INT_MAX)))
+        e = INT_MIN;
+      else
+        e -= cast_int(exp1);
+    }
+    else {
+      if (e > cast_int(cast_uint(INT_MAX) - exp1))
+        e = INT_MAX;
+      else
+        e += cast_int(exp1);
+    }
     *endptr = cast_charp(s);  /* valid up to here */
   }
   if (neg) r = -r;
@@ -280,7 +295,8 @@ static lua_Number lua_strx2number (const char *s, char **endptr) {
 
 /* maximum length of a numeral to be converted to a number */
 #if !defined (L_MAXLENNUM)
-#define L_MAXLENNUM	200
+#define L_MAXLENNUM  \
+  (1024 >= l_floatatt(MAX_10_EXP) ? 1024u : (l_floatatt(MAX_10_EXP) + 200u))
 #endif
 
 /*
@@ -317,12 +333,14 @@ static const char *l_str2d (const char *s, lua_Number *result) {
   int mode = pmode ? ltolower(cast_uchar(*pmode)) : 0;
   if (mode == 'n')  /* reject 'inf' and 'nan' */
     return NULL;
+  if (strlen(s) > L_MAXLENNUM)
+    return NULL;  /* string too long; fail */
   endptr = l_str2dloc(s, result, mode);  /* try to convert */
   if (endptr == NULL) {  /* failed? may be a different locale */
     char buff[L_MAXLENNUM + 1];
     const char *pdot = strchr(s, '.');
-    if (pdot == NULL || strlen(s) > L_MAXLENNUM)
-      return NULL;  /* string too long or no dot; fail */
+    if (pdot == NULL)
+      return NULL;  /* no dot; fail */
     strcpy(buff, s);  /* copy string to buffer */
     buff[pdot - s] = lua_getlocaledecpoint();  /* correct decimal point */
     endptr = l_str2dloc(buff, result, mode);  /* try again */
@@ -508,7 +526,8 @@ static void initbuff (lua_State *L, BuffFS *buff) {
 
 /*
 ** Push final result from 'luaO_pushvfstring'. This function may raise
-** errors explicitly or through memory errors, so it must run protected.
+** errors explicitly or through allocation errors, so it must run
+** protected.
 */
 static void pushbuff (lua_State *L, void *ud) {
   BuffFS *buff = cast(BuffFS*, ud);
@@ -536,8 +555,10 @@ static void pushbuff (lua_State *L, void *ud) {
 static const char *clearbuff (BuffFS *buff) {
   lua_State *L = buff->L;
   const char *res;
-  if (luaD_rawrunprotected(L, pushbuff, buff) != LUA_OK)  /* errors? */
-    res = NULL;  /* error message is on the top of the stack */
+  if (luaD_rawrunprotected(L, pushbuff, buff) != LUA_OK) {  /* errors? */
+    luaD_seterrorobj(L, LUA_ERRMEM, L->top.p);
+    res = NULL;
+  }
   else
     res = getstr(tsvalue(s2v(L->top.p - 1)));
   if (buff->b != buff->space)  /* using dynamic buffer? */
@@ -662,11 +683,7 @@ const char *luaO_pushvfstring (lua_State *L, const char *fmt, va_list argp) {
 const char *luaO_pushfstring (lua_State *L, const char *fmt, ...) {
   const char *msg;
   va_list argp;
-  va_start(argp, fmt);
-  msg = luaO_pushvfstring(L, fmt, argp);
-  va_end(argp);
-  if (msg == NULL)  /* error? */
-    luaD_throw(L, LUA_ERRMEM);
+  pushvfstring(L, argp, fmt, msg);
   return msg;
 }
 

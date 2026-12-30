@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from importlib import import_module
+from types import ModuleType
+
+from ._event_ledger import (
+    EventClaim,
+    EventLedger,
+    EventReceipt,
+)
 from .bundle import DEFAULT_HOST_DEPS, build_bundle, verify_bundle
 from .bundle_models import (
     BUNDLE_LOCK_FILENAME,
@@ -42,6 +50,7 @@ from .contracts import (
     MAX_PAYLOAD_BYTES,
     PUBLIC_SDK_API_VERSION,
     ActivationMode,
+    AgentDiscoveryContract,
     AgentRoleContract,
     ApprovalTier,
     Capability,
@@ -53,6 +62,7 @@ from .contracts import (
     GrantRequestSpec,
     JsonObject,
     JsonValue,
+    McpSurfaceContract,
     PlatformTarget,
     PluginKind,
     PluginManifest,
@@ -77,6 +87,29 @@ from .contracts import (
     parse_semver,
     validate_version_range,
     version_satisfies,
+)
+from .event_catalog import (
+    EventAction,
+    EventCatalog,
+    EventConsumer,
+    EventContract,
+    EventDenied,
+    EventLifetime,
+    EventScope,
+    board_events,
+    observation_events,
+)
+from .events import (
+    PLUGIN_EVENT_SCHEMA_VERSION,
+    DeliveryStatus,
+    EventDeliveryReceipt,
+    EventRouter,
+    EventSubscription,
+    OverflowPolicy,
+    PluginEventEnvelope,
+    ProfileGrantContext,
+    SubscriberKind,
+    WakePolicy,
 )
 from .manifest import load_plugin_manifest, parse_plugin_manifest
 from .packaging import PackageManager, PrivateRegistry
@@ -104,8 +137,18 @@ from .schemas import (
     TypedRpcBoundary,
     assert_no_private_sdk_imports,
     validate_manifest_semantics,
+    verify_skill_integrity,
 )
 
+# Make the authoring modules available through the package without loading them on startup.
+_MODULES: dict[str, str] = {
+    "explorer": "synth_code.plugin_sdk.explorer",
+    "explorer_view": "synth_code.plugin_sdk.explorer_view",
+    "job_replay": "synth_code.plugin_sdk.job_replay",
+    "job_rules": "synth_code.plugin_sdk.job_rules",
+    "lineage": "synth_code.plugin_sdk.lineage",
+    "ui": "synth_code.plugin_sdk.ui",
+}
 __all__ = (
     "BUNDLE_LOCK_FILENAME",
     "BUNDLE_SCHEMA_VERSION",
@@ -115,8 +158,10 @@ __all__ = (
     "MAX_DECLARATIONS",
     "MAX_MANIFEST_BYTES",
     "MAX_PAYLOAD_BYTES",
+    "PLUGIN_EVENT_SCHEMA_VERSION",
     "PUBLIC_SDK_API_VERSION",
     "ActivationMode",
+    "AgentDiscoveryContract",
     "AgentRoleContract",
     "ApprovalTier",
     "BundleFormat",
@@ -128,9 +173,23 @@ __all__ = (
     "CompatibilityReport",
     "ComputeMode",
     "DataSourceContract",
+    "DeliveryStatus",
     "DependencySpec",
     "DiscoveredPlugin",
     "EvaluatorContract",
+    "EventAction",
+    "EventCatalog",
+    "EventClaim",
+    "EventConsumer",
+    "EventContract",
+    "EventDeliveryReceipt",
+    "EventDenied",
+    "EventLedger",
+    "EventLifetime",
+    "EventReceipt",
+    "EventRouter",
+    "EventScope",
+    "EventSubscription",
     "GrantDiff",
     "GrantRequestSpec",
     "HostCompatibilityProfile",
@@ -142,6 +201,8 @@ __all__ = (
     "LocalChangeReceipt",
     "LocalPluginHost",
     "LockedDependency",
+    "McpSurfaceContract",
+    "OverflowPolicy",
     "PackageCompatibility",
     "PackageError",
     "PackageErrorCode",
@@ -149,6 +210,7 @@ __all__ = (
     "PackageProvenance",
     "PlatformTarget",
     "PluginContext",
+    "PluginEventEnvelope",
     "PluginKind",
     "PluginLoadReceipt",
     "PluginManifest",
@@ -156,6 +218,7 @@ __all__ = (
     "PolicyConstraintContract",
     "PolicyEffect",
     "PrivateRegistry",
+    "ProfileGrantContext",
     "ProjectionContract",
     "RecoveryReceipt",
     "RegistryEntry",
@@ -173,6 +236,7 @@ __all__ = (
     "ServiceRequirementContract",
     "SettingsSchemaSpec",
     "SkillContract",
+    "SubscriberKind",
     "ToolContract",
     "TransportMode",
     "TriggerContract",
@@ -183,23 +247,39 @@ __all__ = (
     "ViewContract",
     "ViewDensity",
     "ViewPrimitive",
+    "WakePolicy",
     "WorkflowContract",
     "WorkspaceAccess",
     "apply_local_change",
     "assert_no_private_sdk_imports",
+    "board_events",
     "build_bundle",
     "build_compat_examples",
     "check_plugin_compatibility",
     "compute_plugin_tree_digest",
     "discover_plugins",
+    "explorer",
+    "explorer_view",
+    "job_replay",
+    "job_rules",
+    "lineage",
     "load_plugin_manifest",
+    "observation_events",
     "parse_plugin_manifest",
     "parse_semver",
     "preview_local_change",
     "run_author_suite",
     "scaffold_plugin",
+    "ui",
     "validate_manifest_semantics",
     "validate_version_range",
     "verify_bundle",
+    "verify_skill_integrity",
     "version_satisfies",
 )
+
+
+def __getattr__(name: str) -> ModuleType:
+    if name not in _MODULES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return import_module(_MODULES[name])

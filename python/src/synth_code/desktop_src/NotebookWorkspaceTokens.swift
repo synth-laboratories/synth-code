@@ -4,6 +4,11 @@ import AppKit
 
 @MainActor
 final class NotebookReferenceTokens: NSObject, @preconcurrency NSLayoutManagerDelegate {
+  /// The link to a page. A name that more pages have needs the identity of its page.
+  nonisolated static func link(_ title: String, _ id: String, shared: Bool) -> String {
+    "[[" + title + (shared ? "|" + id : "") + "]]"
+  }
+
   struct Token: Equatable {
     let range: NSRange
     let words: String

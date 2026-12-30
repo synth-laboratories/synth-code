@@ -273,7 +273,8 @@ fn core_withdrawal_refuses_settings_for_the_exact_model() -> Result<()> {
     let provider = Provider::ChatGptSubscription;
     let provider_id = provider.id();
     let withdrawn = crate::model_routes::provider("chatgpt-subscription").context("routes")?.default_model();
-    let alternative = "gpt-6.3-astra";
+    let alternative = "gpt-5.4";
+    assert_ne!(withdrawn, alternative);
     let select_withdrawn = select_req(provider_id, withdrawn, None, Some(ServiceTier::Standard));
     let select_alternative = select_req(provider_id, alternative, None, Some(ServiceTier::Standard));
     let expect_withdrawn = |error: anyhow::Error| {

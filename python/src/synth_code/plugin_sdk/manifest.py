@@ -18,6 +18,7 @@ from .contracts import (
     MAX_PAYLOAD_BYTES,
     PUBLIC_SDK_API_VERSION,
     ActivationMode,
+    AgentDiscoveryContract,
     AgentRoleContract,
     ApprovalTier,
     Capability,
@@ -28,6 +29,7 @@ from .contracts import (
     EvaluatorContract,
     GrantRequestSpec,
     JsonObject,
+    McpSurfaceContract,
     PlatformTarget,
     PluginKind,
     PluginManifest,
@@ -51,7 +53,7 @@ from .contracts import (
     parse_semver,
     validate_version_range,
 )
-from .schemas import validate_manifest_semantics
+from .schemas import validate_manifest_semantics, verify_skill_integrity
 
 __all__ = (
     "load_plugin_manifest",
@@ -59,6 +61,7 @@ __all__ = (
 )
 
 _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOML_LINE_RE = re.compile(r"at line (\d+)")
 _WIDENING_POLICY_EFFECTS = frozenset({"allow", "grant", "permit", "widen", "elevate"})
 
@@ -317,10 +320,9 @@ class _StrictReader:
 
     def parse_tool(self, value: object, field: str) -> ToolContract:
         tbl = self.table(
-            value,
-            field,
+            value, field,
             ("id", "name", "description", "approval", "input_schema_ref", "output_schema_ref"),
-            ("compute_exposure",),
+            ("compute_exposure", "aliases", "intents"),
         )
         return ToolContract(
             id=self.identifier(tbl["id"], f"{field}.id"),
@@ -328,26 +330,81 @@ class _StrictReader:
             description=self.non_empty_str(tbl["description"], f"{field}.description"),
             approval=self.choice(tbl["approval"], f"{field}.approval", ApprovalTier),
             input_schema_ref=self.identifier(tbl["input_schema_ref"], f"{field}.input_schema_ref"),
-            output_schema_ref=self.identifier(
-                tbl["output_schema_ref"], f"{field}.output_schema_ref"
-            ),
-            compute_exposure=(
-                self.non_empty_str(tbl["compute_exposure"], f"{field}.compute_exposure")
-                if "compute_exposure" in tbl
-                else "none"
-            ),
+            output_schema_ref=self.identifier(tbl["output_schema_ref"], f"{field}.output_schema_ref"),
+            compute_exposure=self.non_empty_str(tbl["compute_exposure"], f"{field}.compute_exposure") if "compute_exposure" in tbl else "none",
+            aliases=self.strings(tbl["aliases"], f"{field}.aliases") if "aliases" in tbl else (),
+            intents=self.strings(tbl["intents"], f"{field}.intents") if "intents" in tbl else (),
         )
 
+    def _safe_rel_path(self, value: object, field: str) -> str:
+        path = self.non_empty_str(value, field)
+        if "\x00" in path or path.startswith("/") or "\\" in path or ".." in Path(path).parts:
+            raise self.fail(field, "path must be a safe relative POSIX path")
+        return path
+
     def parse_skill(self, value: object, field: str) -> SkillContract:
-        tbl = self.table(value, field, ("id", "path", "audience", "description"))
-        path = self.non_empty_str(tbl["path"], f"{field}.path")
-        if path.startswith("/") or ".." in Path(path).parts:
-            raise self.fail(f"{field}.path", "skill path must be a safe relative path")
+        tbl = self.table(
+            value, field, ("id", "path", "audience", "description"),
+            ("uri", "sha256", "size_bytes", "references", "reference_digests", "reference_sizes"),
+        )
+        path = self._safe_rel_path(tbl["path"], f"{field}.path")
+        uri = self.non_empty_str(tbl["uri"], f"{field}.uri") if "uri" in tbl else None
+        if uri is not None and not uri.startswith("skill://"):
+            raise self.fail(f"{field}.uri", "skill uri must start with skill://")
+        sha = self.non_empty_str(tbl["sha256"], f"{field}.sha256") if "sha256" in tbl else None
+        if sha is not None and _SHA256_RE.fullmatch(sha) is None:
+            raise self.fail(f"{field}.sha256", "skill sha256 must be 64 lowercase hex characters")
+        size = self.integer(tbl["size_bytes"], f"{field}.size_bytes", minimum=1, maximum=MAX_PAYLOAD_BYTES) if "size_bytes" in tbl else None
+        refs = tuple(self._safe_rel_path(r, f"{field}.references") for r in self.strings(tbl["references"], f"{field}.references")) if "references" in tbl else ()
+        ref_set, ref_digests, ref_sizes = set(refs), {}, {}
+        for key, raw_map, is_digest in (("reference_digests", tbl.get("reference_digests"), True), ("reference_sizes", tbl.get("reference_sizes"), False)):
+            if raw_map is None:
+                continue
+            if not isinstance(raw_map, dict):
+                raise self.fail(f"{field}.{key}", f"{key} must be a table")
+            for rk, rv in raw_map.items():
+                rpath = self._safe_rel_path(rk, f"{field}.{key}")
+                if rpath not in ref_set:
+                    raise self.fail(f"{field}.{key}", f"undeclared skill reference {rpath!r}")
+                if is_digest:
+                    dval = self.non_empty_str(rv, f"{field}.{key}.{rpath}")
+                    if _SHA256_RE.fullmatch(dval) is None:
+                        raise self.fail(f"{field}.{key}.{rpath}", "reference sha256 must be 64 lowercase hex characters")
+                    ref_digests[rpath] = dval
+                else:
+                    ref_sizes[rpath] = self.integer(rv, f"{field}.{key}.{rpath}", minimum=1, maximum=MAX_PAYLOAD_BYTES)
         return SkillContract(
-            id=self.identifier(tbl["id"], f"{field}.id"),
-            path=path,
+            id=self.identifier(tbl["id"], f"{field}.id"), path=path,
             audience=self.non_empty_str(tbl["audience"], f"{field}.audience"),
             description=self.non_empty_str(tbl["description"], f"{field}.description"),
+            uri=uri, sha256=sha, size_bytes=size, references=refs,
+            reference_digests=ref_digests, reference_sizes=ref_sizes,
+        )
+
+    def parse_agent_discovery(self, value: object, field: str) -> AgentDiscoveryContract:
+        tbl = self.table(value, field, ("summary",), ("intents", "aliases", "limitations", "default_skill"))
+        return AgentDiscoveryContract(
+            summary=self.non_empty_str(tbl["summary"], f"{field}.summary"),
+            intents=self.strings(tbl["intents"], f"{field}.intents") if "intents" in tbl else (),
+            aliases=self.strings(tbl["aliases"], f"{field}.aliases") if "aliases" in tbl else (),
+            limitations=self.strings(tbl["limitations"], f"{field}.limitations") if "limitations" in tbl else (),
+            default_skill=self.identifier(tbl["default_skill"], f"{field}.default_skill") if "default_skill" in tbl else None,
+        )
+
+    def parse_mcp_surface(self, value: object, field: str) -> McpSurfaceContract:
+        tbl = self.table(value, field, (), ("expose", "tools", "docs", "skills", "ui_apps", "resources"))
+        tools = self.identifiers(tbl["tools"], f"{field}.tools") if "tools" in tbl else ()
+        docs = tuple(self._safe_rel_path(p, f"{field}.docs") for p in self.strings(tbl["docs"], f"{field}.docs")) if "docs" in tbl else ()
+        skills = self.identifiers(tbl["skills"], f"{field}.skills") if "skills" in tbl else ()
+        ui_apps = self.strings(tbl["ui_apps"], f"{field}.ui_apps") if "ui_apps" in tbl else ()
+        resources = self.strings(tbl["resources"], f"{field}.resources") if "resources" in tbl else ()
+        expose = (
+            self.boolean(tbl["expose"], f"{field}.expose")
+            if "expose" in tbl
+            else bool(tools or docs or skills or ui_apps or resources)
+        )
+        return McpSurfaceContract(
+            tools=tools, docs=docs, skills=skills, ui_apps=ui_apps, resources=resources, expose=expose,
         )
 
     def parse_source(self, value: object, field: str) -> DataSourceContract:
@@ -630,7 +687,9 @@ def parse_plugin_manifest(
             "settings",
             "services",
             "requires",
+            "agent",
             "agents",
+            "mcp",
             "tools",
             "skills",
             "data_sources",
@@ -747,6 +806,8 @@ def parse_plugin_manifest(
         projections=reader.array(root.get("projections", []), "projections", reader.parse_projection),
         policies=reader.array(root.get("policies", []), "policies", reader.parse_policy),
         schemas=schemas,
+        agent=reader.parse_agent_discovery(root["agent"], "agent") if "agent" in root else None,
+        mcp=reader.parse_mcp_surface(root["mcp"], "mcp") if "mcp" in root else None,
     )
     validate_manifest_semantics(manifest)
     return manifest
@@ -776,11 +837,13 @@ def load_plugin_manifest(
                     "view file cannot be a symlink",
                 )
             views_toml[f"views/{view_file.name}"] = _package_text(plugin_dir, f"views/{view_file.name}")
-    return parse_plugin_manifest(
+    manifest = parse_plugin_manifest(
         _package_text(plugin_dir, "plugin.toml"),
         views_toml=views_toml,
         enforce_current_api=enforce_current_api,
     )
+    verify_skill_integrity(manifest, plugin_dir)
+    return manifest
 
 
 def _package_text(plugin_dir: Path, name: str) -> str:

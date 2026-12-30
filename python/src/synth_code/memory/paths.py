@@ -12,6 +12,7 @@ from ..memory_paths import (
     Scope,
     StoreName,
     memory_home,
+    session_home,
 )
 
 __all__ = [
@@ -24,4 +25,5 @@ __all__ = [
     "Scope",
     "StoreName",
     "memory_home",
+    "session_home",
 ]

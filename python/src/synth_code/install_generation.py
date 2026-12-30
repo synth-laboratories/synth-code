@@ -36,7 +36,7 @@ __all__ = [
 PACKAGE = "synth-code"
 ENTRYPOINTS = ("synth-code", "synth-code-daemon")
 UNFINISHED = "unfinished"
-VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.dev\d{10})?", re.ASCII)
+VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.dev[1-9]\d{0,3})?", re.ASCII)
 # Mirrored in limits.toml (source = "installer").
 PROBE_TIMEOUT_SECONDS = 20
 _TEMPORARY_LINK = re.compile(r"\.(?:current|synth-code|synth-code-daemon)\.[0-9a-f]{32}")
@@ -61,6 +61,11 @@ def _probe(launcher: Path) -> subprocess.CompletedProcess[str]:
         )) from cause
 
 
+def _launcher_version(output: str) -> str | None:
+    match = re.fullmatch(r"Synth Code (\S+) · (?:stable|nightly|beta)\n?", output)
+    return match[1] if match and VERSION.fullmatch(match[1]) else None
+
+
 def installed_release(root: Path, bin_dir: Path) -> Installed | None:
     """The version this user runs now, or None where there is none."""
     managed = (root / "current").is_symlink()
@@ -73,12 +78,12 @@ def installed_release(root: Path, bin_dir: Path) -> Installed | None:
         return Installed(launcher, None)
     if probe.returncode:
         return Installed(launcher, None)
-    match = re.fullmatch(r"Synth Code (\S+) · (?:stable|nightly|beta)\n?", probe.stdout)
-    if match is None or not VERSION.fullmatch(match[1]):
+    version = _launcher_version(probe.stdout)
+    if version is None:
         raise InstallRefused("installed_build_not_a_release", "verify", (
             f"{launcher} is a development build. Remove it before you install a release."
         ))
-    return Installed(launcher, match[1])
+    return Installed(launcher, version)
 
 
 def outcome(root: Path, bin_dir: Path) -> str:
@@ -94,12 +99,15 @@ def outcome(root: Path, bin_dir: Path) -> str:
     return f"Nothing was changed. Synth Code {installed.version} still works."
 
 
-def verify_launcher(launcher: Path) -> None:
-    if _probe(launcher).returncode:
+def verify_launcher(launcher: Path) -> str | None:
+    """Verify startup and return the declared release, if recognized, from the same probe."""
+    probe = _probe(launcher)
+    if probe.returncode:
         raise InstallRefused("launcher_unavailable", "verify", (
             f"{launcher.resolve()} does not start on this computer. "
             "Report it: https://github.com/synth-laboratories/synth-code/issues"
         ))
+    return _launcher_version(probe.stdout)
 
 
 @contextmanager
@@ -172,15 +180,50 @@ def prepare(root: Path, version: str) -> Path:
     return generation
 
 
-def sweep(root: Path, bin_dir: Path) -> None:
-    """Remove what a killed install left. The caller holds the lock, so none is running."""
+def _used_generations(root: Path) -> set[Path]:
     current = root / "current"
-    used = {current.resolve(), (current / "previous").resolve()} if current.is_symlink() else set()
-    for marker in (root / "versions").glob(f"*/{UNFINISHED}"):
+    if not current.is_symlink() or not current.exists():
+        return set()
+    active = current.resolve()
+    used = {active}
+    previous = active / "previous"
+    if previous.is_symlink() and previous.exists():
+        used.add(previous.resolve())
+    return used
+
+
+def _remove_generation_dir(path: Path, versions_root: Path, *, ignore_errors: bool = False) -> None:
+    resolved_root = versions_root.resolve()
+    resolved_path = path.resolve()
+    if resolved_path == resolved_root or not resolved_path.is_relative_to(resolved_root):
+        return
+    shutil.rmtree(resolved_path, ignore_errors=ignore_errors)
+
+
+def _prune_superseded(root: Path) -> None:
+    """Remove finished generations no longer reachable from current or current/previous."""
+    used = _used_generations(root)
+    versions = root / "versions"
+    if not used or not versions.is_dir():
+        return
+    for entry in versions.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if entry.resolve() in used or (entry / UNFINISHED).exists():
+            continue
+        _remove_generation_dir(entry, versions)
+
+
+def sweep(root: Path, bin_dir: Path) -> None:
+    """Remove what a killed install left and prune old superseded generations. The caller holds the lock."""
+    versions = root / "versions"
+    used = _used_generations(root)
+    for marker in versions.glob(f"*/{UNFINISHED}"):
         if marker.parent.resolve() in used:
             marker.unlink()
         else:
-            shutil.rmtree(marker.parent)
+            _remove_generation_dir(marker.parent, versions)
+    _prune_superseded(root)
     for folder in (root, bin_dir):
         for link in folder.glob(".*") if folder.is_dir() else ():
             if link.is_symlink() and _TEMPORARY_LINK.fullmatch(link.name):
@@ -195,15 +238,25 @@ def _remove_loose_launchers(root: Path, bin_dir: Path) -> None:
                 link.unlink()
 
 
+def _is_dangling_symlink(path: Path) -> bool:
+    return path.is_symlink() and not path.exists()
+
+
 def _adopt(root: Path, bin_dir: Path) -> Path:
-    """Describe a plain uv installation as a generation without changing it."""
+    """Describe a plain uv or macOS app 'Install CLI' installation as a generation without changing it."""
     adopted = prepare(root, "legacy")
-    (adopted / "bin").mkdir()
-    for name in ENTRYPOINTS:
-        launcher = bin_dir / name
-        if not launcher.is_symlink() or not launcher.exists():
-            raise _conflict(launcher)
-        (adopted / "bin" / name).symlink_to(launcher.resolve(strict=True))
+    try:
+        (adopted / "bin").mkdir()
+        for name in ENTRYPOINTS:
+            launcher = bin_dir / name
+            if name != PACKAGE and (not os.path.lexists(launcher) or _is_dangling_symlink(launcher)):
+                continue
+            if not launcher.is_symlink() or not launcher.exists():
+                raise _conflict(launcher)
+            (adopted / "bin" / name).symlink_to(launcher.resolve(strict=True))
+    except BaseException:
+        _remove_generation_dir(adopted, root / "versions", ignore_errors=True)
+        raise
     return adopted
 
 
@@ -223,11 +276,11 @@ def take_over(root: Path, bin_dir: Path, generation: Path, installed: Installed 
     else:
         previous = adopted = _adopt(root, bin_dir) if installed is not None else None
     for link, destination in _launchers(root, bin_dir).items():
-        if os.path.lexists(link) and not _is_link_to(link, destination) and (
-            previous is None or link.resolve() != (previous / "bin" / link.name).resolve()
-        ):
-            raise _conflict(link)
-    if previous is not None and previous != generation and installed is not None and installed.version is not None:
+        if os.path.lexists(link) and not _is_link_to(link, destination) and not _is_dangling_symlink(link):
+            prior_launcher = previous / "bin" / link.name if previous is not None else None
+            if prior_launcher is None or not prior_launcher.exists() or link.resolve() != prior_launcher.resolve():
+                raise _conflict(link)
+    if previous is not None and previous != generation.resolve() and installed is not None and installed.version is not None:
         (generation / "previous").symlink_to(previous)
     if adopted is not None:
         activate(current, adopted)
@@ -238,10 +291,11 @@ def take_over(root: Path, bin_dir: Path, generation: Path, installed: Installed 
     for finished in (generation, adopted):
         if finished is not None:
             (finished / UNFINISHED).unlink(missing_ok=True)
+    _prune_superseded(root)
 
 
 def withdraw(root: Path, bin_dir: Path, generation: Path) -> None:
     """Undo an install that stopped, unless it already took over."""
-    if (root / "current").resolve() != generation:
+    if (root / "current").resolve() != generation.resolve():
         shutil.rmtree(generation)
     sweep(root, bin_dir)

@@ -177,6 +177,8 @@ def encode_claim(claim: Claim) -> dict[str, object]:
     return {
         "state": str(claim.state), "pairs": claim.pairs, "complete": claim.complete, "mean_delta": claim.mean_delta,
         "standard_error": claim.standard_error,
+        **({"paired_interval": claim.paired_interval} if claim.paired_interval is not None else {}),
+        **({"reported_ci": claim.reported_ci} if claim.reported_ci is not None else {}),
     }
 
 

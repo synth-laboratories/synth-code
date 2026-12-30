@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import re
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -16,10 +17,10 @@ from .contracts import (
     Capability,
     JsonObject,
     PluginManifest,
-    PolicyEffect,
     SdkErrorCode,
     SdkValidationError,
 )
+from .job_contracts import ToolPin, check_tool_limits
 from .manifest import load_plugin_manifest
 from .schemas import (
     RpcCallReceipt,
@@ -44,6 +45,80 @@ TriggerHandler = Callable[[JsonObject], Mapping[str, Any] | None]
 EvaluatorHandler = Callable[[JsonObject], JsonObject]
 ProjectionHandler = Callable[[JsonObject], JsonObject]
 CleanupCallback = Callable[[], None]
+
+_DEDUPE_WINDOW = 512
+_MAX_HEADLESS_TEMPLATE_CHARS = 1024
+_MAX_HEADLESS_VALUE_CHARS = 1024
+_MAX_HEADLESS_RENDER_CHARS = 2048
+_SAFE_PLACEHOLDER_KEY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_FORBIDDEN_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]"
+)
+
+
+def _sanitize_headless_text(value: str, *, max_chars: int) -> str:
+    cleaned = _ANSI_ESCAPE_RE.sub("", value)
+    cleaned = _FORBIDDEN_CONTROL_RE.sub("", cleaned)
+    if len(cleaned) > max_chars:
+        return cleaned[:max_chars]
+    return cleaned
+
+
+def _safe_scalar_value(value: Any) -> str | None:
+    if value is None:
+        return "unavailable"
+    if isinstance(value, (str, int, float, bool)):
+        return _sanitize_headless_text(str(value), max_chars=_MAX_HEADLESS_VALUE_CHARS)
+    return None
+
+
+def _format_headless_template(template: str, values: Mapping[str, str]) -> str | None:
+    """Expand simple `{key}` placeholders linearly without str.format_map width or attribute evaluation."""
+    if len(template) > _MAX_HEADLESS_TEMPLATE_CHARS:
+        return None
+    out: list[str] = []
+    total = 0
+    i = 0
+    n = len(template)
+    while i < n:
+        ch = template[i]
+        if ch == "{":
+            if i + 1 < n and template[i + 1] == "{":
+                piece = "{"
+                i += 2
+            else:
+                end = template.find("}", i + 1)
+                if end == -1:
+                    return None
+                key = template[i + 1 : end]
+                if not _SAFE_PLACEHOLDER_KEY_RE.fullmatch(key):
+                    return None
+                piece = values.get(key, "unavailable")
+                i = end + 1
+        elif ch == "}":
+            if i + 1 < n and template[i + 1] == "}":
+                piece = "}"
+                i += 2
+            else:
+                return None
+        else:
+            next_open = template.find("{", i)
+            next_close = template.find("}", i)
+            stops = [pos for pos in (next_open, next_close) if pos != -1]
+            stop = min(stops) if stops else n
+            piece = template[i:stop]
+            i = stop
+        remaining = _MAX_HEADLESS_RENDER_CHARS - total
+        if remaining <= 0:
+            break
+        if len(piece) > remaining:
+            out.append(piece[:remaining])
+            total = _MAX_HEADLESS_RENDER_CHARS
+            break
+        out.append(piece)
+        total += len(piece)
+    return "".join(out)
 
 
 class PluginScope(StrEnum):
@@ -301,10 +376,26 @@ def _restore_files(plugin_dir: Path, backup: Mapping[str, bytes]) -> None:
 class LocalPluginHost:
     """Headless offline host for testing, reloading, and undoing public SDK plugins."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, activation_allowed: Callable[[], bool] | None = None) -> None:
+        self._activation_allowed = activation_allowed
         self._active: dict[str, _ActivePlugin] = {}
-        self._seen_dedupe_keys: set[tuple[str, str, str]] = set()
+        self._seen_dedupe_keys: dict[tuple[str, str], dict[bytes, None]] = {}
         self._module_counter = 0
+
+    def _check_activation(self, plugin_id: str, *, field: str = "entrypoint") -> None:
+        """Recheck host-owned authority at each transition to plugin code."""
+        if self._activation_allowed is not None and self._activation_allowed() is not True:
+            if plugin_id in self._active:
+                try:
+                    self.unload(plugin_id)
+                except SdkValidationError:
+                    pass
+            raise SdkValidationError(
+                SdkErrorCode.PERMISSION_DENIED,
+                plugin_id,
+                field,
+                "package approval is no longer current",
+            )
 
     def _activate_directory(
         self,
@@ -316,6 +407,7 @@ class LocalPluginHost:
         history: list[_PluginSnapshot],
     ) -> _ActivePlugin:
         manifest = load_plugin_manifest(plugin_dir)
+        self._check_activation(manifest.id)
         assert_no_private_sdk_imports(plugin_dir, plugin_id=manifest.id)
         missing_grants = manifest.grants.capabilities - approved_grants
         if missing_grants:
@@ -365,6 +457,7 @@ class LocalPluginHost:
             module = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = module
             try:
+                self._check_activation(manifest.id)
                 spec.loader.exec_module(module)
                 register_fn = getattr(module, func_name, None)
                 if not callable(register_fn):
@@ -374,6 +467,7 @@ class LocalPluginHost:
                         "entrypoint",
                         f"entrypoint callable {func_name!r} not found in {rel_file!r}",
                     )
+                self._check_activation(manifest.id)
                 register_fn(ctx)
             except SdkValidationError:
                 self._run_cleanups(ctx)
@@ -513,6 +607,7 @@ class LocalPluginHost:
             )
             self._active[plugin_id] = restored
             raise
+        self._forget_events(plugin_id)
         self._active[plugin_id] = updated
         return PluginLoadReceipt(
             plugin_id=plugin_id,
@@ -547,6 +642,7 @@ class LocalPluginHost:
             generation=current.generation + 1,
             history=remaining_history,
         )
+        self._forget_events(plugin_id)
         self._active[plugin_id] = restored
         return PluginLoadReceipt(
             plugin_id=plugin_id,
@@ -557,7 +653,13 @@ class LocalPluginHost:
             approved_grants=restored.approved_grants,
         )
 
+    def _forget_events(self, plugin_id: str) -> None:
+        for key in tuple(self._seen_dedupe_keys):
+            if key[0] == plugin_id:
+                del self._seen_dedupe_keys[key]
+
     def unload(self, plugin_id: str) -> int:
+        self._forget_events(plugin_id)
         if plugin_id not in self._active:
             return 0
         active = self._active.pop(plugin_id)
@@ -585,6 +687,16 @@ class LocalPluginHost:
     def get_manifest(self, plugin_id: str) -> PluginManifest:
         return self._loaded(plugin_id, "plugin").manifest
 
+    def pin_tool(self, plugin_id: str, tool_id: str, payload: JsonObject) -> ToolPin:
+        self._check_activation(plugin_id, field=f"tools.{tool_id}")
+        active = self._loaded(plugin_id, f"tools.{tool_id}")
+        spec = next((t for t in active.manifest.tools if t.id == tool_id), None)
+        if spec is None or tool_id not in active.ctx.tools:
+            raise SdkValidationError(
+                SdkErrorCode.EXECUTION_REFUSED, plugin_id, tool_id, "unregistered job tool",
+            )
+        return ToolPin.capture(active.manifest, spec, active.revision_digest, active.settings, payload)
+
     def invoke_tool(
         self,
         plugin_id: str,
@@ -592,7 +704,9 @@ class LocalPluginHost:
         payload: JsonObject,
         *,
         approved_tiers: frozenset[ApprovalTier] = frozenset({ApprovalTier.READ}),
+        before_dispatch: Callable[[ToolPin], None] | None = None,
     ) -> RpcCallReceipt:
+        self._check_activation(plugin_id, field=f"tools.{tool_id}")
         active = self._loaded(plugin_id, f"tools.{tool_id}")
         tool_spec = next((t for t in active.manifest.tools if t.id == tool_id), None)
         if tool_spec is None or tool_id not in active.ctx.tools:
@@ -610,36 +724,19 @@ class LocalPluginHost:
                 f"tool requires {tool_spec.approval.value} approval tier",
                 expected=tool_spec.approval.value,
             )
-        # Enforce narrowing policy constraints on limits/denials before calling tool handler.
-        for policy in active.manifest.policies:
-            if (
-                policy.effect is PolicyEffect.DENY
-                and policy.target_capability in active.approved_grants
-                and policy.target_capability is Capability.COMPUTE_REQUEST
-                and tool_spec.approval is ApprovalTier.PAID_SPEND
-            ):
+        check_tool_limits(active.manifest, active.approved_grants, tool_spec, payload)
+        if before_dispatch is not None:
+            payload, _ = SchemaCatalog(plugin_id, active.manifest.schemas).validate_object(
+                tool_spec.input_schema_ref, tool_id, payload, error_code=SdkErrorCode.INPUT_INVALID,
+            )
+            before_dispatch(ToolPin.capture(
+                active.manifest, tool_spec, active.revision_digest, active.settings, payload,
+            ))
+            self._check_activation(plugin_id, field=f"tools.{tool_id}")
+            if self._loaded(plugin_id, tool_id) is not active:
                 raise SdkValidationError(
-                    SdkErrorCode.PERMISSION_DENIED,
-                    plugin_id,
-                    f"policies.{policy.id}",
-                    f"denied by policy constraint: {policy.reason}",
+                    SdkErrorCode.EXECUTION_REFUSED, plugin_id, tool_id, "plugin changed during admission",
                 )
-            if policy.effect is not PolicyEffect.LIMIT:
-                continue
-            seeds, steps = payload.get("seeds"), payload.get("steps")
-            for what, asked, allowed in (
-                ("seed count exceeds", len(seeds) if isinstance(seeds, list) else None, policy.max_seeds),
-                ("steps exceed", steps if isinstance(steps, int) else None, policy.max_steps),
-            ):
-                if asked is not None and allowed is not None and asked > allowed:
-                    raise SdkValidationError(
-                        SdkErrorCode.PERMISSION_DENIED,
-                        plugin_id,
-                        f"policies.{policy.id}",
-                        f"{what} policy limit {allowed}",
-                        expected=allowed,
-                        actual=asked,
-                    )
         return active.rpc.call(
             subject=f"tool:{tool_id}",
             input_schema_ref=tool_spec.input_schema_ref,
@@ -651,6 +748,7 @@ class LocalPluginHost:
     def invoke_evaluator(
         self, plugin_id: str, evaluator_id: str, payload: JsonObject
     ) -> RpcCallReceipt:
+        self._check_activation(plugin_id, field=f"evaluators.{evaluator_id}")
         active = self._loaded(plugin_id, f"evaluators.{evaluator_id}")
         ev_spec = next((e for e in active.manifest.evaluators if e.id == evaluator_id), None)
         if ev_spec is None or evaluator_id not in active.ctx.evaluators:
@@ -667,6 +765,7 @@ class LocalPluginHost:
         )
 
     def call_service(self, plugin_id: str, service_id: str, method: str, payload: JsonObject) -> RpcCallReceipt:
+        self._check_activation(plugin_id, field=f"services.{service_id}.{method}")
         active = self._loaded(plugin_id, f"services.{service_id}")
         spec = next((s for s in active.manifest.services if s.id == service_id), None)
         handler = active.ctx.services.get((service_id, method))
@@ -687,6 +786,7 @@ class LocalPluginHost:
         self, plugin_id: str, projection_id: str, state: JsonObject | None, events: list[JsonObject]
     ) -> JsonObject:
         """``handler({"state": …, "events": […]})`` returns the next state, which must fit its schema."""
+        self._check_activation(plugin_id, field=f"projections.{projection_id}")
         active = self._loaded(plugin_id, f"projections.{projection_id}")
         spec = next((p for p in active.manifest.projections if p.id == projection_id), None)
         handler = active.ctx.projections.get(projection_id)
@@ -709,6 +809,7 @@ class LocalPluginHost:
     ) -> tuple[TriggerDeliveryReceipt, ...]:
         receipts: list[TriggerDeliveryReceipt] = []
         for plugin_id, active in sorted(self._active.items()):
+            self._check_activation(plugin_id, field=f"events.{event_type}")
             for trigger in active.manifest.triggers:
                 if trigger.event_type != event_type:
                     continue
@@ -728,8 +829,10 @@ class LocalPluginHost:
                         )
                     )
                     continue
-                seen_id = (plugin_id, trigger.id, resolved_key)
-                if seen_id in self._seen_dedupe_keys:
+                # A mount's short replay window is separate from durable journal custody.
+                window = self._seen_dedupe_keys.setdefault((plugin_id, trigger.id), {})
+                seen_id = hashlib.sha256(resolved_key.encode("utf-8")).digest()
+                if seen_id in window:
                     receipts.append(
                         TriggerDeliveryReceipt(
                             plugin_id=plugin_id,
@@ -756,8 +859,16 @@ class LocalPluginHost:
                         )
                     )
                     continue
+                self._check_activation(plugin_id, field=f"triggers.{trigger.id}")
                 outcome = handler(dict(payload))
-                self._seen_dedupe_keys.add(seen_id)
+                self._check_activation(plugin_id, field=f"triggers.{trigger.id}")
+                if self._active.get(plugin_id) is not active:
+                    raise SdkValidationError(
+                        SdkErrorCode.EXECUTION_REFUSED, plugin_id, trigger.id, "mount changed during delivery"
+                    )
+                if len(window) >= _DEDUPE_WINDOW:
+                    del window[next(iter(window))]
+                window[seen_id] = None
                 if outcome and outcome.get("wake") is True:
                     receipts.append(
                         TriggerDeliveryReceipt(
@@ -790,6 +901,7 @@ class LocalPluginHost:
         self, plugin_id: str, view_id: str, measurement: Mapping[str, Any]
     ) -> str:
         """Render a declarative view using its text fallback without any UI dependency."""
+        self._check_activation(plugin_id, field=f"views.{view_id}")
         manifest = self.get_manifest(plugin_id)
         view = next((v for v in manifest.views if v.id == view_id), None)
         if view is None:
@@ -799,14 +911,19 @@ class LocalPluginHost:
                 f"views.{view_id}",
                 f"unknown view {view_id!r}",
             )
-        safe_values = {k: ("unavailable" if v is None else v) for k, v in measurement.items()}
-        try:
-            return view.text_fallback.format_map(_DefaultMissingMap(safe_values))
-        except (KeyError, ValueError):
-            pairs = ", ".join(f"{k}={v}" for k, v in sorted(safe_values.items()))
-            return f"{view.title}: {pairs}"
-
-
-class _DefaultMissingMap(dict[str, Any]):
-    def __missing__(self, key: str) -> str:
-        return "unavailable"
+        safe_values: dict[str, str] = {}
+        for key, value in measurement.items():
+            if not isinstance(key, str):
+                continue
+            scalar = _safe_scalar_value(value)
+            if scalar is not None:
+                safe_values[key] = scalar
+        rendered = _format_headless_template(view.text_fallback, safe_values)
+        if rendered is not None:
+            return _sanitize_headless_text(rendered, max_chars=_MAX_HEADLESS_RENDER_CHARS)
+        safe_title = _sanitize_headless_text(view.title, max_chars=256)
+        pairs = ", ".join(
+            f"{_sanitize_headless_text(k, max_chars=64)}={v}" for k, v in sorted(safe_values.items())
+        )
+        fallback = f"{safe_title}: {pairs}" if pairs else safe_title
+        return _sanitize_headless_text(fallback, max_chars=_MAX_HEADLESS_RENDER_CHARS)

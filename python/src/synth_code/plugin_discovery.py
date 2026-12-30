@@ -63,7 +63,8 @@ from .side_agents_preference import default_preference_state_dir
 __all__ = [
     "LayerConfigBundle", "apply_config_gate", "capabilities_from_manifest", "companion_records",
     "discover_downloaded_packs", "discover_mcp_servers",
-    "extract_activity", "hash_directory_metadata", "load_checkout_manifest", "load_layer_configs",
+    "extract_activity", "hash_directory_metadata", "is_reverse_projected_mcp_server",
+    "load_checkout_manifest", "load_layer_configs",
     "plugins_root", "provider_capabilities_for", "resolve_pack_config",
 ]
 
@@ -497,6 +498,43 @@ def discover_downloaded_packs(context: RegistryContext, layer_maps: LayerConfigB
     return records
 
 
+_SELF_PROJECTED_ORIGINS = frozenset({"synth-code", "synth-code-local", "synth-code-self", "synth_code"})
+
+
+def is_reverse_projected_mcp_server(
+    server_id: str,
+    raw: Mapping[str, Any] | None,
+    *,
+    local_endpoint_url: str | None = None,
+) -> str | None:
+    """Detect reverse-projection loops where Synth Code would re-discover its own serve-mcp server."""
+    if not isinstance(raw, Mapping):
+        return None
+    if raw.get("x_synth_projected") is True or raw.get("reverse_projected") is True:
+        return "marked_self_projected"
+    depth = raw.get("projection_depth")
+    if isinstance(depth, int) and not isinstance(depth, bool) and depth >= 1:
+        return "projection_depth_exceeded"
+    for key in ("projected_from", "origin", "server_name"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip().lower() in _SELF_PROJECTED_ORIGINS:
+            return f"{key}_self_projection"
+    if server_id.strip().lower() in _SELF_PROJECTED_ORIGINS:
+        return "self_server_id"
+    command = raw.get("command")
+    args = raw.get("args")
+    tokens = [command] if isinstance(command, str) else []
+    if isinstance(args, list):
+        tokens.extend(item for item in args if isinstance(item, str))
+    names = {token.strip().casefold() for token in tokens}
+    if "serve-mcp" in names and any("synth-code" in name or "synth_code" in name for name in names):
+        return "stdio_serve_mcp_self_loop"
+    endpoint = str(raw.get("url") or raw.get("endpoint") or "").strip().rstrip("/")
+    if local_endpoint_url and endpoint and endpoint == local_endpoint_url.strip().rstrip("/"):
+        return "local_endpoint_self_loop"
+    return None
+
+
 def discover_mcp_servers(context: RegistryContext, layer_maps: LayerConfigBundle) -> list[PluginRecord]:
     from .mcp_host.registry import default_mcp_home
 
@@ -520,13 +558,19 @@ def discover_mcp_servers(context: RegistryContext, layer_maps: LayerConfigBundle
         except (PluginRegistryError, tomllib.TOMLDecodeError) as error:
             code = error.code if isinstance(error, PluginRegistryError) else "mcp_config_invalid"
             last_error = PluginError(code, "discover", type(error).__name__, str(error))
+        loop_cause = is_reverse_projected_mcp_server(server_id, raw)
+        if loop_cause is not None and last_error is None:
+            last_error = PluginError(
+                "reverse_projection_loop", "discover", loop_cause,
+                f"refused self-projected MCP server {server_id!r}",
+            )
         transport = str((raw or {}).get("transport", "streamable_http"))
         effective_config = resolve_layered_config(
-            pkg_id, built_in={"enabled": raw is not None, "scope": EffectiveScope.USER.value, "network": transport != "stdio"},
+            pkg_id, built_in={"enabled": raw is not None and loop_cause is None, "scope": EffectiveScope.USER.value, "network": transport != "stdio"},
             user=user_map.get(pkg_id), project=project_map.get(pkg_id), session=session_map.get(pkg_id),
             extra_errors=[d for d in global_diags if d.key in (None, pkg_id)], config_files=config_files,
         )
-        ok = raw is not None and effective_config.valid
+        ok = raw is not None and loop_cause is None and effective_config.valid
         refusal = last_error.code if last_error else (None if effective_config.valid else "plugin_config_invalid")
         records.append(
             PluginRecord(

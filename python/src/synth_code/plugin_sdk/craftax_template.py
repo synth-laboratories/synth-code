@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+
 __all__ = ("craftax_scaffold_files",)
 
-def _craftax_plugin_toml(plugin_id: str) -> str:
+def _craftax_plugin_toml(plugin_id: str, *, pinned_skill: bytes | None) -> str:
+    minimum = 'min_host_version = "0.0.6"'
+    pin = ""
+    if pinned_skill is not None:
+        minimum = 'min_host_version = "0.0.8"'
+        pin = f'\nsha256 = "{hashlib.sha256(pinned_skill).hexdigest()}"\nsize_bytes = {len(pinned_skill)}'
+
     return f'''id = "{plugin_id}"
 version = "0.1.0"
 sdk_api = 1
-min_host_version = "0.0.6"
+{minimum}
 kind = "multi_client"
 activation = "explicit"
 description = "Monitor Craftax experiments, compute paired confidence intervals, and wake Advisor on statistically meaningful gains."
@@ -99,7 +107,7 @@ compute_exposure = "read_only_local"
 
 [[skills]]
 id = "paired_comparison"
-path = "SKILL.md"
+path = "SKILL.md"{pin}
 audience = "agent"
 description = "Matched-seed paired confidence interval protocol for Craftax evaluations."
 
@@ -157,6 +165,18 @@ reason = "Keep local Craftax comparisons bounded to 12 seeds and 1,200 steps."
 type = "object"
 additionalProperties = false
 required = ["trial_id", "baseline", "candidate"]
+
+[[schemas.paired_eval_input.examples]]
+trial_id = "paired-local"
+candidate_revision = "candidate-1"
+baseline = [
+    {{seed = 1, survival_steps = 100, achievements = 1}},
+    {{seed = 2, survival_steps = 110, achievements = 2}},
+]
+candidate = [
+    {{seed = 1, survival_steps = 111, achievements = 2}},
+    {{seed = 2, survival_steps = 119, achievements = 2}},
+]
 
 [schemas.paired_eval_input.properties.trial_id]
 type = "string"
@@ -315,18 +335,32 @@ _T_CRIT_95: dict[int, float] = {
 def _t_critical_95(df: int) -> float:
     if df <= 0:
         return float("inf")
-    if df in _T_CRIT_95:
-        return _T_CRIT_95[df]
-    for bound in sorted(_T_CRIT_95):
-        if df <= bound:
-            return _T_CRIT_95[bound]
-    return 1.96
+    # A smaller tabulated df gives a conservative interval between entries.
+    return _T_CRIT_95[max(bound for bound in _T_CRIT_95 if bound <= df)]
+
+
+def _measurement(value: Any) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("expected a finite trial measurement")
+    return float(value)
+
+
+def _by_seed(rows: list[Any]) -> dict[int, Any]:
+    indexed = {}
+    for row in rows:
+        seed = row["seed"]
+        if type(seed) is not int or seed in indexed:
+            raise ValueError("expected unique integer seeds in each trial arm")
+        _measurement(row["survival_steps"])
+        _measurement(row["achievements"])
+        indexed[seed] = row
+    return indexed
 
 
 def _mean(values: list[float]) -> float | None:
     if not values:
         return None
-    return round(sum(values) / len(values), 4)
+    return round(_measurement(sum(values) / len(values)), 4)
 
 
 def evaluate_paired_trials(payload: JsonObject, *, default_min_gain: float = 15.0) -> JsonObject:
@@ -334,14 +368,14 @@ def evaluate_paired_trials(payload: JsonObject, *, default_min_gain: float = 15.
     trial_id = str(payload["trial_id"])
     baseline_rows = list(payload["baseline"])  # type: ignore[arg-type]
     candidate_rows = list(payload["candidate"])  # type: ignore[arg-type]
-    min_gain = float(payload.get("min_survival_gain", default_min_gain))  # type: ignore[arg-type]
+    min_gain = _measurement(payload.get("min_survival_gain", default_min_gain))
     label = payload.get("label")
 
+    base_by_seed = _by_seed(baseline_rows)
+    cand_by_seed = _by_seed(candidate_rows)
     raw_base_mean = _mean([float(r["survival_steps"]) for r in baseline_rows])
     raw_cand_mean = _mean([float(r["survival_steps"]) for r in candidate_rows])
 
-    base_by_seed = {int(r["seed"]): r for r in baseline_rows}
-    cand_by_seed = {int(r["seed"]): r for r in candidate_rows}
     shared_seeds = sorted(set(base_by_seed) & set(cand_by_seed))
     mismatch = set(base_by_seed) != set(cand_by_seed)
 
@@ -622,14 +656,34 @@ def test_synthetic_positive_control_wakes_advisor_once_and_deduplicates_replay()
 '''
 
 
-
-
-def craftax_scaffold_files(plugin_id: str) -> dict[str, str]:
-    return {
-        "plugin.toml": _craftax_plugin_toml(plugin_id),
+def craftax_scaffold_files(plugin_id: str, *, agent_usable: bool = False) -> dict[str, str]:
+    skill = _craftax_skill_md(plugin_id)
+    files = {
+        "plugin.toml": _craftax_plugin_toml(plugin_id, pinned_skill=skill.encode() if agent_usable else None),
         "plugin.py": _craftax_plugin_py(),
-        "SKILL.md": _craftax_skill_md(plugin_id),
+        "SKILL.md": skill,
         "views/survival.toml": _survival_view_toml(),
         "views/achievements.toml": _achievements_view_toml(),
         "tests/test_evaluation.py": _craftax_test_py(),
     }
+    if agent_usable:
+        files["plugin.toml"] += """
+[agent]
+summary = "Compare Craftax policies on matched seeds."
+intents = ["Did the candidate beat the baseline on matched seeds?"]
+limitations = ["Local measurements only. No training or job submission."]
+default_skill = "paired_comparison"
+
+[mcp]
+expose = true
+tools = ["craftax_evaluate"]
+docs = ["docs/overview.md"]
+skills = ["paired_comparison"]
+"""
+        files["docs/overview.md"] = (
+            "# Craftax evaluation\n\n"
+            "Use craftax_evaluate to compare baseline and candidate results on the same seeds. "
+            "Report the paired survival gain and its confidence interval. "
+            "This tool reads local measurements and cannot launch a job.\n"
+        )
+    return files

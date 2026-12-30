@@ -152,9 +152,7 @@ final class NotebookCommunity {
 
   private func offline(_ request: NotebookObject) async throws -> NotebookObject {
     let service = service
-    return try await Task.detached(priority:.userInitiated) {
-      try service.community(request)
-    }.value
+    return try await NotebookService.background(request) { try service.community($0) }
   }
 
   private func current(_ fence: UUID) throws {

@@ -205,7 +205,7 @@ def source_display_label(source: RateLimitSource) -> str:
     return {
         RateLimitSource.SYNTH: "Synth",
         RateLimitSource.CHATGPT: "ChatGPT",
-        RateLimitSource.BYOK: "BYOK",
+        RateLimitSource.BYOK: "Your key",
         RateLimitSource.LOCAL: "Local",
         RateLimitSource.CUSTOM: "Provider",
     }[source]

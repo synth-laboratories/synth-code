@@ -7,29 +7,35 @@ written by ``codex login``. Never reads or accepts ``OPENAI_API_KEY`` or API-key
 from __future__ import annotations
 
 import base64
+import errno
+import hashlib
 import json
 import os
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib import error, request
 
 from . import dev_wire, shoal
-from .chatgpt_usage import UsageReply, read_usage
+from .chatgpt_usage import UsageReadFault, UsageReply, read_usage
 from .limits import LIMITS
 from .model_catalog_schema import SupportState
 from .model_routes import provider_routes
+from .omission import clip_chars
 from .process_group import signal_group
-from .provider_frames import AdapterBudgets
-from .provider_problem import TRANSIENT, ProviderProblem
+from .provider_fault import Code, Fault, ProviderFault
+from .provider_frames import AdapterBudgets, _redact
+from .provider_problem import TRANSIENT, ProviderProblem, TransientCode
+from .provider_resend import until_answered
 
 __all__ = [
     "CHATGPT_CODEX_ORIGIN",
@@ -43,6 +49,7 @@ __all__ = [
     "CodexAuth",
     "ModelSpec",
     "SchemaIncompatibility",
+    "account_fingerprint",
     "account_usage_reply",
     "audit_tool_schema_strictness",
     "audit_tool_schemas",
@@ -57,6 +64,7 @@ __all__ = [
     "status",
     "step_body",
     "synth_profile_dir",
+    "usage_session_current",
 ]
 
 PROVIDER_ID = "chatgpt-subscription"
@@ -255,10 +263,20 @@ _KNOWN_PLANS: Mapping[str, str] = {
 
 @dataclass(frozen=True, slots=True)
 class CodexAuth:
-    access_token: str
+    access_token: str = field(repr=False)
     account_id: str | None
     plan: str | None
     path: Path
+
+
+def account_fingerprint(scope: str, auth: CodexAuth) -> str:
+    """Detect a change of account. Never grant access based on a token's unverified claims."""
+    claims = _jwt_claims(auth.access_token)
+    subject = _clean_token(claims.get("sub")) if claims else None
+    # Without stable identity a resumed step needs the very same credential.
+    principal = [auth.account_id, subject] if auth.account_id or subject else [auth.access_token]
+    material = json.dumps(["notebook.codex.v1", scope, principal], separators=(",", ":"))
+    return scope + "." + hashlib.sha256(material.encode()).hexdigest()
 
 
 def synth_profile_dir() -> Path:
@@ -268,7 +286,7 @@ def synth_profile_dir() -> Path:
     return synth_chatgpt_dir()
 
 
-def auth_path() -> Path:
+def auth_path() -> Path | None:
     """Resolve the active ChatGPT `auth.json` without ever copying external Codex credentials."""
     from .auth_session.profiles import resolve_chatgpt_auth_path
 
@@ -338,9 +356,12 @@ def _clean_token(value: object) -> str | None:
 
 def read_auth(path: Path | None = None) -> CodexAuth:
     """Read and validate Codex OAuth subscription credentials from ``auth.json``."""
-    target = (path or auth_path()).expanduser()
+    chosen = path or auth_path()
+    if chosen is None:
+        raise shoal.ShoalError("codex_auth_missing")
+    target = chosen.expanduser()
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(target, flags)
     except FileNotFoundError as exc:
         raise shoal.ShoalError("codex_auth_missing") from exc
@@ -365,26 +386,24 @@ def read_auth(path: Path | None = None) -> CodexAuth:
         raise shoal.ShoalError("codex_auth_invalid")
     tokens = doc.get("tokens") if isinstance(doc.get("tokens"), Mapping) else {}
     oauth = doc.get("oauth") if isinstance(doc.get("oauth"), Mapping) else {}
-    access_token = next(
-        (
-            token
-            for candidate in (tokens.get("access_token"), doc.get("access_token"), oauth.get("access_token"))
-            if (token := _clean_token(candidate)) is not None
-        ),
-        None,
-    )
+
+    def credential(field: str) -> str | None:
+        # External profiles may mirror credentials in different layouts. Never
+        # combine contradictory records into a new token and workspace pair.
+        values = {_clean_token(source.get(field)) for source in (tokens, doc, oauth)}
+        values.discard(None)
+        if len(values) > 1:
+            raise shoal.ShoalError("codex_auth_invalid")
+        return next(iter(values), None)
+
+    if doc.get("auth_mode") == "apikey":
+        raise shoal.ShoalError("codex_auth_missing")
+    access_token = credential("access_token")
     if access_token is None:
         raise shoal.ShoalError("codex_auth_missing")
     if _ran_out(access_token):
         raise shoal.ShoalError("codex_auth_expired")
-    account_id = next(
-        (
-            cleaned
-            for candidate in (tokens.get("account_id"), doc.get("account_id"), oauth.get("account_id"))
-            if (cleaned := _clean_token(candidate)) is not None
-        ),
-        None,
-    )
+    account_id = credential("account_id")
     plan = next(
         (
             parsed
@@ -449,7 +468,26 @@ def _format_window(window: object, default_label: str) -> str | None:
     return f"{pct} {label}"
 
 
+def _openai_blocked() -> str | None:
+    from . import company_blocks
+
+    try:
+        return company_blocks.reason(company_blocks.companies_at(CHATGPT_WHAM_USAGE_URL))
+    except company_blocks.BlocksUnreadable as exc:
+        return str(exc)
+
+
+def usage_session_current(auth: CodexAuth, path: Path | None = None) -> bool:
+    """A profile can be replaced or disconnected while the usage GET is in flight."""
+    try:
+        return (read_auth() if path is None else read_auth(path)) == auth
+    except shoal.ShoalError:
+        return False
+
+
 def account_usage_reply(auth: CodexAuth, *, opener=None) -> UsageReply:
+    if _openai_blocked() is not None:
+        return UsageReply(auth.plan, None, UsageReadFault.REFUSED)
     headers = {
         "Authorization": f"Bearer {auth.access_token}",
         "Accept": "application/json",
@@ -513,7 +551,22 @@ def desktop_usage(*, account_epoch: int | None = None) -> dict:
         if resolved_epoch is not None:
             result["account_epoch"] = resolved_epoch
         return result
+    if _openai_blocked() is not None:
+        result = {"connected": True, "windows": []}
+        if resolved_epoch is not None:
+            result["account_epoch"] = resolved_epoch
+            if auth.account_id:
+                result["account_id"] = auth.account_id
+            result["partial"] = True
+            result["reason"] = "company_blocked"
+            result["usage_label"] = "Usage unavailable"
+        return result
     _, limits = _usage_payload(auth)
+    if (limits or resolved_epoch is not None) and not usage_session_current(auth):
+        changed = {"connected": False, "windows": []}
+        if resolved_epoch is not None:
+            changed["account_epoch"] = resolved_epoch
+        return changed
     windows = _usage_windows(limits or {})
     result = {"connected": True, "windows": windows}
     if resolved_epoch is not None:
@@ -580,6 +633,8 @@ def status(*, path: Path | None = None, probe_usage: bool = False):
             return AccountStatus("Sign-in expired", (("Sign in", "Run /login codex (codex login)"),))
         return AccountStatus("Auth invalid", (("Cause", exc.code),))
     plan, windows = _probe_usage(auth) if probe_usage else (auth.plan, None)
+    if probe_usage and not usage_session_current(auth, path):
+        return status(path=path, probe_usage=False)
     details: list[tuple[str, str]] = [("Plan", plan or "ChatGPT subscription")]
     if windows:
         details.append(("Allowance", windows))
@@ -620,26 +675,111 @@ def _codex_environment(binary: str, codex_home: Path) -> dict[str, str]:
                   "PATH": os.pathsep.join(filter(None, (env.get("PATH"), str(Path(binary).parent))))}
 
 
-def _run_unattended(argv: list[str], env: Mapping[str, str], cwd: Path, cancelled: Callable[[], bool]) -> int | None:
-    """Run a sign-in that has no terminal. Its output must not reach the caller's pipe. None when CANCELLED ended it."""
-    child = subprocess.Popen(argv, env=dict(env), cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
-    while True:
-        try:
-            return child.wait(timeout=0.1)
-        except subprocess.TimeoutExpired:
-            if not cancelled():
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _terminate_process_group(child: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    """Stop CHILD's entire process group cleanly: SIGTERM -> grace -> SIGKILL."""
+    if child.poll() is not None:
+        return
+    grace = LIMITS.rex_lua_listener_stop_grace_seconds
+    for stop in (signal.SIGTERM, signal.SIGKILL):
+        signal_group(child.pid, stop)
+        with suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=grace)
+            return
+    with suppress(subprocess.TimeoutExpired):
+        child.wait(timeout=LIMITS.transport_child_exit_seconds)
+
+
+def _terminate_interactive_child(child: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    """Stop an interactive TTY child cleanly without assuming it owns a new session."""
+    if child.poll() is not None:
+        return
+    grace = LIMITS.rex_lua_listener_stop_grace_seconds
+    with suppress(ProcessLookupError, OSError):
+        child.terminate()
+    with suppress(subprocess.TimeoutExpired):
+        child.wait(timeout=grace)
+        return
+    with suppress(ProcessLookupError, OSError):
+        child.kill()
+    with suppress(subprocess.TimeoutExpired):
+        child.wait(timeout=LIMITS.transport_child_exit_seconds)
+
+
+def _run_bounded_group(argv: list[str], env: Mapping[str, str], cwd: Path, *, timeout: float) -> int:
+    """Run ARGV in its own session with a bounded wall-clock timeout and group cleanup."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return subprocess.run(
+            argv,
+            env=dict(env),
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=timeout,
+            start_new_session=True,
+        ).returncode
+    child = subprocess.Popen(
+        argv,
+        env=dict(env),
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        return child.wait(timeout=timeout)
+    except BaseException:
+        _terminate_process_group(child)
+        raise
+
+
+def _run_unattended(
+    argv: list[str],
+    env: Mapping[str, str],
+    cwd: Path,
+    cancelled: Callable[[], bool],
+    *,
+    timeout_seconds: float | None = None,
+) -> int | None:
+    """Run a sign-in that has no terminal. Its output must not reach the caller's pipe. None when CANCELLED or timed out."""
+    budget = timeout_seconds if timeout_seconds is not None else LIMITS.mcp_auth_timeout_seconds
+    deadline = time.monotonic() + budget
+    poll_interval = LIMITS.research_job_poll_seconds
+    child = subprocess.Popen(
+        argv,
+        env=dict(env),
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or cancelled():
+                _terminate_process_group(child)
+                return None
+            try:
+                return child.wait(timeout=min(poll_interval, remaining))
+            except subprocess.TimeoutExpired:
                 continue
-        # The CLI may be a wrapper: the group holds the server that waits for the browser.
-        for stop in (signal.SIGTERM, signal.SIGKILL):
-            signal_group(child.pid, stop)
-            with suppress(subprocess.TimeoutExpired):
-                child.wait(timeout=2)
-                break
-        return None
+    except BaseException:
+        _terminate_process_group(child)
+        raise
 
 
-def login(*, codex_dir: Path | None = None, cancelled: Callable[[], bool] | None = None) -> str:
+def login(
+    *,
+    codex_dir: Path | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    timeout_seconds: float | None = None,
+) -> str:
     """Run ``codex login`` against Synth Code's shared ChatGPT profile (or explicit target).
 
     CANCELLED is given by a caller without a terminal; the sign-in then happens in the browser alone.
@@ -648,17 +788,21 @@ def login(*, codex_dir: Path | None = None, cancelled: Callable[[], bool] | None
     if binary is None:
         return CODEX_MISSING if cancelled is not None else (
             "Install the Codex CLI (`codex login`) to connect your ChatGPT subscription")
-    from .auth_session.profiles import resolve_chatgpt_auth_path
+    from .auth_session.profiles import external_codex_dir, resolve_chatgpt_auth_path, select_owned_chatgpt_profile
 
     if codex_dir is None:
         target_auth, _ = resolve_chatgpt_auth_path(for_login=True)
+        assert target_auth is not None
         target_dir = target_auth.parent
     else:
         target_dir = Path(codex_dir).expanduser()
+    if target_dir.resolve() == external_codex_dir().resolve():
+        return "Standalone Codex profile is read-only"
     _ensure_private_codex_dir(target_dir)
 
     from .lent_terminal import lent_terminal
 
+    login_timeout = timeout_seconds if timeout_seconds is not None else LIMITS.mcp_auth_timeout_seconds
     try:
         env = _codex_environment(binary, target_dir)
         argv = [
@@ -670,45 +814,76 @@ def login(*, codex_dir: Path | None = None, cancelled: Callable[[], bool] | None
             "login",
         ]
         if cancelled is not None:
-            code = _run_unattended(argv, env, target_dir, cancelled)
+            if timeout_seconds is None:
+                code = _run_unattended(argv, env, target_dir, cancelled)
+            else:
+                code = _run_unattended(argv, env, target_dir, cancelled, timeout_seconds=timeout_seconds)
         else:
             with lent_terminal():
-                code = subprocess.run(argv, env=env, cwd=str(target_dir), check=False).returncode
+                if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+                    try:
+                        code = subprocess.run(
+                            argv, env=env, cwd=str(target_dir), check=False, timeout=login_timeout
+                        ).returncode
+                    except subprocess.TimeoutExpired:
+                        return "Codex sign-in timed out"
+                else:
+                    # Preserve controlling TTY for interactive login (no start_new_session).
+                    child = subprocess.Popen(argv, env=env, cwd=str(target_dir))
+                    try:
+                        code = child.wait(timeout=login_timeout)
+                    except subprocess.TimeoutExpired:
+                        _terminate_interactive_child(child)
+                        return "Codex sign-in timed out"
+                    except BaseException:
+                        _terminate_interactive_child(child)
+                        raise
         if code is None:
             return "Codex sign-in canceled"
         if code != 0:
             return f"Codex sign-in failed (exit {code})"
-        return status(path=target_dir / "auth.json", probe_usage=False).state
+        state = status(path=target_dir / "auth.json", probe_usage=False).state
+        if codex_dir is None and state == "Connected":
+            select_owned_chatgpt_profile()
+        return state
     except KeyboardInterrupt:
         return "Codex sign-in canceled"
 
 
-def logout(*, codex_dir: Path | None = None) -> bool:
+def logout(*, codex_dir: Path | None = None, timeout_seconds: float | None = None) -> bool:
     """Sign out only the Synth Code-owned ChatGPT profile; never touch standalone `~/.codex`."""
-    from .auth_session.profiles import external_codex_dir
+    from .auth_session.profiles import (
+        external_codex_dir,
+        read_chatgpt_profile_choice,
+        resolve_chatgpt_auth_path,
+        select_owned_chatgpt_profile,
+    )
 
     target_dir = (Path(codex_dir).expanduser() if codex_dir is not None else synth_profile_dir())
     if target_dir.resolve() == external_codex_dir().resolve():
         return True
+    if target_dir == synth_profile_dir():
+        current, source = resolve_chatgpt_auth_path()
+        if source == "synth_profile" and current == target_dir / "auth.json" and read_chatgpt_profile_choice() is None:
+            select_owned_chatgpt_profile()
     binary = codex_binary()
+    logout_timeout = timeout_seconds if timeout_seconds is not None else LIMITS.oauth_http_timeout_seconds
     if binary is not None and target_dir.is_dir() and not target_dir.is_symlink():
         env = _codex_environment(binary, target_dir)
-        subprocess.run(
-            [
-                binary,
-                "-c",
-                'cli_auth_credentials_store="file"',
-                "-c",
-                'forced_login_method="chatgpt"',
-                "logout",
-            ],
-            env=env,
-            cwd=str(target_dir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        with suppress(subprocess.TimeoutExpired, OSError):
+            _run_bounded_group(
+                [
+                    binary,
+                    "-c",
+                    'cli_auth_credentials_store="file"',
+                    "-c",
+                    'forced_login_method="chatgpt"',
+                    "logout",
+                ],
+                env,
+                target_dir,
+                timeout=logout_timeout,
+            )
     auth_file = target_dir / "auth.json"
     if auth_file.exists() and not auth_file.is_symlink():
         auth_file.unlink(missing_ok=True)
@@ -734,7 +909,9 @@ def step_body(step: Mapping[str, object]) -> dict[str, object]:
     """Validate a v3 step frame and produce the ChatGPT Codex Responses API request body."""
     if step.get("provider") != PROVIDER_ID:
         raise shoal.StepInvalid(shoal.StepInvalidCode.STEP_REQUEST_INVALID, f"provider is not {PROVIDER_ID}")
-    model = step.get("model") or DEFAULT_MODEL
+    if step.get("service_tier") not in (None, "default"):
+        raise shoal.StepInvalid(shoal.StepInvalidCode.STEP_REQUEST_INVALID, "unsupported Codex service tier")
+    model = step.get("model", DEFAULT_MODEL)
     if not isinstance(model, str) or not model.isprintable():
         raise shoal.StepInvalid(shoal.StepInvalidCode.STEP_REQUEST_INVALID, "model is not a model id")
     effort, effort_update = _effort(step, "effort"), _effort(step, "effort_update")
@@ -744,6 +921,8 @@ def step_body(step: Mapping[str, object]) -> dict[str, object]:
             f"effort_update is not verified for {model!r} on {PROVIDER_ID}",
         )
     spec = model_spec(model)
+    if effort is None and model == DEFAULT_MODEL:
+        effort = spec.default_effort
     if "advisor_ceiling_micros" in step or step.get("version") == 4:
         raise shoal.StepInvalid(shoal.StepInvalidCode.STEP_REQUEST_INVALID, "USD cap requires metered inference")
     body = shoal.step_body({**step, "provider": shoal.STEP_MODEL}, stream=True, effort=None, pictures=True)
@@ -760,6 +939,8 @@ def step_body(step: Mapping[str, object]) -> dict[str, object]:
         lead = 1 if body["input"][0].get("role") == "developer" else 0
         body["input"] = [*body["input"][:lead], update, *body["input"][lead:]]
     body["model"] = model
+    if step.get("service_tier") is not None:
+        body["service_tier"] = "default"
     body["store"] = False
     body["stream"] = True
     if effort is not None:
@@ -783,6 +964,35 @@ def _parse_error_payload(raw: bytes) -> object:
         return None
 
 
+_NO_ROUTE: frozenset[int] = frozenset({
+    errno.ENETDOWN,
+    errno.ENETUNREACH,
+    errno.EHOSTDOWN,
+    errno.EHOSTUNREACH,
+})
+
+
+def _never_connected(cause: object) -> bool:
+    """Whether the network failed before a connection stood: no request bytes were sent."""
+    return isinstance(cause, (socket.gaierror, ConnectionRefusedError)) or (
+        isinstance(cause, OSError) and cause.errno in _NO_ROUTE
+    )
+
+
+def _url_error_reason(reason: object, *, credential: str | None) -> str:
+    """Return a concise, single-line, secret-free description of a URLError reason."""
+    if isinstance(reason, OSError):
+        raw = reason.strerror.strip() if isinstance(reason.strerror, str) and reason.strerror.strip() else ""
+        text = raw or str(reason).strip() or type(reason).__name__
+    else:
+        text = str(reason).strip() or type(reason).__name__
+    scrubbed = shoal.without_credential(text.encode("utf-8", errors="replace"), credential).decode(
+        "utf-8", errors="replace"
+    )
+    cleaned = " ".join(_redact(scrubbed).split())
+    return clip_chars(cleaned or type(reason).__name__, LIMITS.provider_fault_cause_chars)
+
+
 def _post_once(
     req: request.Request,
     *,
@@ -801,8 +1011,10 @@ def _post_once(
         if on_event is not None:
             on_event(event)
 
+    opened = False
     try:
         with opener.open(req, timeout=shoal.SOCKET_IDLE_TIMEOUT_SECONDS) as response:
+            opened = True
             # ChatGPT's Codex Responses endpoint streams SSE for `stream: true` even when
             # it omits the `Content-Type` header (urllib otherwise defaults to `text/plain`).
             headers = getattr(response, "headers", None)
@@ -836,11 +1048,52 @@ def _post_once(
         raise shoal.ShoalError(
             code or f"http_{exc.code}", status=exc.code, retry_after=retry_after, detail=problem.message
         ) from exc
+    except error.URLError as exc:
+        detail = _url_error_reason(exc.reason, credential=credential)
+        if not opened and _never_connected(exc.reason):
+            raise shoal.ShoalError("service_unreachable", detail=detail) from exc
+        if isinstance(exc.reason, TimeoutError):
+            raise ProviderFault(
+                Fault(
+                    Code.DEADLINE,
+                    clip_chars(f"timeout: {detail}", LIMITS.provider_fault_cause_chars),
+                    retryable=False,
+                    stage="provider",
+                )
+            ) from exc
+        raise ProviderFault(
+            Fault(
+                Code.PROVIDER_DISCONNECTED,
+                clip_chars(f"URLError: {detail}", LIMITS.provider_fault_cause_chars),
+                retryable=False,
+                stage="provider",
+            )
+        ) from exc
     if not isinstance(result, Mapping):
         raise shoal.ShoalError("invalid_response")
     if result.get("usage") is None and stream_usage:
         return {**result, "usage": stream_usage[-1]}
     return result
+
+
+def _verify_route(
+    body: Mapping[str, object], reported: Mapping[str, object], *, final: bool,
+) -> None:
+    """A receipt must name the model. A missing optional field makes no claim about service."""
+    if (final or "model" in reported) and reported.get("model") != body["model"]:
+        raise shoal.ShoalError("codex_model_mismatch")
+    if reported.get("service_tier") not in (None, "default"):
+        raise shoal.ShoalError("codex_service_tier_mismatch")
+    observed, requested = reported.get("reasoning"), body.get("reasoning")
+    if (
+        isinstance(observed, Mapping) and isinstance(requested, Mapping)
+        and observed.get("effort") not in (None, requested["effort"])
+    ):
+        raise shoal.ShoalError("codex_effort_mismatch")
+
+
+_Release = Callable[[], None]
+_BeforeSend = Callable[[], _Release | None]
 
 
 def _post(
@@ -853,13 +1106,9 @@ def _post(
     on_event=None,
     clock=None,
     sleep=None,
+    before_send: _BeforeSend | None = None,
 ) -> Mapping[str, object]:
     """POST to Codex Responses, retrying throttles and overloads that precede output, under a hard bound."""
-    from time import monotonic
-    from time import sleep as default_sleep
-
-    now = clock or monotonic
-    pause = sleep or default_sleep
     url = origin.rstrip("/") + "/responses"
     headers = {
         "Authorization": f"Bearer {auth.access_token}",
@@ -871,47 +1120,67 @@ def _post(
     }
     if auth.account_id:
         headers["ChatGPT-Account-Id"] = auth.account_id
-    payload = json.dumps(body).encode("utf-8")
-    deadline = now() + shoal.UPSTREAM_THROTTLE_WAIT_SECONDS
-    throttles = 0
-    while True:
+    payload = shoal.ready_body(json.dumps(body).encode("utf-8"), on_event)
+    output_seen = False
+
+    def track_output(event: object) -> None:
+        nonlocal output_seen
+        if isinstance(event, Mapping) and event.get("type") in (
+            "response.created", "response.in_progress", "response.completed",
+        ) and isinstance(event.get("response"), Mapping):
+            _verify_route(body, event["response"], final=event["type"] == "response.completed")
+        if isinstance(event, Mapping) and event.get("type") in _OUTPUT_PROGRESS_EVENTS:
+            output_seen = True
+        if on_event is not None:
+            on_event(event)
+
+    def retryable(refusal: shoal.ShoalError) -> bool:
+        # A server error can follow acceptance. Retry only an explicit capacity
+        # refusal or a connection that never stood, before any output.
+        return not output_seen and (
+            refusal.code in TRANSIENT and refusal.code != TransientCode.SERVER_ERROR
+            or (
+                refusal.code == "service_unreachable"
+                and isinstance(refusal.__cause__, error.URLError)
+                and not isinstance(refusal.__cause__, error.HTTPError)
+            )
+        )
+
+    def send() -> Mapping[str, object]:
+        nonlocal output_seen
         output_seen = False
-
-        def track_output(event: object) -> None:
-            nonlocal output_seen
-            if isinstance(event, Mapping) and event.get("type") in _OUTPUT_PROGRESS_EVENTS:
-                output_seen = True
-            if on_event is not None:
-                on_event(event)
-
         req = request.Request(url, data=payload, headers=headers, method="POST")
+        release = before_send() if before_send is not None else None
         try:
             return _post_once(req, opener=opener, budgets=budgets, on_event=track_output)
         except shoal.ShoalError as refusal:
-            # The request is stateless (`store: false`), so before any output it can be sent again.
-            # The code decides, because a stream that already returned 200 carries no HTTP status.
-            if output_seen or refusal.code not in TRANSIENT:
-                raise
-            backoff_table = shoal._UPSTREAM_BACKOFF_SECONDS
-            fallback_delay = backoff_table[min(throttles, len(backoff_table) - 1)]
-            delay = min(
-                refusal.retry_after if refusal.retry_after is not None else fallback_delay,
-                backoff_table[-1],
+            rejected = isinstance(refusal.__cause__, error.HTTPError) and refusal.status in (
+                400, 401, 402, 403, 404, 422, 429,
             )
-            if delay < 0 or delay > deadline - now():
-                raise
-            throttles += 1
-            if on_event is not None:
-                on_event(
-                    {
-                        "type": shoal.RETRYING_EVENT,
-                        "attempt": throttles + 1,
-                        "code": refusal.code,
-                        "upstream_status": refusal.status,
-                        "delay_seconds": delay,
-                    }
+            if release is not None and (rejected or retryable(refusal)):
+                release()
+            raise
+
+    try:
+        return until_answered(
+            send,
+            again=retryable,
+            on_event=on_event,
+            clock=clock,
+            sleep=sleep,
+        )
+    except shoal.ShoalError as refusal:
+        if refusal.code == "service_unreachable" and retryable(refusal):
+            detail = refusal.detail or "network unreachable"
+            raise ProviderFault(
+                Fault(
+                    Code.PROVIDER_UNAVAILABLE,
+                    clip_chars(f"service_unreachable: {detail}", LIMITS.provider_fault_cause_chars),
+                    retryable=True,
+                    stage="admission",
                 )
-            pause(delay)
+            ) from refusal
+        raise
 
 
 def classify_step_usage(raw_usage: object):
@@ -937,6 +1206,7 @@ def request_step(
     fixture: bool = False,
     clock=None,
     sleep=None,
+    before_send: _BeforeSend | None = None,
 ) -> dict[str, object]:
     """Execute one stateless v3 step against the ChatGPT Codex Responses endpoint."""
     budgets = AdapterBudgets.resolve(step)
@@ -957,7 +1227,9 @@ def request_step(
         on_event=on_event,
         clock=clock,
         sleep=sleep,
+        before_send=before_send,
     )
+    _verify_route(body, result, final=True)
     messages = shoal.step_messages(result)
     calls = shoal.function_calls(result, tools_enabled=shoal.offers_tools(role, step))
     if not messages and not calls and not shoal.empty_output_allowed(step):
@@ -1012,15 +1284,31 @@ def _summable_map(mapping: Mapping[str, object]) -> dict[str, object]:
     return out
 
 
-def infer_step(step: Mapping[str, object], *, on_event=None) -> dict[str, object]:
+def infer_step(
+    step: Mapping[str, object],
+    *,
+    on_event=None,
+    resolve_auth: Callable[[], CodexAuth] | None = None,
+    admit_auth: Callable[[CodexAuth], _Release | None] | None = None,
+) -> dict[str, object]:
     """Resolve local Codex OAuth credentials and execute one stateless step."""
-    from .provider_fault import Code, ProviderFault, exception_fault
+    from .provider_fault import Code, Fault, ProviderFault, exception_fault
 
     try:
-        auth = read_auth()
+        auth = read_auth() if resolve_auth is None else resolve_auth()
     except shoal.ShoalError as error:
         fault = exception_fault(error)
         if fault.code is Code.SIGNED_OUT:
             raise ProviderFault(replace(fault, stage="admission")) from error
         raise
-    return request_step(step, auth=auth, on_event=on_event)
+    current = read_auth if resolve_auth is None else resolve_auth
+
+    def check_session() -> _Release | None:
+        # A delayed retry must still belong to the original session.
+        if current() != auth:
+            if admit_auth is not None:
+                raise ProviderFault(Fault(Code.ACCESS_DENIED, "ChatGPT sign-in changed before sending.", stage="admission"))
+            raise shoal.ShoalError("codex_auth_changed")
+        return admit_auth(auth) if admit_auth is not None else None
+
+    return request_step(step, auth=auth, on_event=on_event, before_send=check_session)

@@ -13,10 +13,13 @@ pub const PROVIDER_CREDENTIAL_FOREGROUND_ATTEMPTS: u8 = 3;
 /// Maximum fresh Core continuations after confirmed completed-empty responses in one turn.
 /// count, resource, at limit: typed_refusal. src/completed_empty_step.rs
 pub const COMPLETED_EMPTY_CONTINUATIONS_MAX: u8 = 3;
+/// Core, side agents and delegates share one on-device inference slot. Concurrent prefills starve interactive generation on this Mac.
+/// count, resource, at limit: typed_refusal. src/step_transport.rs
+pub const PROVIDER_CREDENTIAL_ON_DEVICE_MAX_IN_FLIGHT: usize = 1;
 /// Concurrent in-flight calls allowed per ChatGPT/Codex subscription credential; ChatGPT has no single-call-per-reservation gateway lock.
 /// count, resource, at limit: typed_refusal. src/step_transport.rs
 pub const PROVIDER_CREDENTIAL_CODEX_MAX_IN_FLIGHT: usize = 4;
-/// Adapter attempts a Core/delegate step makes when the Gateway refuses it at call admission (dependency_unavailable at call_admission; nothing dispatched); drops its credential permit before retry backoff, and the last refusal stays the typed fault.
+/// Adapter attempts a Core/delegate step makes when the Gateway refuses it at call admission (dependency_unavailable at call_admission; nothing dispatched) or its answer is lost before any output. Sends that may have reached a model are counted in the journal (step_sends), restarts included; drops its credential permit before retry backoff, and the last refusal stays the typed fault.
 /// count, resource, at limit: typed_refusal. src/step_transport.rs
 pub const PROVIDER_GATEWAY_ADMISSION_ATTEMPTS: u8 = 3;
 /// Adapter attempts a side step makes when the Gateway refuses it at call admission (dependency_unavailable at call_admission; nothing dispatched); drops its credential permit before retry backoff so foreground steps are never blocked.
@@ -25,6 +28,21 @@ pub const PROVIDER_GATEWAY_ADMISSION_SIDE_ATTEMPTS: u8 = 2;
 /// Pause before re-sending a step the Gateway refused at call admission (its ~5 s admission budget ran out on a slow dependency).
 /// seconds, resource, at limit: typed_refusal. src/step_transport.rs
 pub const PROVIDER_GATEWAY_ADMISSION_BACKOFF_SECONDS: u64 = 2;
+/// Bytes the runtime reads of a run's notebook record to find the owner's folder; same bound as notebook_run_locator_bytes_max. A longer one does not parse and names no folder.
+/// bytes, resource, at limit: drop_flagged. src/notebook_privacy.rs
+pub const NOTEBOOK_RUN_RECORD_BYTES_MAX: u64 = 16_384;
+/// Bytes the runtime reads of the file that says which stored keys agents may use; same bound as notebook_key_grants_bytes_max. A longer one does not parse and names no folder.
+/// bytes, resource, at limit: drop_flagged. src/notebook_privacy.rs
+pub const NOTEBOOK_KEY_GRANTS_READ_BYTES_MAX: u64 = 262_144;
+/// Bytes the runtime reads of the person's list of off-limits folders. A longer list is refused, and then nothing is opened.
+/// bytes, resource, at limit: typed_refusal. src/off_limits.rs
+pub const OFF_LIMITS_LIST_BYTES_MAX: u64 = 262_144;
+/// Bytes the runtime reads of the person's rules for their projects. A longer list is refused, and then nothing is opened.
+/// bytes, resource, at limit: typed_refusal. src/project_rules.rs
+pub const PROJECT_RULES_BYTES_MAX: u64 = 1_048_576;
+/// Longest wait for the adapter process of a step, or of a Swarms turn, to take its request from standard input. A pipe holds 64 KiB on macOS, so a larger request waits until the adapter's Python has started and reads, about 0.3 s when the machine is free and more than 2 s on a loaded Mac. An adapter that exits ends the write at once; this ends one that lives and never reads, before provider_credential_wait_seconds runs out for the steps behind it.
+/// seconds, resource, at limit: typed_refusal. src/step_transport.rs
+pub const PROVIDER_REQUEST_WRITE_TIMEOUT_SECONDS: u64 = 30;
 /// Wall time one approved monitor probe may run before its process group is killed; two probes' worth is the ticker pass budget, kept under the 8 s journal timeout.
 /// seconds, resource, at limit: typed_refusal. src/monitors/probe_runner.rs
 pub const PROBE_TIMEOUT_SECONDS: u64 = 2;
@@ -118,6 +136,15 @@ pub const HISTORY_ROWS_MAX: usize = 100;
 /// Bytes per history page.
 /// bytes, resource, at limit: paginate. src/history.rs
 pub const HISTORY_PAGE_BYTES_MAX: usize = 393_216;
+/// Encoded dialogue and provenance in one owner-confirmed project transfer.
+/// bytes, resource, at limit: typed_refusal. src/turn_conversation/forked/project.rs
+pub const PROJECT_HISTORY_BYTES_MAX: usize = 1_572_864;
+/// Completed Core exchanges in one project transfer, including inherited dialogue.
+/// count, resource, at limit: typed_refusal. src/turn_conversation/forked/project.rs
+pub const PROJECT_HISTORY_EXCHANGES_MAX: usize = 512;
+/// Upload references per project transfer, including the final short UTF-8 page.
+/// count, resource, at limit: typed_refusal. src/turn_conversation/forked/project.rs
+pub const PROJECT_HISTORY_PAGES_MAX: usize = 193;
 /// Approvals per history page.
 /// count, resource, at limit: paginate. src/history_views.rs
 pub const APPROVALS_PAGE_MAX: u64 = 200;
@@ -187,6 +214,15 @@ pub const DELEGATION_RESULT_BYTES_MAX: usize = 8_192;
 /// Default window a Glyph metric stream folds into one glyph.event summary (last, min, max, rate, count); a source registration may set its own.
 /// seconds, resource, at limit: poll_interval. src/glyph_bridge/mod.rs
 pub const GLYPH_METRIC_WINDOW_SECONDS: u64 = 60;
+/// Readings that one summary of a metric keeps beside its last, lowest and highest value, so that a short run shows its shape.
+/// count, resource, at limit: downscale. src/glyph_bridge/detail.rs
+pub const GLYPH_DETAIL_POINTS_MAX: usize = 40;
+/// Fewer readings than this say no more than the summary, so a later summary of a long run keeps none: at most 450 for one metric.
+/// count, resource, at limit: downscale. src/glyph_bridge/detail.rs
+pub const GLYPH_DETAIL_POINTS_MIN: usize = 3;
+/// Window of a job's stream: how old its progress can be in a view, against two journal events for each window of a job that runs for hours.
+/// seconds, resource, at limit: poll_interval. src/glyph_bridge/register_op.rs
+pub const GLYPH_JOB_WINDOW_SECONDS: u64 = 15;
 /// Default quiet time after which a followed Glyph source journals source.stalled once; a source registration may set its own.
 /// seconds, resource, at limit: poll_interval. src/glyph_bridge/mod.rs
 pub const GLYPH_STALL_SECONDS: u64 = 300;
@@ -196,6 +232,39 @@ pub const GLYPH_PASS_ROWS_MAX: usize = 4_096;
 /// Distinct metric names one Glyph source folds; four monitor fields each keep a glyph observation under the per-evaluation bound. Later names are counted as dropped.
 /// count, resource, at limit: drop_flagged. src/glyph_bridge/mod.rs
 pub const GLYPH_METRIC_NAMES_MAX: usize = 12;
+/// Views one conversation draws; older ones keep their definition in the journal and the reply counts them.
+/// count, display, at limit: drop_flagged. src/surface/inline_data.rs
+pub const INLINE_VIEWS_MAX: usize = 32;
+/// Calls of connected tools that get a card in one conversation; older ones keep their row and the reply counts them.
+/// count, display, at limit: drop_flagged. src/mcp_bridge/results.rs
+pub const MCP_CARDS_MAX: usize = 40;
+/// Results in one reply about the cards of a conversation, the newest first; an older one is marked as cut.
+/// bytes, resource, at limit: drop_flagged. src/mcp_bridge/results.rs
+pub const MCP_CARD_RESULT_BYTES_MAX: usize = 262_144;
+/// Text of one result, or its arguments, that a card reads; the journal keeps the whole.
+/// bytes, display, at limit: drop_flagged. src/mcp_bridge/results.rs
+pub const MCP_CARD_TEXT_BYTES_MAX: usize = 8_192;
+/// Views an agent may have moving at once in one conversation; each is read again with every update.
+/// count, resource, at limit: typed_refusal. src/surface/inline_view.rs
+pub const INLINE_VIEWS_LIVE_MAX: usize = 8;
+/// Points of one line in the conversation; neighbours become one that keeps their lowest, highest and last value.
+/// count, display, at limit: downscale. src/surface/inline_data.rs
+pub const INLINE_POINTS_MAX: usize = 120;
+/// Metrics one table or bar view names, as many as one source folds.
+/// count, product, at limit: typed_refusal. src/surface/inline_view.rs
+pub const INLINE_FIELDS_MAX: usize = 12;
+/// Lines or large numbers in one small view; more cannot be told apart at its height.
+/// count, product, at limit: typed_refusal. src/surface/inline_view.rs
+pub const INLINE_LINES_MAX: usize = 3;
+/// The name of one metric in a view, so that its label fits a narrow row.
+/// bytes, product, at limit: typed_refusal. src/surface/inline_view.rs
+pub const INLINE_FIELD_BYTES_MAX: usize = 64;
+/// Windows of readings before a script's step gets a chart by itself; one reading needs no picture.
+/// count, display, at limit: omit_decoration. src/surface/inline_data.rs
+pub const INLINE_AUTOMATIC_WINDOWS_MIN: usize = 2;
+/// The unit of a metric as it stands behind a value. A longer one is left out; the value stays.
+/// bytes, product, at limit: omit_decoration. src/glyph_bridge/row.rs
+pub const GLYPH_UNIT_BYTES_MAX: usize = 16;
 /// Folded source rows (Glyph judgments) one monitor replays in order per ticker pass before its current observation, so a catch-up pass after a restart fires what an uninterrupted daemon would; each replayed fire queues one woken input, and the per-run pending bound is 128. The rest are skipped with a monitor.backlog.truncated fact.
 /// rows, resource, at limit: drop_flagged. src/monitors/tick.rs
 pub const MONITOR_BACKLOG_ROWS_MAX: usize = 8;
@@ -220,6 +289,30 @@ pub const CORE_PANEL_COLUMNS_MAX: usize = 4;
 /// States of one state column, a short closed list.
 /// count, product, at limit: typed_refusal. src/surface/swift_panel.rs
 pub const CORE_PANEL_COLUMN_STATES_MAX: usize = 8;
+/// Keep the complete comparison within one bounded stdout page.
+/// bytes, resource, at limit: typed_refusal. src/command_result/comparison.rs and research_comparison.py
+pub const COMPARISON_BYTES_MAX: u64 = 65_536;
+/// Bound the matched observations retained for one transcript comparison.
+/// rows, resource, at limit: typed_refusal. src/command_result/comparison.rs and research_comparison.py
+pub const COMPARISON_PAIRS_MAX: usize = 1_024;
+/// Keep metric, condition and sample names bounded in saved results.
+/// bytes, resource, at limit: typed_refusal. src/command_result/comparison.rs and research_comparison.py
+pub const COMPARISON_LABEL_BYTES_MAX: usize = 64;
+/// Bound auxiliary metrics while the runtime checks a comparison.
+/// count, resource, at limit: typed_refusal. src/command_result/comparison.rs
+pub const COMPARISON_STATISTICS_MAX: usize = 24;
+/// Bound the examples checked against the original paired observations per group.
+/// rows, resource, at limit: typed_refusal. src/command_result/comparison.rs and research_comparison.py
+pub const COMPARISON_EXAMPLES_MAX: usize = 16;
+/// One Core plan fits in a transcript disclosure, with the remaining research programme kept in the notebook.
+/// count, product, at limit: typed_refusal. src/agent_tools/plan.rs
+pub const RUN_PLAN_STEPS_MAX: usize = 12;
+/// One actionable step fits on a few lines in the narrowest conversation.
+/// chars, product, at limit: typed_refusal. src/agent_tools/plan.rs
+pub const RUN_PLAN_TITLE_CHARS_MAX: usize = 160;
+/// An owner or Core goal is a short objective repeated in the next Core turn.
+/// chars, product, at limit: typed_refusal. src/agent_tools/plan.rs
+pub const RUN_GOAL_CHARS_MAX: usize = 512;
 /// Title of a panel Core saves.
 /// bytes, product, at limit: typed_refusal. src/surface/swift_panel.rs
 pub const CORE_PANEL_TITLE_BYTES_MAX: usize = 96;
@@ -244,6 +337,9 @@ pub const MONITOR_TARGET_SLUG_CHARS_MAX: usize = 48;
 /// Graded evidence one woken side-agent input carries (newest first, under the 8 KiB inline input bound with the wake and setup); older grades stay readable through hillclimb_read.
 /// bytes, resource, at limit: drop_flagged. src/side_judge.rs
 pub const SIDE_JUDGE_EVIDENCE_BYTES_MAX: usize = 4_096;
+/// The path of the one folder outside the project that a person lets Core write in: macOS PATH_MAX. The same length bounds the path that a refused call shows.
+/// bytes, resource, at limit: typed_refusal. src/extra_folder/place.rs
+pub const EXTRA_FOLDER_PATH_BYTES_MAX: usize = 1_024;
 /// Run goal text (the first owner input to core) carried in a side agent's digest so drift is visible; past it the text is cut on a char boundary and flagged truncated.
 /// bytes, resource, at limit: drop_flagged. src/side_digest.rs
 pub const SIDE_DIGEST_GOAL_BYTES_MAX: usize = 1_024;
@@ -259,6 +355,18 @@ pub const ACTIVITY_GROUP_TOOLS_MAX: usize = 32;
 /// Time between ticker passes while a run has a live monitor or a followed Glyph source, so a stalled source is badged and a Glyph end is read in an otherwise idle daemon.
 /// seconds, resource, at limit: poll_interval. src/wakes/ticker.rs
 pub const SIDE_LIVE_POLL_SECONDS: u64 = 1;
+/// How long a stopped step adapter may take to say what became of its response, and to hand over the text that had come.
+/// seconds, resource, at limit: typed_refusal. src/step_transport.rs
+pub const STEP_STOP_REPLY_SECONDS: u64 = 3;
+/// Time between looks for a sign-in while a turn waits for one, so an automation that was due starts soon after it.
+/// seconds, resource, at limit: poll_interval. src/wakes/ticker.rs
+pub const ACCOUNT_LOOK_AGAIN_SECONDS: u64 = 5;
+/// Longest wait for the adapter to say who is signed in: a cold Python start on a loaded computer. The turn then starts and the adapter's own refusal shows.
+/// seconds, resource, at limit: typed_refusal. src/ready_adapter.rs
+pub const ACCOUNT_ANSWER_SECONDS: u64 = 20;
+/// The adapter's answer about the accounts: two flags and the provider names. A longer line is not one.
+/// bytes, resource, at limit: typed_refusal. src/provider_session.rs
+pub const ACCOUNT_ANSWER_BYTES_MAX: usize = 4_096;
 /// Operation prefix in the durable command Glyph stream ID; must match command_stream_prefix_chars.
 /// chars, product, at limit: typed_refusal. command_run.rs
 pub const COMMAND_STREAM_PREFIX_CHARS: usize = 12;
@@ -291,7 +399,7 @@ pub const MCP_BRIDGE_HOST_REPLY_BYTES_MAX: usize = 262_144;
 pub const MCP_BRIDGE_HOST_TIMEOUT_SECONDS: u64 = 60;
 /// One MCP host subprocess for a paid synth-index call: mcp_index_call_timeout_seconds plus mcp_connect_timeout_seconds, so the host gives up first and its refusal is kept.
 /// seconds, resource, at limit: typed_refusal. src/mcp_bridge/host.rs
-pub const MCP_BRIDGE_INDEX_TIMEOUT_SECONDS: u64 = 150;
+pub const MCP_BRIDGE_INDEX_TIMEOUT_SECONDS: u64 = 170;
 /// Hits one mcp_search asks the host for (mirrors mcp_search_results_max).
 /// count, resource, at limit: drop_flagged. src/mcp_bridge.rs
 pub const MCP_BRIDGE_SEARCH_RESULTS_MAX: usize = 20;
@@ -388,6 +496,12 @@ pub const MCP_EVENT_PAYLOAD_BYTES_MAX: usize = 4_096;
 /// Maximum piggybacked MCP events journaled per host-step op so a noisy server cannot stall settlement.
 /// count, resource, at limit: drop_flagged. src/mcp_bridge/events.rs
 pub const MCP_STEP_EVENTS_MAX: usize = 32;
+/// Characters in the sentence an agent gives a monitor for the person; it stands on one line above the message box.
+/// chars, resource, at limit: typed_refusal. src/monitors/model.rs
+pub const MONITOR_PURPOSE_CHARS_MAX: usize = 120;
+/// Checks of an agent that fired once and ended, newest first, that the list of automations still shows.
+/// count, display, at limit: omit_decoration. src/automations/projection/watches.rs
+pub const MONITOR_ENDED_ROWS_MAX: u32 = 24;
 /// Characters in the name of an automation an agent proposes; the approval card and the list show it whole on one line.
 /// chars, resource, at limit: typed_refusal. src/automations/model.rs
 pub const AUTOMATION_LABEL_CHARS_MAX: usize = 80;
@@ -460,6 +574,30 @@ pub const MEMORY_ENTRY_BYTES_MAX: usize = 65_536;
 /// A project's synth-code.toml as the runtime reads it; the client reads the same file under the same bound (context_config_bytes).
 /// bytes, resource, at limit: typed_refusal. src/mcp_bridge/servers_line.rs
 pub const CONTEXT_CONFIG_BYTES: usize = 524_288;
+/// Longest life of the process that asks the reviewer; longer than its own wait, so that it can say why there is no answer.
+/// seconds, resource, at limit: typed_refusal. src/auto_approve.rs
+pub const AUTO_APPROVE_ANSWER_SECONDS: u64 = 120;
+/// Time between looks for a waiting action without a review. While auto-approve is off a look reads one small file and no journal.
+/// seconds, resource, at limit: poll_interval. src/auto_approve.rs
+pub const AUTO_APPROVE_CHECK_SECONDS: u64 = 2;
+/// Most text that one review reads: the person's messages and the exact action. A longer one is not cut; the action waits and the card says so.
+/// bytes, resource, at limit: typed_refusal. src/auto_approve.rs
+pub const AUTO_APPROVE_REQUEST_BYTES_MAX: usize = 262_144;
+/// Denials in a row after which the reviewer lets nothing more run in that turn.
+/// count, product, at limit: typed_refusal. src/auto_approve.rs
+pub const AUTO_APPROVE_DENIALS_IN_A_ROW: usize = 3;
+/// Denials among the last reviews of a turn after which the reviewer lets nothing more run in it.
+/// count, product, at limit: typed_refusal. src/auto_approve.rs
+pub const AUTO_APPROVE_DENIALS_MAX: usize = 10;
+/// The last reviews of a turn among which denials are counted.
+/// count, product, at limit: typed_refusal. src/auto_approve.rs
+pub const AUTO_APPROVE_DENIALS_AMONG: usize = 50;
+/// Cards of a session that may wait for the person while their turns go on. The next one holds its turn.
+/// count, product, at limit: poll_interval. src/auto_approve/later.rs
+pub const AUTO_APPROVE_WAITING_CARDS_MAX: usize = 20;
+/// Largest SECURITY.md, the person's or a project's, that every agent's turn carries. A larger one is not used, and the person is told.
+/// bytes, resource, at limit: typed_refusal. src/turn_context/security_md.rs
+pub const SECURITY_PREFERENCES_BYTES_MAX: usize = 16_384;
 /// Largest role document or playbook read from a workspace.
 /// bytes, resource, at limit: typed_refusal. src/turn_context/docs.rs
 pub const ROLE_DOCUMENT_BYTES_MAX: usize = 131_072;
@@ -469,3 +607,168 @@ pub const MODEL_LIST_ACCOUNTS_KEPT_MAX: i64 = 8;
 /// A fetched model list is worth asking for again after this long.
 /// seconds, resource, at limit: poll_interval. src/model_lists.rs
 pub const MODEL_LIST_FRESH_SECONDS_MAX: i64 = 300;
+/// The wrong value that a refused tool call repeats to the model; a longer one is named by its type alone.
+/// chars, display, at limit: omit_decoration. src/argument_refusal.rs
+pub const REFUSED_VALUE_CHARS_MAX: usize = 40;
+/// The goal that Core gives a swarm; it stands whole on the card.
+/// bytes, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_GOAL_CHARS_MAX: usize = 2_000;
+/// The name of the model that Core asks a swarm to use.
+/// bytes, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_MODEL_CHARS_MAX: usize = 128;
+/// Tasks that Core names for one swarm.
+/// count, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_TASK_ITEMS_MAX: usize = 16;
+/// One task that Core names for a swarm.
+/// bytes, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_TASK_CHARS_MAX: usize = 512;
+/// A swarm has at least one worker.
+/// count, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_WORKERS_MIN: u32 = 1;
+/// Workers of one swarm that run at the same time.
+/// count, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_WORKERS_MAX: u32 = 8;
+/// A swarm has at least one call.
+/// count, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_CALLS_MIN: u32 = 1;
+/// Calls that a person can allow one swarm of Core with one press.
+/// count, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_CALLS_MAX: u32 = 64;
+/// Less time than this ends no call of a worker.
+/// seconds, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_WALL_CLOCK_MIN_SECONDS: u64 = 30;
+/// The longest time that Core can ask for one swarm.
+/// seconds, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_WALL_CLOCK_MAX_SECONDS: u64 = 1_800;
+/// The lowest highest price that Core can ask for one swarm.
+/// count, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_COST_MIN_USD: u32 = 1;
+/// The highest price that Core can ask for one swarm.
+/// count, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_COST_MAX_USD: u32 = 50;
+/// The answer of the program that makes the card of a swarm and starts it.
+/// bytes, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_ANSWER_BYTES_MAX: usize = 524_288;
+/// After its longest time a swarm has this long to end by itself; then its process is ended.
+/// milliseconds, resource, at limit: typed_refusal. src/swarms/watch.rs
+pub const CORE_SWARM_OVERDUE_MS: i64 = 60_000;
+/// After its longest time and this long Core is told that a swarm failed, whatever its record says.
+/// milliseconds, resource, at limit: typed_refusal. src/swarms/watch.rs
+pub const CORE_SWARM_SILENT_MS: i64 = 120_000;
+/// What Core reads of the result of a swarm; the file in its folder has it whole.
+/// bytes, resource, at limit: drop_flagged. src/swarms.rs
+pub const CORE_SWARM_RESULT_PREVIEW_MAX: usize = 1_200;
+/// The last lines of each worker that Core reads.
+/// count, resource, at limit: drop_flagged. src/swarms.rs
+pub const CORE_SWARM_OUTPUT_TAIL_MAX: usize = 8;
+/// A larger record of a swarm is not one that Synth Code wrote, and is not read.
+/// bytes, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_SNAPSHOT_BYTES_MAX: u64 = 2_097_152;
+/// The launcher only writes the record and starts the process of the swarm.
+/// seconds, resource, at limit: typed_refusal. src/swarms.rs
+pub const CORE_SWARM_LAUNCH_TIMEOUT_SECONDS: u64 = 30;
+/// How often the runtime looks whether a swarm of Core ended.
+/// milliseconds, resource, at limit: poll_interval. src/swarms.rs
+pub const CORE_SWARM_POLL_MS: i64 = 3_000;
+/// Swarms that Core lists without naming a number.
+/// count, resource, at limit: paginate. src/swarms.rs
+pub const CORE_SWARM_DEFAULT_LIST_LIMIT: usize = 10;
+/// Swarms that Core can list in one call.
+/// count, resource, at limit: paginate. src/swarms.rs
+pub const CORE_SWARM_MAX_LIST_LIMIT: usize = 50;
+/// Memory of one box, its files included, so that a box cannot take the memory of the Mac. Docker ends a process that passes it.
+/// bytes, resource, at limit: typed_refusal. src/agent_box/docker_settings.rs
+pub const BOX_MEMORY_BYTES: u64 = 8_589_934_592;
+/// Processes in one box; a program that only starts copies of itself ends there.
+/// count, resource, at limit: typed_refusal. src/agent_box/docker_settings.rs
+pub const BOX_PROCESSES_MAX: u64 = 1_024;
+/// Processors that one box can use at most; the app and the person's other programs keep the rest.
+/// count, resource, at limit: typed_refusal. src/agent_box/docker.rs
+pub const BOX_CPUS_MAX: u64 = 4;
+/// The work folder of a box, which lies in the box's memory, and the most that is read back from it.
+/// bytes, resource, at limit: typed_refusal. src/agent_box/docker_settings.rs
+pub const BOX_WORK_BYTES_MAX: u64 = 4_294_967_296;
+/// The temporary folder of a box, which lies in the box's memory.
+/// bytes, resource, at limit: typed_refusal. src/agent_box/docker_settings.rs
+pub const BOX_TEMPORARY_BYTES_MAX: u64 = 1_073_741_824;
+/// Files copied into one box. They lie in the box's memory and must leave room for work.
+/// bytes, resource, at limit: typed_refusal. src/agent_box/package.rs
+pub const BOX_PACKAGE_BYTES_MAX: u64 = 1_073_741_824;
+/// Files, folders and links in one package. The runtime keeps a digest of each for the patch.
+/// count, resource, at limit: typed_refusal. src/agent_box/package.rs
+pub const BOX_PACKAGE_FILES_MAX: usize = 100_000;
+/// Changed files copied out of one box, which the runtime holds in memory. A larger patch is refused whole.
+/// bytes, resource, at limit: typed_refusal. src/agent_box/patch.rs
+pub const BOX_PATCH_BYTES_MAX: u64 = 268_435_456;
+/// The start of each output of one command in a box, or of the lines that a search found. The answer says that it was cut.
+/// bytes, resource, at limit: drop_flagged. src/agent_box/docker_cli.rs
+pub const BOX_OUTPUT_BYTES_MAX: usize = 1_048_576;
+/// One run of a package's check command. Longer, and the card says that it could not run; the person can copy at any time.
+/// seconds, resource, at limit: typed_refusal. src/agent_box/copy_back/check.rs
+pub const BOX_CHECK_SECONDS: u64 = 1_800;
+/// How long the question before a copy waits for the check. After that it says that the check still runs.
+/// seconds, display, at limit: drop_flagged. src/agent_box/copy_back/check.rs
+pub const BOX_CHECK_WAIT_SECONDS: u64 = 10;
+/// Seconds the agent's processes get to end after a stop. Then the box is ended with them, and the changes from before the stopped command stay.
+/// seconds, resource, at limit: typed_refusal. src/agent_box/docker.rs
+pub const BOX_STOP_SECONDS: u64 = 10;
+/// One step of making, checking or removing a box. A box that takes longer is not used.
+/// seconds, resource, at limit: typed_refusal. src/agent_box/docker_cli.rs
+pub const BOX_START_SECONDS: u64 = 60;
+/// One read, write, list, search or patch in a box.
+/// seconds, resource, at limit: typed_refusal. src/agent_box/docker.rs
+pub const BOX_FILE_SECONDS: u64 = 120;
+/// A path in a box, as long as the paths that a command card takes.
+/// bytes, resource, at limit: typed_refusal. src/agent_box.rs
+pub const BOX_PATH_BYTES_MAX: usize = 512;
+/// A long name in the archive that a box gives back; the length is stated by the box, which is not trusted.
+/// bytes, resource, at limit: typed_refusal. src/agent_box/archive.rs
+pub const BOX_ARCHIVE_NAME_BYTES_MAX: u64 = 4_096;
+/// Files that one list of a box names to the model. The answer says how many there are; a folder can be named.
+/// count, resource, at limit: drop_flagged. src/agent_box/tools.rs
+pub const BOX_LISTED_FILES_MAX: usize = 1_000;
+/// One side of a changed file that a client gets to draw a diff. For a longer one the person sees its size and digest.
+/// bytes, display, at limit: drop_flagged. src/agent_box/copy_back.rs
+pub const BOX_SHOWN_BYTES_MAX: usize = 524_288;
+/// Bytes the runtime reads of the person's list of approved packages, which holds each task and file name. A longer list approves nothing.
+/// bytes, resource, at limit: typed_refusal. src/agent_box/approved.rs
+pub const BOX_APPROVALS_BYTES_MAX: u64 = 16_777_216;
+/// One task of an outside agent, as long as the longest command. What it changed until then is kept.
+/// seconds, resource, at limit: typed_refusal. src/agent_box/agent_run.rs
+pub const BOX_AGENT_SECONDS: u64 = 1_800;
+/// Uses of the person's keys that one command card names; more would not be read.
+/// count, resource, at limit: typed_refusal. src/command_keys.rs
+pub const COMMAND_KEY_USES_MAX: usize = 8;
+/// Wait for the process that prepares or makes one outside write.
+/// seconds, resource, at limit: typed_refusal. src/outside_write.rs
+pub const OUTSIDE_WRITE_SECONDS: u64 = 180;
+/// Wait for the process that looks for a write that was cut off; the runtime may be starting.
+/// seconds, resource, at limit: typed_refusal. src/outside_write.rs
+pub const OUTSIDE_WRITE_LOOK_SECONDS: u64 = 15;
+/// Refuse grants when nested directories prevent a bounded authority check.
+/// count, resource, at limit: typed_refusal. src/approval_grants/project_files.rs
+pub const WALK_DEPTH_MAX: usize = 16;
+/// Refuse grants when a project tree is too large to inspect completely.
+/// count, resource, at limit: typed_refusal. src/approval_grants/project_files.rs
+pub const WALK_ENTRIES_MAX: usize = 4_096;
+/// A line count fits in a short reply. Reject excessive output from the counting program.
+/// bytes, resource, at limit: typed_refusal. src/effect_delivery/file_authority.rs
+pub const WC_STDOUT_MAX: usize = 256;
+/// Keep hidden text inspection bounded when a write replaces an existing file.
+/// bytes, resource, at limit: typed_refusal. src/hidden_text.rs
+pub const WRITE_READ_BYTES_MAX: u64 = 4_194_304;
+/// Stop retrying collisions when reserving a private monitor directory.
+/// count, resource, at limit: typed_refusal. src/monitors/probe_sandbox.rs
+pub const DIR_CREATE_ATTEMPTS_MAX: usize = 16;
+/// Stop a resumed turn that repeatedly requests another immediate step.
+/// count, resource, at limit: typed_refusal. src/step_settle.rs
+pub const DRIVE_RESUMED_STEPS_MAX: usize = 64;
+/// Bound reads of Git HEAD and loose references used to identify memory revisions.
+/// bytes, resource, at limit: typed_refusal. src/turn_context/memory_index.rs
+pub const HEAD_BYTES_MAX: usize = 4_096;
+/// Bound packed Git reference reads when a memory revision has no loose reference.
+/// bytes, resource, at limit: typed_refusal. src/turn_context/memory_index.rs
+pub const PACKED_REFS_BYTES_MAX: usize = 1_048_576;
+/// Use the same bounded SQLite lock wait for journal startup, schema changes and pooled readers.
+/// milliseconds, resource, at limit: typed_refusal. src/journal_schema.rs
+pub const JOURNAL_BUSY_TIMEOUT_MS: u64 = 5_000;

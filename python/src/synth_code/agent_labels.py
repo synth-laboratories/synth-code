@@ -7,8 +7,10 @@ Mac app holds of its own are checked against this table by `tests/test_agent_lab
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
+from typing import Final
 
 from .side_quiet import ACTED_OUTCOME, QUIET_OUTCOME
 
@@ -20,24 +22,31 @@ __all__ = [
     "HANDOFF_LABELS",
     "INCIDENT_LABELS",
     "NODE_LABELS",
+    "NOTHING_WAITS",
     "NO_REPLY",
     "OUTCOME_LABELS",
     "RECOVERY_KEY",
     "RECOVERY_KEY_WORDS",
     "RECOVERY_LABELS",
+    "SIGN_IN_REQUIRED",
     "TOKENS_UNAVAILABLE",
     "WAKE_LABELS",
     "WATCH_LABELS",
+    "WOKEN_BY_LABELS",
     "Answer",
     "Cause",
     "Check",
     "Handoff",
     "Recovery",
+    "WokenBy",
     "agent_name",
     "ago_label",
     "clock_label",
     "elapsed_label",
+    "lost_answers_label",
+    "public_role",
     "wake_label",
+    "woken_by_label",
 ]
 
 
@@ -142,10 +151,28 @@ CHECK_LABELS = {
     Check.UNCHANGED: "No changes",
 }
 
+
+class WokenBy(StrEnum):
+    """Why a wake with a time fired (`src/wakes.rs`)."""
+
+    TIME = "time"
+    OWNER = "owner"
+
+
+WOKEN_BY_LABELS = {WokenBy.TIME: "Time was up", WokenBy.OWNER: "You pressed Wake now"}
+
+
+def woken_by_label(trigger: Mapping) -> str:
+    """Empty when the journal does not say it (0.0.7), or says it in a way that this version does not know."""
+    by = (trigger.get("deadline") or {}).get("by")
+    return WOKEN_BY_LABELS[WokenBy(by)] if by in list(WokenBy) else ""
+
+
 WAKE_LABELS = {
     "cadence": "Scheduled check",
     "input": "Direct message",
     "signal:job.failed": "Job failure",
+    "signal:effect.answered": "Your late answer",
     "signal:approval.pending>10min": "Approval overdue",
     "signal:source.monitorable": "New source",
     "signal:glyph.source.registered": "New data stream",
@@ -175,6 +202,19 @@ _ASKED = "signal:user.asked:"
 TOKENS_UNAVAILABLE = "Tokens unavailable"
 
 
+def lost_answers_label(calls: int) -> str:
+    """The CALLS that were sent again because their answer was lost: they may cost, and have no count."""
+    if not calls:
+        return ""
+    return f"{calls:,} lost answer{'' if calls == 1 else 's'} not counted"
+
+
+# The refusal of a client and the pause of the runtime (src/accounts.rs) while the account is signed out.
+SIGN_IN_REQUIRED: Final = "core_sign_in_required"
+# The runtime's reason where that pause ended by a move or a withdrawal. The account may still be signed out.
+NOTHING_WAITS: Final = "nothing_waits"
+
+
 class Cause(StrEnum):
     """Why an agent's work is unavailable, blocked, declined or late."""
 
@@ -200,7 +240,7 @@ INCIDENT_LABELS = {
     Cause.EVIDENCE_REPLACED: "Replaced by newer evidence",
     Cause.NOT_DELIVERED: "Message not delivered",
     # The runtime's own sentence for the fault (`FaultCode::AnswerLost`, src/fault.rs).
-    Cause.ANSWER_LOST: "The model service lost the answer",
+    Cause.ANSWER_LOST: "Answer lost",
     Cause.STALLED: "Stalled",
 }
 
@@ -209,6 +249,7 @@ class Recovery(StrEnum):
     """What the owner can do about it, where there is something to do."""
 
     SIGN_IN = "sign_in"
+    CONNECT = "connect"
     RESUME = "resume"
     GRANT_ACCESS = "grant_access"
     SEND_AGAIN = "send_again"
@@ -217,6 +258,7 @@ class Recovery(StrEnum):
 
 RECOVERY_LABELS = {
     Recovery.SIGN_IN: "/login",
+    Recovery.CONNECT: "/login",
     Recovery.RESUME: "Resume",
     Recovery.GRANT_ACCESS: "/plugins",
     Recovery.SEND_AGAIN: "Send again",
@@ -229,6 +271,13 @@ RECOVERY_KEY_WORDS = {
     Recovery.RESUME: f"{RECOVERY_KEY} resume",
     Recovery.SEND_AGAIN: f"{RECOVERY_KEY} send again",
 }
+
+
+def public_role(role: str | None) -> str:
+    """Label built-in roles without treating unclassified actors as subagents."""
+    if role is None:
+        return AGENT_NAMES["core"]
+    return AGENT_NAMES.get("side" if role in ("side-agent", "side_agent") else role, role)
 
 
 def agent_name(role: str, shown: str = "") -> str:

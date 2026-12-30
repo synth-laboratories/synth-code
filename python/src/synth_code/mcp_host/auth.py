@@ -11,15 +11,19 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import secrets
+import stat
 import sys
+import threading
 import time
 import webbrowser
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -42,7 +46,7 @@ from mcp.shared.auth import (
 from ..limits import LIMITS
 from ..sign_in_page import send_sign_in_page
 from .refusal import Code, McpRefusal, Stage, register_secret
-from .registry import Home, ServerDef
+from .registry import Home, ServerDef, check_auth_binding
 
 # Hosted with the release on the Synth Code public site; the source is docs/oauth/synth-code-client.json.
 CLIENT_ID_URL: Final = "https://www.usesynth.ai/synth-code/oauth/synth-code-client.json"
@@ -64,6 +68,7 @@ class NativeClientMetadata(OAuthClientMetadata):
     application_type: Literal["native"] = "native"
 
 
+_TOKEN_STORAGE_LOCK: Final = threading.Lock()
 _ACCOUNT_LABEL: Final = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 
 
@@ -93,24 +98,96 @@ class FileTokenStorage:
         digest = hashlib.sha256(server.identity.encode()).hexdigest()
         self.path = self.dir / f"{digest}.json"
 
+    @contextmanager
+    def _locked(self, *, exclusive: bool = True) -> Iterator[Path]:
+        directory = Home(self.dir.parent).private_dir(self.dir)
+        lock_path = directory / f".{self.path.stem}.lock"
+        if lock_path.is_symlink():
+            raise McpRefusal(Code.AUTH_FAILED, Stage.AUTH, "refusing symlink credential lock")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        with _TOKEN_STORAGE_LOCK:
+            fd = os.open(lock_path, flags, CREDENTIAL_FILE_MODE)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                yield directory
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
+    @staticmethod
+    def _fsync_dir(directory: Path) -> None:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
     def _read(self) -> dict[str, Any]:
-        if not self.path.is_file():
+        if not self.dir.is_dir():
+            return self._read_unlocked(invalid_code=Code.AUTH_FAILED)
+        with self._locked(exclusive=False):
+            return self._read_unlocked(invalid_code=Code.AUTH_FAILED)
+
+    def _read_unlocked(self, *, invalid_code: Code) -> dict[str, Any]:
+        if self.path.is_symlink():
+            raise McpRefusal(Code.AUTH_FAILED, Stage.AUTH, "refusing symlink credential file")
+        if not self.path.exists():
             return {"identity": self.server.identity, "active": None, "accounts": {}, "labels": {}}
-        data = json.loads(self.path.read_text(encoding="utf-8"))
-        data.setdefault("labels", {})
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(self.path, flags)
+        except OSError as exc:
+            raise McpRefusal(Code.AUTH_FAILED, Stage.AUTH, f"cannot open credential file safely: {exc}") from None
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or (info.st_mode & 0o077) != 0 or info.st_uid != os.getuid():
+                raise McpRefusal(Code.AUTH_FAILED, Stage.AUTH, "credential file has unsafe mode or owner")
+            try:
+                data = json.load(handle)
+            except (ValueError, RecursionError):
+                raise McpRefusal(invalid_code, Stage.AUTH, "unreadable saved account data") from None
+        invalid = McpRefusal(invalid_code, Stage.AUTH, "invalid saved account data")
+        if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+            raise invalid
+        labels = data.setdefault("labels", {})
+        if not isinstance(labels, dict) or not all(isinstance(key, str) for key in labels.values()):
+            raise invalid
+        if data.get("active") is not None and not isinstance(data["active"], str):
+            raise invalid
         for account in data["accounts"].values():
-            tokens = account.get("tokens") or {}
-            register_secret(tokens.get("access_token"))
-            register_secret(tokens.get("refresh_token"))
+            if not isinstance(account, dict):
+                raise invalid
+            for field, keys in (("tokens", ("access_token", "refresh_token", "id_token")), ("client", ("client_secret",))):
+                values = account.get(field)
+                if values is None:
+                    continue
+                if not isinstance(values, dict):
+                    raise invalid
+                for key in keys:
+                    value = values.get(key)
+                    if value is not None and not isinstance(value, str):
+                        raise invalid
+                    register_secret(value)
         return data
 
-    def _write(self, data: dict[str, Any]) -> None:
-        Home(self.dir.parent).private_dir(self.dir)
-        tmp = self.dir / f".{self.path.name}.{secrets.token_hex(4)}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, CREDENTIAL_FILE_MODE)
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump(data, out)
-        os.replace(tmp, self.path)
+    def _write(self, data: dict[str, Any], *, directory: Path | None = None) -> None:
+        target_dir = directory if directory is not None else Home(self.dir.parent).private_dir(self.dir)
+        if self.path.is_symlink():
+            raise McpRefusal(Code.AUTH_FAILED, Stage.AUTH, "refusing to overwrite symlink credential file")
+        tmp = target_dir / f".{self.path.name}.{secrets.token_hex(4)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp, flags, CREDENTIAL_FILE_MODE)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(data, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, self.path)
+            self._fsync_dir(target_dir)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _selected_key(self, data: dict[str, Any]) -> str | None:
         if self.account_label is not None:
@@ -165,32 +242,37 @@ class FileTokenStorage:
     def select_account(self, label: str) -> dict[str, Any]:
         """Set the active account for this server identity to `label`."""
         wanted = validate_account_label(label)
-        data = self._read()
-        key = data.get("labels", {}).get(wanted)
-        if key is None or key not in data["accounts"]:
-            raise McpRefusal(
-                Code.AUTH_REQUIRED,
-                Stage.AUTH,
-                f"no account {wanted!r} saved for {self.server.id!r}; run `synth-code mcp login {self.server.id} --account {wanted}`",
-            )
-        data["active"] = key
-        self._write(data)
-        entry = data["accounts"][key]
-        return {"label": wanted, "issuer": entry.get("issuer", ""), "signed_in": entry.get("tokens") is not None}
+        with self._locked() as directory:
+            data = self._read_unlocked(invalid_code=Code.AUTH_REQUIRED)
+            key = data.get("labels", {}).get(wanted)
+            if key is None or key not in data["accounts"]:
+                raise McpRefusal(
+                    Code.AUTH_REQUIRED,
+                    Stage.AUTH,
+                    f"no account {wanted!r} saved for {self.server.id!r}; run `synth-code mcp login {self.server.id} --account {wanted}`",
+                )
+            data["active"] = key
+            self._write(data, directory=directory)
+            entry = data["accounts"][key]
+            return {"label": wanted, "issuer": entry.get("issuer", ""), "signed_in": entry.get("tokens") is not None}
 
     async def get_tokens(self) -> OAuthToken | None:
         account = self.account()
         raw = None if account is None else account.get("tokens")
         return None if raw is None else OAuthToken.model_validate(raw)
 
+    def _set_tokens_sync(self, tokens: OAuthToken) -> None:
+        with self._locked() as directory:
+            data = self._read_unlocked(invalid_code=Code.AUTH_REQUIRED)
+            account = self._active(data)
+            account["tokens"] = tokens.model_dump(mode="json", exclude_none=True)
+            account["expires_at"] = None if tokens.expires_in is None else time.time() + tokens.expires_in
+            self._write(data, directory=directory)
+
     async def set_tokens(self, tokens: OAuthToken) -> None:
         register_secret(tokens.access_token)
         register_secret(tokens.refresh_token)
-        data = self._read()
-        account = self._active(data)
-        account["tokens"] = tokens.model_dump(mode="json", exclude_none=True)
-        account["expires_at"] = None if tokens.expires_in is None else time.time() + tokens.expires_in
-        self._write(data)
+        await anyio.to_thread.run_sync(self._set_tokens_sync, tokens)
 
     async def get_client_info(self) -> OAuthClientInformationFull | None:
         account = self.account()
@@ -205,53 +287,72 @@ class FileTokenStorage:
             )
         return None
 
-    async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
-        data = self._read()
-        account = self._active(data)
-        old_key = data["active"]
-        issuer = client_info.issuer or account.get("issuer", "")
-        subject = account.get("subject", UNKNOWN_SUBJECT)
-        key = _account_key(issuer, subject)
-        if key != old_key:
-            data["accounts"][key] = data["accounts"].pop(old_key)
-            data["active"] = key
-            for name, mapped in list(data.get("labels", {}).items()):
-                if mapped == old_key:
-                    data["labels"][name] = key
-            account = data["accounts"][key]
-        account["issuer"] = issuer
-        account["client"] = client_info.model_dump(mode="json", exclude_none=True)
-        self._write(data)
+    def _set_client_info_sync(self, client_info: OAuthClientInformationFull) -> None:
+        with self._locked() as directory:
+            data = self._read_unlocked(invalid_code=Code.AUTH_REQUIRED)
+            account = self._active(data)
+            old_key = data["active"]
+            issuer = client_info.issuer or account.get("issuer", "")
+            subject = account.get("subject", UNKNOWN_SUBJECT)
+            key = _account_key(issuer, subject)
+            if key != old_key:
+                data["accounts"][key] = data["accounts"].pop(old_key)
+                data["active"] = key
+                for name, mapped in list(data.get("labels", {}).items()):
+                    if mapped == old_key:
+                        data["labels"][name] = key
+                account = data["accounts"][key]
+            account["issuer"] = issuer
+            account["client"] = client_info.model_dump(mode="json", exclude_none=True)
+            self._write(data, directory=directory)
 
-    def save_metadata(self, metadata: OAuthMetadata | None, resource: ProtectedResourceMetadata | None) -> None:
+    async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
+        register_secret(getattr(client_info, "client_secret", None))
+        await anyio.to_thread.run_sync(self._set_client_info_sync, client_info)
+
+    def save_metadata(
+        self,
+        metadata: OAuthMetadata | None,
+        resource: ProtectedResourceMetadata | None,
+        *,
+        iss_supported: bool | None = None,
+    ) -> None:
         """Keep discovery results so a later one-shot op refreshes against the right endpoint, with `resource=`."""
-        data = self._read()
-        account = self._active(data)
-        if metadata is not None:
-            account["as_metadata"] = metadata.model_dump(mode="json", exclude_none=True)
-        if resource is not None:
-            account["resource_metadata"] = resource.model_dump(mode="json", exclude_none=True)
-        self._write(data)
+        with self._locked() as directory:
+            data = self._read_unlocked(invalid_code=Code.AUTH_REQUIRED)
+            account = self._active(data)
+            if metadata is not None:
+                account["as_metadata"] = metadata.model_dump(mode="json", exclude_none=True)
+            if resource is not None:
+                account["resource_metadata"] = resource.model_dump(mode="json", exclude_none=True)
+            if iss_supported is not None:
+                account["iss_supported"] = bool(iss_supported)
+            self._write(data, directory=directory)
 
     def clear(self, account_label: str | None = None) -> bool:
         target = self.account_label if account_label is None else validate_account_label(account_label)
         if not self.path.exists():
             return False
-        if target is None:
-            self.path.unlink()
+        with self._locked() as directory:
+            if not self.path.exists():
+                return False
+            if target is None:
+                self.path.unlink()
+                self._fsync_dir(directory)
+                return True
+            data = self._read_unlocked(invalid_code=Code.AUTH_REQUIRED)
+            key = data.get("labels", {}).pop(target, None)
+            if key is None:
+                return False
+            data["accounts"].pop(key, None)
+            if not data["accounts"]:
+                self.path.unlink()
+                self._fsync_dir(directory)
+                return True
+            if data.get("active") == key:
+                data["active"] = next(iter(sorted(data["accounts"])))
+            self._write(data, directory=directory)
             return True
-        data = self._read()
-        key = data.get("labels", {}).pop(target, None)
-        if key is None:
-            return False
-        data["accounts"].pop(key, None)
-        if not data["accounts"]:
-            self.path.unlink()
-            return True
-        if data.get("active") == key:
-            data["active"] = next(iter(sorted(data["accounts"])))
-        self._write(data)
-        return True
 
 
 @dataclass(slots=True)
@@ -358,8 +459,13 @@ class SynthOAuthProvider(OAuthClientProvider):
         account = self.storage.account() or {}
         if account.get("expires_at") is not None:
             self.context.token_expiry_time = account["expires_at"]
-        if account.get("as_metadata") is not None:
-            self.context.oauth_metadata = OAuthMetadata.model_validate(account["as_metadata"])
+        metadata = account.get("as_metadata")
+        if metadata is not None:
+            self.context.oauth_metadata = OAuthMetadata.model_validate(metadata)
+        # The SDK may omit this extension when serializing discovery metadata.
+        self.iss_supported = account.get("iss_supported") is True or (
+            isinstance(metadata, dict) and metadata.get("authorization_response_iss_parameter_supported") is True
+        )
         if account.get("resource_metadata") is not None:
             prm = ProtectedResourceMetadata.model_validate(account["resource_metadata"])
             self.context.protected_resource_metadata = prm
@@ -412,6 +518,13 @@ class SynthOAuthProvider(OAuthClientProvider):
             code = Code.SCOPE_INSUFFICIENT if step_up else Code.AUTH_REQUIRED
             cause = "sign-in needed ({}); run `synth-code mcp login`".format(error or "no valid token")
             raise self._fail(code, Stage.AUTH, cause)
+        parsed_auth = urlparse(authorization_url)
+        auth_host = (parsed_auth.hostname or "").lower()
+        if not (
+            (parsed_auth.scheme == "https" and auth_host)
+            or (parsed_auth.scheme == "http" and auth_host in ("127.0.0.1", "localhost", "::1"))
+        ):
+            raise self._fail(Code.AUTH_FAILED, Stage.AUTH, "authorization URL must use https (or loopback http)")
         if not self.loopback.begin(authorization_url):
             raise self._fail(Code.AUTH_FAILED, Stage.AUTH, "the sign-in URL names no state")
         # Always name the URL (stderr: stdout carries the JSON reply), so whoever drives the
@@ -427,7 +540,9 @@ class SynthOAuthProvider(OAuthClientProvider):
         if "code" not in received:
             raise self._fail(Code.AUTH_FAILED, Stage.AUTH, "authorization timed out")
         self._check_iss(received.get("iss"))
-        self.storage.save_metadata(self.context.oauth_metadata, self.context.protected_resource_metadata)
+        self.storage.save_metadata(
+            self.context.oauth_metadata, self.context.protected_resource_metadata, iss_supported=self.iss_supported
+        )
         return received["code"], received.get("state")
 
     def _fail(self, code: Code, stage: Stage, cause: str) -> McpRefusal:
@@ -467,13 +582,31 @@ def cimd_document_published(url: str) -> bool:
     `client_id` equal to `url`. An authorization server rejects a CIMD client whose document is
     missing or moved, so sign-in must not offer one before the release hosts it."""
     try:
-        response = httpx.get(url, follow_redirects=False, timeout=LIMITS.mcp_cimd_probe_seconds)
+        response = httpx.get(url, trust_env=False, follow_redirects=False, timeout=LIMITS.mcp_cimd_probe_seconds)
         return response.status_code == 200 and response.json().get("client_id") == url
     except (httpx.HTTPError, ValueError, AttributeError):
         return False
 
 
+def _environment_bearer(server: ServerDef, account_label: str | None) -> str:
+    check_auth_binding(server)
+    if server.auth != "bearer_env" or not server.auth_token_env or account_label is not None:
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.AUTH, "invalid environment authentication binding")
+    token = os.environ.get(server.auth_token_env, "").strip()
+    return token if token.isascii() and token.isprintable() else ""
+
+
+def environment_headers(server: ServerDef, account_label: str | None) -> dict[str, str]:
+    token = _environment_bearer(server, account_label)
+    if not token:
+        raise McpRefusal(Code.AUTH_REQUIRED, Stage.AUTH, f"missing or invalid bearer for {server.id!r}")
+    register_secret(token)
+    return {"Authorization": f"Bearer {token}"}
+
+
 def has_tokens(home: Home, server: ServerDef, *, account_label: str | None = None) -> bool:
+    if server.auth == "bearer_env":
+        return bool(_environment_bearer(server, account_label))
     if server.transport == "stdio":
         return True
     label = server.account if account_label is None else account_label

@@ -2,15 +2,40 @@ import Foundation
 
 /// How far what is on screen is what the session says now. Only `live` may be shown as running.
 enum SessionLink: Equatable, Sendable {
-  case live, reconnecting, unavailable, offline
+  case opening, live, reconnecting, unavailable, offline
 
   var word: String {
     switch self {
+    case .opening: return "Opening thread…"
     case .live: return ""
     case .reconnecting: return "Reconnecting"
     case .unavailable: return "Unavailable"
     case .offline: return "Offline"
     }
+  }
+}
+
+/// Progress of the first history read. Receiving a snapshot alone cannot confirm the draft's target.
+struct ThreadOpening {
+  enum Phase { case connecting, reading, failed }
+  let preview: Bool
+  let started: ContinuousClock.Instant
+  var phase = Phase.connecting
+
+  init(preview: Bool, started: ContinuousClock.Instant = .now) {
+    self.preview = preview
+    self.started = started
+  }
+
+  func label(at now: ContinuousClock.Instant = .now) -> String {
+    let state: String
+    switch phase {
+    case .connecting: state = preview ? "Updating thread…" : SessionLink.opening.word
+    case .reading: state = preview ? "Syncing history…" : "Reading history…"
+    case .failed: return preview ? "Couldn’t refresh history" : "Couldn’t open thread"
+    }
+    let seconds = started.duration(to: now).components.seconds
+    return seconds < 2 ? state : "\(state) · \(seconds) s"
   }
 }
 
@@ -24,6 +49,24 @@ struct ReconnectPause {
   mutating func next(lived: Duration) -> Duration {
     last = lived >= Self.settled ? .zero : min(Self.longest, max(.milliseconds(250), last * 2))
     return last
+  }
+}
+
+/// Whether the app starts the runtime of a thread again by itself. It does so once: when that runtime is gone too
+/// before it lasted, the work that it takes up may be what ends it, and only a person opens the thread again.
+struct ThreadReopening {
+  static let settled: Duration = .seconds(600)
+  private var tried: ContinuousClock.Instant?
+
+  mutating func begins(at now: ContinuousClock.Instant = .now) -> Bool {
+    guard tried == nil else { return false }
+    tried = now
+    return true
+  }
+
+  /// The runtime answers.
+  mutating func lives(at now: ContinuousClock.Instant = .now) {
+    if let tried, now - tried >= Self.settled { self.tried = nil }
   }
 }
 
@@ -138,6 +181,4 @@ final class SessionStream {
 extension Runtime {
   /// A client process holds the pipe, with events or, for an older client, without.
   var isStreamOpen: Bool { (installedStreamTransport() as? PushBridgeTransport)?.isConnected == true }
-
-  func dropStream() { try? installStreamTransport(nil) }
 }

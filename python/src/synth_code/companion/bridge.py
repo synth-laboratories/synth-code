@@ -7,9 +7,6 @@ from types import SimpleNamespace
 from typing import Literal
 
 import anyio
-from mcp import types
-from mcp.server.lowlevel import Server
-from mcp.server.stdio import stdio_server
 from pydantic import Field, ValidationError
 
 from ..client import Client, Rejected
@@ -313,6 +310,9 @@ def refusal(error):
 
 
 def server(local: Local):
+    from mcp import types
+    from mcp.server.lowlevel import Server
+
     rpc = Server("synth-advisor", version="1")
     lock = Lock()
 
@@ -337,6 +337,8 @@ def server(local: Local):
 
 
 def serve(local: Local):
+    from mcp.server.stdio import stdio_server
+
     from .codex_turns import following  # It calls `call` above, so it cannot be imported with this module.
 
     registration.registration(local)

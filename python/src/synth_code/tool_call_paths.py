@@ -9,27 +9,92 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from math import isfinite
+from typing import TYPE_CHECKING
 
 from .cells import sanitize_text
 from .limits import LIMITS
 from .redact import redact
 
-__all__ = ["GUIDE_SUBJECT", "ToolCallPaths", "command_subject"]
+if TYPE_CHECKING:
+    from .client import Client
+
+__all__ = ["GUIDE_SUBJECT", "GradeHistory", "ToolCallPaths", "command_subject", "grade_history"]
 
 # `TOKEN=…`, `env PATH=…`: an environment assignment never reaches a Run command row (qib7).
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 _PATH_KEYS = ("path", "file", "file_path", "target_file")
 
+_GradeKey = tuple[str, tuple[str, ...]]
+_PAGE_BUDGET = (LIMITS.diagnostic_events_max + LIMITS.client_event_page_rows - 1) // LIMITS.client_event_page_rows
+
+
+@dataclass(frozen=True, slots=True)
+class GradeHistory:
+    """First measurements through the attach cursor. A gap leaves unseen baselines unknown."""
+
+    first: Mapping[_GradeKey, tuple[str, float]]
+    complete: bool
+
+
+def grade_history(client: Client, sources: object, through: int) -> GradeHistory | None:
+    """Read a bounded prefix on the subscription thread. Keep only the first score for each key."""
+    if client.viewer is not None:
+        return None
+    if not isinstance(sources, (list, tuple)):
+        return GradeHistory({}, False)
+    source = next((s for s in sources if isinstance(s, Mapping) and s.get("source") == "native-experiment"), None)
+    if source is None:
+        return None
+    after = source.get("registered_seq")
+    first: dict[_GradeKey, tuple[str, float]] = {}
+    if type(after) is not int or not 0 < after <= through:
+        return GradeHistory(first, False)
+    limit = min(through, after + LIMITS.diagnostic_events_max)
+    try:
+        for _ in range(_PAGE_BUDGET):
+            if after == limit:
+                break
+            page = client.page(after)
+            if not page:
+                break
+            for event in page:
+                if event["run"] != client.run or event["seq"] != after + 1:
+                    return GradeHistory(first, False)
+                after = event["seq"]
+                if event["kind"] == "source.fact":
+                    _remember(first, event["payload"])
+                if after == limit:
+                    break
+    except (OSError, ValueError):
+        # Optional comparison history must never prevent the terminal from attaching.
+        return GradeHistory(first, False)
+    return GradeHistory(first, after == through)
+
+
+def _remember(first: dict[_GradeKey, tuple[str, float]], fact: object) -> None:
+    if not isinstance(fact, Mapping) or fact.get("kind") != "experiment.measurement.recorded":
+        return
+    if fact.get("source") != "native-experiment":
+        return
+    if (grade := _grade(fact.get("payload"))) is None:
+        return
+    key, candidate, value = grade
+    if len(first) < LIMITS.tool_call_records_max:
+        first.setdefault(key, (candidate, value))
+
 
 class ToolCallPaths:
-    def __init__(self) -> None:
-        self._paths: dict[str, str] = {}
+    def __init__(self, grades: GradeHistory | None = None) -> None:
+        self._paths: dict[str, tuple[object, str]] = {}
+        self._new_lines: dict[str, int] = {}
         # Every call each turn asked for, with or without a tool row (a `ui` or Glyph call has none).
         self._turn_calls: dict[str, set[str]] = {}
         # The first value recorded for each metric on each seed set: what later ones are read against.
-        self._first_grades: dict[tuple[str, tuple[str, ...]], tuple[str, float]] = {}
+        self._first_grades = dict(grades.first) if grades else {}
+        self._can_add_grades = grades is None or grades.complete
         self.revision = 0
 
     @property
@@ -49,7 +114,8 @@ class ToolCallPaths:
                 self._count(event.get("turn"), payload.get("tool_id"))
             return
         if event.get("kind") == "source.fact":
-            self._note_grade(payload)
+            if self._can_add_grades:
+                _remember(self._first_grades, payload)
             return
         if event.get("kind") != "step.answered":
             return
@@ -58,12 +124,17 @@ class ToolCallPaths:
             if not isinstance(call, Mapping) or not isinstance(call_id := call.get("call_id"), str):
                 continue
             self._count(event.get("turn"), call_id)
+            if call.get("name") == "create_file" and isinstance(
+                    content := (_decoded(call.get("arguments")) or {}).get("content"), str):
+                self._new_lines[call_id] = len(content.splitlines())
+                if len(self._new_lines) > LIMITS.tool_call_records_max:
+                    self._new_lines.pop(next(iter(self._new_lines)))
             if call.get("name") == "grade_record":
                 path = self._grade_subject(_decoded(call.get("arguments")))
             else:
                 path = _call_subject(call.get("name"), call.get("arguments"))
             if path is not None:
-                self._paths[call_id] = path
+                self._paths[call_id] = event.get("turn"), path
                 if len(self._paths) > LIMITS.tool_call_records_max:
                     self._paths.pop(next(iter(self._paths)))
 
@@ -77,15 +148,6 @@ class ToolCallPaths:
             calls.add(call_id)
             self.revision += 1
 
-    def _note_grade(self, fact: object) -> None:
-        if not isinstance(fact, Mapping) or fact.get("kind") != "experiment.measurement.recorded":
-            return
-        if (grade := _grade(fact.get("payload"))) is None:
-            return
-        key, candidate, value = grade
-        if key not in self._first_grades and len(self._first_grades) < LIMITS.tool_call_records_max:
-            self._first_grades[key] = (candidate, value)
-
     def _grade_subject(self, arguments: Mapping | None) -> str | None:
         """`mean_reward 5.5 · +2 from baseline · double-even`: a narrow row keeps the value."""
         if (grade := _grade(arguments)) is None:
@@ -97,8 +159,15 @@ class ToolCallPaths:
             parts.append(f"{value - first[1]:+.4g} from {first[0]}")
         return " · ".join((*parts, candidate))
 
-    def path(self, call_id: str) -> str | None:
-        return self._paths.get(call_id)
+    def path(self, call_id: str, *, turn: str | None = None) -> str | None:
+        entry = self._paths.get(call_id)
+        if entry is None or (turn is not None and entry[0] != turn):
+            return None
+        return entry[1]
+
+    def new_lines(self, call_id: str) -> int | None:
+        """The lines of a file that the call creates. A call that replaces a file does not hold the old one."""
+        return self._new_lines.get(call_id)
 
 
 # A guide read's row target is the guide's own name (`research-core`); its subject names what it is.
@@ -108,6 +177,8 @@ _VIEW_TOOLS = frozenset({"ui", "ui_manage"})
 
 def _call_subject(name: object, arguments: object) -> str | None:
     """What a call names: a view call its action (`observe`), a guide read `guide`, else its file or command."""
+    if name == "command_run":
+        return command_argument_subject(arguments)
     if name == "read_guide":
         return GUIDE_SUBJECT
     if name in _VIEW_TOOLS:
@@ -149,7 +220,7 @@ def _decoded(arguments: object) -> Mapping | None:
         return None
     try:
         decoded = json.loads(arguments)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return decoded if isinstance(decoded, Mapping) else None
 
@@ -162,6 +233,14 @@ def _argument_subject(arguments: object) -> str | None:
     for key in _PATH_KEYS:
         if isinstance(value := decoded.get(key), str) and value.strip():
             return value.strip()
+    return command_argument_subject(decoded)
+
+
+def command_argument_subject(arguments: object) -> str | None:
+    """The same short, redacted command for a live event and for a retained call."""
+    decoded = arguments if isinstance(arguments, Mapping) else _decoded(arguments)
+    if decoded is None:
+        return None
     argv, command = decoded.get("argv"), decoded.get("command")
     if isinstance(argv, list) and argv and all(isinstance(word, str) for word in argv):
         return command_subject(" ".join(argv))

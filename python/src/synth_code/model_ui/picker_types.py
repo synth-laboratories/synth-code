@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from ..agent_accounts import ACCOUNTS
 from ..model_capabilities import (
     AdapterSupport,
     ExclusionReason,
@@ -104,9 +105,11 @@ class PermissionMode(StrEnum):
 
 _PROVIDER_LABELS: Mapping[str, str] = {
     "inkling-2-mini": "Synth",
-    "synth": "Synth",
-    "chatgpt-subscription": "ChatGPT",
-    "codex": "ChatGPT",
+    **{name: account.label for account in ACCOUNTS for name in (account.key, account.provider)},
+    "reflection-subscription": "Reflection",
+    "reflection": "Reflection",
+    "on-device": "On-device",
+    "local": "On-device",
 }
 
 _TIER_LABELS: Mapping[ServiceTier, str] = {
@@ -118,6 +121,7 @@ _TIER_LABELS: Mapping[ServiceTier, str] = {
 
 EXCLUSION_LABELS: Mapping[ExclusionReason, str] = {
     ExclusionReason.ACCOUNT_REQUIRED: "Sign-in required",
+    ExclusionReason.DEFAULT_EFFORT_UNAVAILABLE: "Default reasoning effort unavailable",
     ExclusionReason.NO_TARGET_MODEL: "No model selected",
     ExclusionReason.NOT_IN_ACCOUNT_CATALOG: "Not in account catalog",
     ExclusionReason.NON_LIVE_CATALOG_ORIGIN: "Unverified cached catalog",

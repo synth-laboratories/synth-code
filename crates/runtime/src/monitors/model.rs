@@ -290,6 +290,8 @@ pub(crate) enum SpecInvalid {
     NameEmpty,
     NameTooLong { max: usize },
     NumberNotFinite,
+    /// The purpose is one line of plain text of at most `max` characters, or null.
+    PurposeInvalid { max: usize },
     RateRangeInverted,
     SnapshotHasNoHeartbeat,
     /// This source never says how its producer ended, so an `outcome` could never match. A stream

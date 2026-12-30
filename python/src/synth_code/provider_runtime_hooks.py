@@ -10,11 +10,12 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .agent_accounts import Connection, by_provider
 from .budgeted_recall import BudgetedRecallStore, RecallSelection
 from .interaction_preferences import (
     EffectivePreference,
@@ -263,7 +264,16 @@ def resolve_dynamic_catalog_entries(snapshot: CatalogSnapshot) -> tuple[ModelCat
 def _transport_for_provider(provider_id: str) -> TransportKind:
     if provider_id == "chatgpt-subscription":
         return TransportKind.CHATGPT_CODEX_RESPONSES
+    account = by_provider(provider_id)
+    if account is not None and account.connection is Connection.API_KEY:
+        return TransportKind.OPENAI_CHAT_COMPLETIONS
     return TransportKind.SHOAL_STEP_V3 if provider_id == "inkling-2-mini" else TransportKind.OPENAI_RESPONSES
+
+
+@dataclass(frozen=True, slots=True)
+class NextTurnInput:
+    operations: tuple[str, ...]
+    text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +284,28 @@ class StepPreparationResult:
     resolved_capabilities: ResolvedModelCapabilities | None = None
     code_mode_enabled: bool = False
     project_context: ResolvedProjectContext | None = None
+    next_turn_operations: tuple[str, ...] = ()
+
+
+def session_events(config: ProjectContextConfig | None) -> Callable[[str], NextTurnInput] | None:
+    """Only the adapter working directory may select an owner file."""
+    workspace = Path.cwd().resolve()
+    if config is not None and (
+        (config.workspace is not None and config.workspace.resolve() != workspace)
+        or (config.project_id is not None and config.project_id != workspace_project_id(workspace))
+    ):
+        return None
+
+    def collect(identity: str) -> NextTurnInput:
+        if identity.startswith("research/") or identity.count("/") != 2:
+            return NextTurnInput((), "")
+        if not (_synth_code_home() / "core-events").is_dir():
+            return NextTurnInput((), "")
+        from .plugin_events.core_turn import collect_turn
+
+        return collect_turn(workspace, identity)
+
+    return collect
 
 
 class ProviderStepRuntimeHooks:
@@ -289,6 +321,7 @@ class ProviderStepRuntimeHooks:
         account_id: str | None = None,
         execution_mode: ExecutionMode = ExecutionMode.STANDARD,
         project_context: ProjectContextConfig | None = None,
+        next_turn: Callable[[str], tuple[str, ...] | NextTurnInput] | None = None,
     ) -> None:
         self._catalog_snapshot = catalog_snapshot
         self._adapter_support = adapter_support
@@ -297,6 +330,7 @@ class ProviderStepRuntimeHooks:
         self._account_id = account_id
         self._execution_mode = execution_mode
         self._project_context = project_context
+        self._next_turn = next_turn
         self._resolved_capabilities: ResolvedModelCapabilities | None = None
         self._last_preparation: StepPreparationResult | None = None
 
@@ -316,6 +350,7 @@ class ProviderStepRuntimeHooks:
             mode = ExecutionMode.STANDARD
         project_ctx = _project_context_from_request(request)
         return cls(
+            next_turn=session_events(project_ctx),
             catalog_snapshot=resolved_snapshot,
             account_id=account_id,
             execution_mode=mode,
@@ -396,10 +431,29 @@ class ProviderStepRuntimeHooks:
                     resolved_project_ctx.rendered_block,
                 )
 
+        # Raw operation references stay local. Only a live host read can add user-level data.
+        operations: tuple[str, ...] = ()
+        if (
+            self._next_turn is not None
+            and prepared.get("kind") == "step" and prepared.get("role") == "core"
+            and type(prepared.get("step")) is int and prepared["step"] == 0
+            and isinstance(prepared.get("identity"), str)
+            and not any(key in prepared for key in ("checkpoint_request", "budget_resend", "lab_package"))
+            and isinstance(prepared.get("input"), list)
+        ):
+            delivery = self._next_turn(prepared["identity"])
+            if isinstance(delivery, NextTurnInput):
+                operations = delivery.operations
+                if delivery.text:
+                    event = {"type": "message", "role": "user", "content": delivery.text}
+                    prepared["input"] = [event, *prepared["input"]]
+            else:
+                operations = delivery
         self._last_preparation = StepPreparationResult(
             request=prepared,
             resolved_capabilities=resolved,
             code_mode_enabled=code_mode_enabled,
             project_context=resolved_project_ctx,
+            next_turn_operations=operations,
         )
         return prepared

@@ -86,6 +86,13 @@ final class UsageCard: NSView {
     for account in model.connectedSubscriptions {
       add(account, core: model.isCore(account), identity: identity(account, identities), now: now)
     }
+    for account in model.keyAccounts {
+      row([field(account.label, size: 13, weight: .semibold, color: WorkspaceType.body)]
+        + (account.provider == model.activeCoreProvider ? [field("Core", size: 11, weight: .medium, color: StateTone.accent.color)] : []),
+        [field("Connected", size: 13, weight: .medium, color: WorkspaceType.body)])
+      line(account.priceLabel, nil)
+      space()
+    }
     guard let read = model.observedAt else {
       line(status ?? "Usage not read", nil)
       return

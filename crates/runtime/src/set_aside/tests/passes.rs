@@ -19,6 +19,7 @@ fn in_child(test: &str) -> Result<bool> {
         return Ok(false);
     }
     let status = std::process::Command::new(std::env::current_exe()?)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["--exact", &format!("set_aside::tests::passes::{test}")])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
         .status()?;

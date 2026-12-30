@@ -17,6 +17,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from . import account, enrollment
+from .account_check import sign_in_undecided
 from .account_http import (
     INKLING,
     AdapterCode,
@@ -530,6 +531,11 @@ def _save(path, state):
     atomic_write_json(path.parent, path.name, state, prefix="side_session")
 
 
+def _sign_in_missing(error: AdapterError) -> bool:
+    """Whether there is no usable sign-in. A renewal without an answer leaves the sign-in as it was."""
+    return error.kind.base in _MISSING_CREDENTIAL_BASES and not sign_in_undecided(error.kind)
+
+
 def _included_lease() -> tuple[str, dict]:
     """The main lease, included allowance only; takes no lock (the renewer may hold it)."""
     record, consent = enrollment.own_record()
@@ -540,7 +546,7 @@ def _included_lease() -> tuple[str, dict]:
     try:
         base, bearer, binding = enrollment.scoped_identity()
     except AdapterError as error:
-        if error.kind.base in _MISSING_CREDENTIAL_BASES:
+        if _sign_in_missing(error):
             raise _side_missing_error(error) from error
         raise
     return enrollment.verified_active(record, consent, base, bearer, binding, included_only=True)
@@ -558,7 +564,7 @@ class SideSeams:
 
 
 def active_side_credential(
-    seams: SideSeams | None = None, *, force_refresh: bool = False
+    seams: SideSeams | None = None, *, force_refresh: bool = False, refused: str | None = None
 ) -> tuple[str, str]:
     """Use a private side lease, or the ordinary included lease after explicit ineligibility.
 
@@ -573,7 +579,7 @@ def active_side_credential(
         latch.check(fingerprint)
     try:
         with seams.lock():
-            side = _side_lease(seams.issue, force_refresh=force_refresh)
+            side = _side_lease(seams.issue, force_refresh=force_refresh, refused=refused)
         if side is not None:
             if latch is not None:
                 latch.reset()
@@ -583,7 +589,7 @@ def active_side_credential(
             latch.reset()
         return token, meta["binding"]["org_id"]
     except AdapterError as error:
-        if error.kind.base in _MISSING_CREDENTIAL_BASES:
+        if _sign_in_missing(error):
             wrapped = _side_missing_error(error)
             if latch is not None:
                 latch.record_missing(
@@ -598,7 +604,7 @@ def active_side_credential(
 
 
 def recover_side_route_credential(
-    seams: SideSeams | None = None, *, force_refresh: bool = True
+    seams: SideSeams | None = None, *, force_refresh: bool = True, refused: str | None = None
 ) -> tuple[str, str]:
     """Recover a side-route Shoal credential via free-only enrollment with non-looping latching.
 
@@ -615,7 +621,7 @@ def recover_side_route_credential(
             included_lease=base_seams.included_lease,
             latch=_DEFAULT_AUTH_LATCH,
         )
-    return active_side_credential(base_seams, force_refresh=force_refresh)
+    return active_side_credential(base_seams, force_refresh=force_refresh, refused=refused)
 
 
 def existing_side_credential() -> tuple[str, str]:
@@ -627,31 +633,52 @@ def existing_side_credential() -> tuple[str, str]:
     return existing
 
 
-def worker_principal() -> str:
-    """Pin a delegated session to the signed-in Free identity without obtaining a token."""
+def _principals(binding: Mapping[str, object], funding: object) -> tuple[str, str]:
+    """The names of BINDING's person: the present one, and the one that 0.0.7 made of one sign-in of theirs."""
+    return tuple(
+        hashlib.sha256(json.dumps([who, funding], sort_keys=True).encode()).hexdigest()
+        for who in (enrollment.person(binding), dict(binding))
+    )
+
+
+def _worker_name(principal: str) -> str:
+    return principal[:32]
+
+
+def worker_principals() -> tuple[str, str]:
+    """Pin a delegated session to the signed-in Free identity without obtaining a token.
+
+    Two names, the present one first: a session that 0.0.7 began goes on under the second.
+    """
     record, consent = enrollment.own_record()
     if (record is None or not enrollment.is_server_free(consent) or consent.get("paid_opt_in") is not False
             or not isinstance(consent.get("binding"), dict) or not consent["binding"].get("org_id")):
         _refuse("manager_free_required")
-    raw = json.dumps([consent["binding"], enrollment.FundingAuthority.SYNTH_FREE], sort_keys=True)
-    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+    present, former = _principals(consent["binding"], enrollment.FundingAuthority.SYNTH_FREE)
+    return _worker_name(present), _worker_name(former)
 
 
-def worker_endpoint(principal: str) -> tuple[str, str, str, bool]:
-    """Resolve again under the credential lock. Neither paid nor supplied grants qualify."""
+def worker_endpoint(principal: str, *, refused: str | None = None) -> tuple[str, str, str, bool]:
+    """Resolve again under the credential lock. Neither paid nor supplied grants qualify.
+
+    REFUSED is a lease that Shoal no longer takes; it is replaced once.
+    """
     with enrollment.changing_credentials(create=False):
-        if worker_principal() != principal:
+        if principal not in worker_principals():
             _refuse("manager_account_changed")
-        route = _side_lease(api, worker=principal)
+        route = _side_lease(api, worker=principal, refused=refused)
         if route is None:
             _refuse("manager_free_required")
         return enrollment.SHOAL, route[0], route[1], False
 
 
 def _side_lease(
-    issue, *, worker: str | None = None, force_refresh: bool = False
+    issue, *, worker: str | None = None, force_refresh: bool = False, refused: str | None = None
 ) -> tuple[str, str] | None:
-    """Under the credential lock: the side lease, or None after explicit ineligibility."""
+    """Under the credential lock: the side lease, or None after explicit ineligibility.
+
+    REFUSED is replaced only while it is still the stored lease: another agent may have done it.
+    """
     path: Path | None = None
     try:
         path = account.authority().token_path().with_name(_FILENAME)
@@ -667,7 +694,7 @@ def _side_lease(
             _refuse("shoal_inference_grant_required")
         base, bearer, binding = enrollment.scoped_identity()
     except AdapterError as error:
-        if worker is None and error.kind.base in _MISSING_CREDENTIAL_BASES:
+        if worker is None and _sign_in_missing(error):
             if path is not None:
                 _invalidate_stale_side_cache(path)
             wrapped = _side_missing_error(error)
@@ -675,7 +702,7 @@ def _side_lease(
                 raise wrapped from error
         raise
 
-    if consent.get("binding") != binding:
+    if not enrollment.same_person(consent.get("binding"), binding):
         _refuse("inference_principal_changed")
     server_free = enrollment.is_server_free(consent)
     cap = consent.get("ceiling_micros")
@@ -684,10 +711,12 @@ def _side_lease(
     if path is None:
         path = account.authority().token_path().with_name(_FILENAME)
     funding = enrollment.FundingAuthority.SYNTH_FREE if server_free else cap
-    principal = hashlib.sha256(json.dumps([binding, funding], sort_keys=True).encode()).hexdigest()
+    # The lease of CONSENT is the same person's, so what either binding proves holds.
+    names = {*_principals(binding, funding), *_principals(consent["binding"], funding)}
+    principal = _principals(binding, funding)[0]
 
     if worker is not None and (not server_free or consent.get("paid_opt_in") is not False
-                               or principal[:32] != worker):
+                               or worker not in {_worker_name(principal) for principal in names}):
         _refuse("manager_account_changed")
 
     def expiry_for(lease: Mapping, now: float) -> float:
@@ -696,7 +725,9 @@ def _side_lease(
         return _lease_expiry(lease, cap, now)
     state = _read(path)
     now = time.time()
-    if state is not None and state["principal"] == principal:
+    stored = None if state is None or state["lease"] is None else state["lease"]["session_token"]
+    force_refresh = force_refresh or (refused is not None and stored == refused)
+    if state is not None and state["principal"] in names:
         if now < state["paused_until"]:
             raise AdapterError(
                 AdapterCode(_EXHAUSTED, status=429),
@@ -707,7 +738,7 @@ def _side_lease(
             return state["lease"]["session_token"], binding["org_id"]
     if issue is None:
         return None
-    if state is None or state["principal"] != principal or state["lease"] is not None or force_refresh:
+    if state is None or state["principal"] not in names or state["lease"] is not None or force_refresh:
         state = {
             "schema": _SESSION_SCHEMA, "principal": principal,
             "request_id": uuid.uuid4().hex, "lease": None, "paused_until": 0,

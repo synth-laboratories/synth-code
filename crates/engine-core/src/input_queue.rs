@@ -67,6 +67,8 @@ pub struct Entry {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Delivery<'a> {
+    /// The owner gives a waiting input to the running `turn`. It keeps its place in the queue until `turn` takes it.
+    Give { turn: &'a EntityId },
     Admit { turn: &'a EntityId },
     ClaimSteer { turn: &'a EntityId },
     SteerAcknowledged { turn: &'a EntityId, accepted: bool },
@@ -213,6 +215,28 @@ impl Entry {
         })
     }
 
+    /// Only a waiting input can go before the older ones.
+    pub fn may_go_first(&self) -> Result<(), QueueError> {
+        if !self.ready() {
+            return Err(QueueError::DeliveryConflict {
+                id: self.submission.id.clone(),
+                action: "go_first",
+                status: self.outcome.phase(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether this input waited before the owner gave it to the turn that it is bound to.
+    pub fn waited(&self) -> bool {
+        match &self.steering {
+            Some(Steering::Pending { turn } | Steering::Claimed { turn }) => {
+                self.submission.expected_turn_id.as_ref() != Some(turn)
+            }
+            None => false,
+        }
+    }
+
     pub fn submission(&self) -> &Submission {
         &self.submission
     }
@@ -265,6 +289,10 @@ impl DeliveryState {
     fn evidence(mut self, id: &EntityId, event: Delivery<'_>) -> Result<Self, QueueError> {
         let change = match event {
             Delivery::Admit { turn } if self.ready() => InputChange::Admit { turn: turn.clone() },
+            Delivery::Give { turn } if self.ready() => {
+                self.steering = Some(Steering::Pending { turn: turn.clone() });
+                return Ok(self);
+            }
             Delivery::ClaimSteer { turn } if matches!(&self.steering, Some(Steering::Pending { turn: bound }) if bound == turn) =>
             {
                 self.steering = Some(Steering::Claimed { turn: turn.clone() });
@@ -352,6 +380,7 @@ impl Delivery<'_> {
     const fn action(&self) -> &'static str {
         match self {
             Self::Admit { .. } => "admit",
+            Self::Give { .. } => "give",
             Self::ClaimSteer { .. } => "claim_steer",
             Self::SteerAcknowledged { .. } => "acknowledge_steer",
             Self::TurnFinished { .. } => "finish_turn",

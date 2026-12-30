@@ -59,7 +59,7 @@ async fn failing_call(h: &Harness, turn: &'static str, reservation: i64, tool_id
                 tool_id: tool_id.clone(), tool_kind: "command".into(), target: "cargo test -p net".into(),
                 actions: Vec::new(), parent_tool_id: None, outcome, exit_code,
                 duration_ms: exit_code.map(|_| 5), preview: Vec::new(), omitted_lines: 0,
-                touched: Vec::new(), inferred: false, replaced_by: None, path: None,
+                touched: Vec::new(), inferred: false, replaced_by: None, folder: None, path: None,
             };
             facts.adapter_update(crate::turn_facts::AdapterFact::ToolStarted(call(None, None)))?;
             facts.adapter_update(crate::turn_facts::AdapterFact::ToolFinished(call(Some(ToolOutcome::Failed), Some(LOOP_EXIT))))?;

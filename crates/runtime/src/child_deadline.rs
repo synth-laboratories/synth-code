@@ -3,10 +3,59 @@
 //! A helper thread blocks in `waitid(WNOWAIT)`, which observes the exit without reaping,
 //! so the caller still owns a live, killable process handle when the deadline passes.
 
-use std::io::{self, Read};
-use std::process::{Child, ChildStdout};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Instant;
+
+/// Deliver one request without parking the worker on a pipe that nobody is reading.
+/// The caller retains custody of the child and kills and reaps it on any error.
+pub(crate) fn write_input(
+    mut input: ChildStdin,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let fd = input.as_raw_fd();
+    // SAFETY: input owns the open descriptor throughout both fcntl calls.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: F_SETFL takes integer flags on the same live descriptor.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    while !bytes.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match input.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let mut pipe = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let millis = i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1);
+                // SAFETY: pipe is writable and describes one descriptor owned by input.
+                if unsafe { libc::poll(&mut pipe, 1, millis) } < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
 
 /// Whether the child exited before the deadline. The child is never reaped here.
 pub(crate) enum Exit {
@@ -100,6 +149,37 @@ mod tests {
     use anyhow::{Context, Result, ensure};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn expired_input_is_closed_and_the_child_can_be_reaped() -> Result<()> {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take().context("stdin")?;
+        let result = super::write_input(stdin, b"request", Instant::now());
+        let output = child.wait_with_output()?;
+        assert!(result.is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut));
+        assert!(output.status.success() && output.stdout.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn full_stdin_respects_the_callers_deadline() -> Result<()> {
+        let mut child = Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take().context("stdin")?;
+        let payload = vec![0_u8; 2 * 1024 * 1024];
+        let started = Instant::now();
+        let result = super::write_input(stdin, &payload, started + Duration::from_millis(100));
+        let _ = child.kill();
+        child.wait()?;
+        assert!(result.is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
 
     #[test]
     fn exited_child_is_observed_unreaped() -> Result<()> {

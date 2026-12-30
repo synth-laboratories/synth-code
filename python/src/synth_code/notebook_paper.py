@@ -7,9 +7,10 @@ import json
 import os
 import re
 import stat
+import time
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -28,8 +29,13 @@ __all__ = [
     "handle",
     "insert_apply",
     "insert_preview",
+    "macro_sources",
     "manuscript_checks",
+    "prism_import",
+    "prism_status",
     "section_titles",
+    "synctex_forward",
+    "synctex_inverse",
     "trace_evidence",
 ]
 
@@ -355,6 +361,35 @@ def inspect(project: NotebookProject, root: str | None) -> dict:
     }
 
 
+def macro_sources(project: NotebookProject) -> list[dict[str, str]]:
+    """The files whose definitions hold in the project's one manuscript: what its preamble reads, then its root.
+
+    No manuscript, or more than one, defines nothing for the rest of the project.
+    """
+    files = scan(project)
+    texts = {}
+    for path, raw in files.items():
+        if path.lower().endswith((".tex", ".sty", ".cls")):
+            with suppress(PaperError):
+                texts[path] = decode(raw)
+    roots = [path for path, text in texts.items() if path.endswith(".tex") and "\\documentclass" in _static_source(text)]
+    if len(roots) != 1:
+        return []
+    root, mains = roots[0], main_files(files)
+    preamble = _static_source(texts[root]).split("\\begin{document}", 1)[0]
+    indexed = {unicodedata.normalize("NFC", path): path for path in texts}
+    read = dict.fromkeys(
+        indexed[key]
+        for match in _COMMAND.finditer(preamble)
+        if match[1] in ("input", "include", "usepackage", "documentclass")
+        for name in match[2].split(",")
+        for candidate in _candidates(match[1], name.strip(), root, mains)
+        if (key := unicodedata.normalize("NFC", candidate)) in indexed
+    )
+    held = [path for path in read if path != root][:LIMITS.notebook_paper_macro_files_max]
+    return [{"path": path, "text": texts[path]} for path in [*held, root]]
+
+
 def main_files(files: Mapping[str, bytes]) -> list[str]:
     """The .tex files that begin a document. Bytes that are no text begin none."""
     found = []
@@ -442,7 +477,7 @@ def edit(project: NotebookProject, state: Path, params: dict) -> dict:
             preview["after_text"].encode(),
             expected=preview["before_text"].encode(),
         )
-    _private_json(receipt, {**preview, "state": "applied"})
+    _private_json(receipt, {**preview, "state": "applied", "completed_at_ns": time.time_ns()})
     return {"edit_id": edit_id, "path": preview["path"], "sha256": preview["after"]}
 
 
@@ -457,7 +492,8 @@ def undo(project: NotebookProject, state: Path, params: dict) -> dict:
             record["before_text"].encode(),
             expected=record["after_text"].encode(),
         )
-    _private_json(state / ("edit-" + params["edit_id"] + ".json"), {**record, "state": "undone"})
+    receipt = state / ("edit-" + params["edit_id"] + ".json")
+    _private_json(receipt, {**record, "state": "undone", "completed_at_ns": time.time_ns()})
     return {"path": record["path"], "sha256": record["before"]}
 
 
@@ -551,6 +587,36 @@ def detect_engines(*, probe: bool = True) -> dict[str, Any]:
     return _detect(probe=probe)
 
 
+def prism_import(project: NotebookProject, state: Path, params: dict[str, Any]) -> dict[str, Any]:
+    from .notebook_paper_prism import import_prism_zip as _import
+
+    return _import(project, state, params)
+
+
+def prism_status(
+    project: NotebookProject, state: Path, params: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    from .notebook_paper_prism import prism_status as _status
+
+    return _status(project, state, params)
+
+
+def synctex_forward(
+    project: NotebookProject, state: Path, params: dict[str, Any]
+) -> dict[str, Any]:
+    from .notebook_paper_prism import synctex_forward as _forward
+
+    return _forward(project, state, params)
+
+
+def synctex_inverse(
+    project: NotebookProject, owner: Path, params: dict[str, Any]
+) -> dict[str, Any]:
+    from .notebook_paper_prism import synctex_inverse as _inverse
+
+    return _inverse(project, owner, params)
+
+
 def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> dict:
     if action == "inspect":
         from .notebook_paper_build import unsafe_names
@@ -564,6 +630,8 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             if item["path"].endswith(".tex") and _record_path(state, item["path"]).is_file()
         ]
         return result
+    if action == "macros":
+        return {"sources": macro_sources(project)}
     if action == "search":
         return _search(project, params["query"])
     if action == "read":
@@ -589,6 +657,12 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
         return audit_manuscript(project, owner, params)
     if action == "trace_evidence":
         return trace_evidence(project, owner, params)
+    if action == "prism_status":
+        return prism_status(project, owner_state(project, owner, create=False), params)
+    if action == "synctex_forward":
+        return synctex_forward(project, owner_state(project, owner, create=False), params)
+    if action == "synctex_inverse":
+        return synctex_inverse(project, owner, params)
     if action == "engines":
         probe = params.get("probe", True)
         if type(probe) is not bool:
@@ -599,6 +673,8 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
     if action == "manuscript_preview":
         return manuscript_preview(project, params)
     state = owner_state(project, owner)
+    if action == "prism_import":
+        return prism_import(project, state, params)
     if action == "edit":
         return edit(project, state, params)
     if action == "insert_apply":

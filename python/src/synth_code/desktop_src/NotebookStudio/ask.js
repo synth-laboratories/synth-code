@@ -5,9 +5,7 @@ Studio.register("ask", async function render(ui) {
     detail,ask,show,refresh,changed,uid,notice,position} = ui;
   const {menu,popover,elapsed} = NotebookParts;
   const inAgents = position === "agents";
-  const [listing, tools, inbox] = await Promise.all([
-    call("threads/list"), call("tools/status"), call("threads/inbox")
-  ]);
+  const listing = await call("threads/list");
   const threads = listing.threads.slice().reverse();
   if (state.thread_id === undefined) {
     const last = await ui.loadDraft("last-thread");
@@ -15,6 +13,9 @@ Studio.register("ask", async function render(ui) {
   }
   const current = threads.find(t => t.id === state.thread_id);
   const conversation = current ? await call("threads/get",{thread_id:current.id}) : null;
+  if (current?.reviewed_question || conversation?.thread.reviewed_question)
+    return NotebookQuestions.thread(ui, current, threads);
+  const [tools, inbox] = await Promise.all([call("tools/status"), call("threads/inbox")]);
   const draftKey = "composer-" + (current?.id || "new");
   const queued = conversation?.turns.find(item => item.id===state.pendingTurn && item.state==="queued");
   const latest = conversation?.turns.findLast(item => item.state==="completed");
@@ -114,7 +115,7 @@ Studio.register("ask", async function render(ui) {
   }
   const transcript = h("article",{class:"dialogue","aria-label":"Conversation"});
   root.append(transcript);
-  const threadPicker = select([["","New thread"],...threads.map(t=>[t.id,t.title])],current?.id||"",
+  const threadPicker = select([["","New thread"],...threads.map(t=>[t.id,NotebookMath.line(t.title)])],current?.id||"",
     value=>reset(value || null));
   threadPicker.setAttribute("aria-label","Conversation");
   const head = h("div",{class:"row conversation-head"},threadPicker,
@@ -123,7 +124,7 @@ Studio.register("ask", async function render(ui) {
   transcript.append(head);
   if (current?.parent_id) {
     const parent=threads.find(t=>t.id===current.parent_id);
-    if (parent) transcript.append(row(button("↳  "+parent.title,async()=>{
+    if (parent) transcript.append(row(button("↳  "+NotebookMath.line(parent.title),async()=>{
       state.focusTurn=current.parent_turn_id;
       await reset(parent.id);
     },"quiet"),status(current.parent_turn_id ? "Turn "+current.parent_turn_id.slice(0,8) : "From selection"),
@@ -225,7 +226,7 @@ Studio.register("ask", async function render(ui) {
     await liveBridge(handoff);
     if (state.key === draftKey) state.plan = null;
     await clearSent(draftKey, instructionText, selected);
-    notice("Sent to live agent", "good");
+    notice(selected?.kind === "trial" ? "Added to chat draft" : "Sent to live agent", "good");
     return ui.active() ? refresh() : null;
   };
   const who=current?.analyst || state.analyst || "Analyst";
@@ -267,7 +268,7 @@ Studio.register("ask", async function render(ui) {
   const count = (n,word) => n+" "+word+(n===1 ? "" : "s");
   const noteName = id => {
     const block=project.pages.flatMap(p=>p.blocks).find(b=>b.id===id);
-    return block ? block.text.split("\n")[0].slice(0,80) || "Empty note" : id;
+    return block ? NotebookMath.line(block.text.split("\n")[0]).slice(0,80) || "Empty note" : id;
   };
   // Every call the turn made, including one that was refused or belongs to a stopped turn.
   const activity = turn => {
@@ -303,9 +304,9 @@ Studio.register("ask", async function render(ui) {
     const sel=turn.selection;
     const quote=sel ? h("details",{},h("summary",{},({block:"Notebook block",trial:"Trial",plot:"Plot",theorem:"Lean declaration",source:"File",
       thread:"Conversation",view:"View",scratch:"Scratchpad"})[sel.kind] || sel.kind),
-      h("blockquote",{},NotebookQuote.text(sel)),row(button("Open source",()=>jump(sel),"quiet"),
+      h("blockquote",{},NotebookQuote.shown(h,sel)),row(button("Open source",()=>jump(sel),"quiet"),
         button("Quote again",()=>attach(sel),"quiet")),sel.filters?detail("Filters",sel.filters):null) : null;
-    const mine=h("div",{class:"bubble request"},quote,h("p",{},turn.instruction));
+    const mine=h("div",{class:"bubble request"},quote,h("p",{},NotebookMath.inline(h,turn.instruction,NotebookMath.saidBefore(conversation.turns,turn))));
     mine.dataset.turn=turn.id;
     history.append(mine);
     if (state.focusTurn===turn.id) ui.onMount(()=>{
@@ -339,7 +340,7 @@ Studio.register("ask", async function render(ui) {
         status(originLabel),
         pending?h("span",{class:"review-state"},status("Needs review","warn"),
           decision(pending,"accept"),decision(pending,"reject")):null),
-        h("p",{class:"answer"},turn.answer),
+        h("p",{class:"answer","data-from":JSON.stringify({kind:"conversation",conversation:current.id,message:turn.id,agent:who})},NotebookMath.inline(h,turn.answer,NotebookMath.saidBefore(conversation.turns,turn,true))),
         activity(turn) || (receipt.tool_offer==="offered" ? status("No notebook reads") : null),
         receipt.limit_reached ? status("Response reached the token limit","warn") : null,
         receipt.effect_refused?status("Edit held · "+receipt.effect_refused.replaceAll("_"," "),"warn"):null,
@@ -439,7 +440,7 @@ Studio.register("ask", async function render(ui) {
     composer.append(h("div",{class:"attachment"},
       row(!queued && state.researchAction ? status(state.researchAction.title,"good") : null,
         h("span",{class:"grow small",title:context.revision ? "Revision "+context.revision.slice(0,12) : null},source),
-        !queued && button("Remove",()=>attach(null),"quiet")),h("blockquote",{},NotebookQuote.text(context))));
+        !queued && button("Remove",()=>attach(null),"quiet")),NotebookQuote.attachment(h,context)));
   }
   const instruction=input(queued?.instruction ?? state.instruction ?? "","Message "+who, value=>{
     state.instruction=value;
@@ -539,7 +540,7 @@ Studio.register("ask", async function render(ui) {
             row(toggle,h("span",{class:"grow"},item.label),
               h("span",{class:"status mono"},item.byte_count+" B · ~"+item.token_estimate+" tok")),
             item.excerpt && item.excerpt!==item.label
-              ? h("div",{class:"small muted context-excerpt"},item.excerpt) : null));
+              ? h("div",{class:"small muted context-excerpt"},NotebookMath.brief(h,item.excerpt)) : null));
         }
         drawer.append(list);
       }
@@ -688,7 +689,7 @@ Studio.register("ask", async function render(ui) {
   };
   const inMode=(mode,destination)=>()=>{state.mode=mode;return prepare(destination);};
   const live=liveBridge && context && canAsk && !state.plan
-    ? {label:state.researchAction ? "Send to coding agent" : "Send to live agent",
+    ? {label:context.kind === "trial" ? "Add to chat" : state.researchAction ? "Send to coding agent" : "Send to live agent",
         run:()=>sendToLiveAgent(context,state.instruction || "",options.intent,current?.id || null)} : null;
   // One button says what will happen now; its menu holds what else can.
   const queueNext={label:"Queue",run:inMode("queue","queue")};
@@ -769,9 +770,9 @@ Studio.register("ask", async function render(ui) {
         plan.context_bytes != null ? status(plan.context_bytes.toLocaleString("en-US")+" B") : null,
         status("Up to "+Number(plan.limit).toLocaleString("en-US")+" tokens")),
       plan.selection?h("div",{class:"small"},NotebookQuote.title(plan.selection,project)):null,
-      plan.selection?h("blockquote",{},NotebookQuote.text(plan.selection)):null,
+      plan.selection?h("blockquote",{},NotebookQuote.shown(h,plan.selection)):null,
       plan.selection?.filters?detail("Exact filters",plan.selection.filters):null,
-      plan.instruction===instruction.value ? null : h("p",{},plan.instruction),
+      plan.instruction===instruction.value ? null : h("p",{},NotebookMath.inline(h,plan.instruction)),
       detail("Grant",{revision:plan.revision,permissions:plan.permissions,seconds:plan.duration_seconds}),
       plan.tool_scope ? status("Can read · "+count(plan.tool_scope.blocks.length,"note")+" · "+
         count(plan.tool_scope.files.length+plan.tool_scope.scratchpads.length,"file")+
@@ -783,6 +784,8 @@ Studio.register("ask", async function render(ui) {
         plan.context_assembly.included_bytes+" B · ~"+plan.context_assembly.included_tokens+" tok") : null,
       ...NotebookParts.limited(status, plan.context_assembly?.limited),
       plan.context_assembly ? detail("Context provenance",plan.context_assembly.provenance) : null,
+      ...NotebookParts.removedWords(ui,plan),
+      ...NotebookParts.modelAccess(ui,plan),
       detail("Exact model input",plan.messages),
       row(button("Back",invalidate,"quiet"),
         !state.pendingTurn?button("Queue",()=>perform("queue"),state.queueOnly ? "primary":""):null,
@@ -790,7 +793,7 @@ Studio.register("ask", async function render(ui) {
           ()=>sendToLiveAgent(plan.selection,plan.instruction,plan.intent,plan.thread_id),
           !plan.model.available ? "primary":"") : null,
         state.queueOnly ? null : !plan.model.available ? button("Tools",()=>show("tools"),liveBridge?"quiet":"") :
-          busy ? status("Current turn running") :
+          busy ? status("Current turn running") : NotebookParts.closedModel(plan) ? null :
             button(planRunLabel,()=>perform("dispatch"),"primary"))));
   }
   composer.append(preview);

@@ -12,10 +12,11 @@ from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any
 
 from . import edition
-from .account_http import AdapterCode, AdapterError, FreeUsageRefusal, api
+from .account_http import CREDENTIAL_UNAVAILABLE, AdapterCode, AdapterError, FreeUsageRefusal, api, sign_in_error
 from .account_summary import free_usage_resumes_at, local_time_text, parse_instant
 from .edition import beta_env
 from .limits import LIMITS
+from .sign_in_token import person_asks
 
 if TYPE_CHECKING:
     from synth_ai import SynthClient
@@ -51,7 +52,6 @@ _RETIRED_TOP_LEVEL_FIELDS = frozenset({"org_id", "plan"})
 _PRINCIPAL_STRING_FIELDS = ("email", "user_id", "credential_kind", "principal_class")
 _PRINCIPAL_LIST_FIELDS = ("scopes", "permissions")
 
-CREDENTIAL_UNAVAILABLE = "customer_credential_unavailable"
 
 
 def _credential_unavailable(detail: str) -> AdapterError:
@@ -275,14 +275,12 @@ def customer() -> tuple[str, str]:
         from synth_ai.errors import SynthError
     except ImportError as error:
         raise AdapterError("customer_sdk_unavailable", uncertain=False) from error
-    from .synth_authority import AuthorityRefusal, AuthorityRefused
+    from .synth_authority import AuthorityRefused
 
     try:
         base, token = authority().credentials()
     except AuthorityRefused as error:
-        if error.code is AuthorityRefusal.CREDENTIAL_STORE_BUSY:
-            raise AdapterError(error.code.value, uncertain=False) from error
-        raise _credential_unavailable(error.code.value) from error
+        raise sign_in_error(error) from error
     except SynthError as error:
         raise _credential_unavailable("sdk") from error
     except OSError as error:
@@ -541,6 +539,7 @@ def account_status(
     from synth_ai import SynthClient
 
     from .limits import LIMITS
+    from .sdk_sign_in import sdk_http_client
 
     resolved_epoch = (
         _parse_usage_request_epoch(account_epoch)
@@ -594,7 +593,8 @@ def account_status(
             }
         )
     with SynthClient(
-        api_key=token, base_url=base, timeout=LIMITS.synth_client_timeout_seconds, retries=0
+        api_key=token, base_url=base, timeout=LIMITS.synth_client_timeout_seconds, retries=0,
+        http_client=sdk_http_client(token, timeout=LIMITS.synth_client_timeout_seconds),
     ) as sdk:
         result.update(
             account_usage(
@@ -608,9 +608,51 @@ def account_status(
                 result["auto_reload"] = {"enabled": sdk.billing.auto_reload().enabled}
             except SynthError as error:
                 result["auto_reload_error"] = error.code
-    result.update(authenticated=result["usage_state"] != "signed_out", account=receipt)
+    authenticated = result["usage_state"] != "signed_out"
+    result["authenticated"] = authenticated
+    if authenticated:
+        result["account"] = receipt
+    else:
+        result.pop("account", None)
     return _with_epoch(result)
 
+
+def _account_identity(receipt: Mapping[str, Any] | None) -> tuple[str | None, str | None, str | None] | None:
+    if not isinstance(receipt, Mapping):
+        return None
+    principal = receipt.get("principal") if isinstance(receipt.get("principal"), Mapping) else {}
+    org_id = principal.get("org_id") or receipt.get("org_id")
+    user_id = principal.get("user_id")
+    email = principal.get("email")
+    if org_id is None and user_id is None and email is None:
+        return None
+    return (
+        str(org_id) if org_id is not None else None,
+        str(user_id) if user_id is not None else None,
+        str(email) if email is not None else None,
+    )
+
+
+def _retire_previous_account(
+    sdk: Any, credentials: tuple[str | None, str | None], forget: Callable[..., object],
+) -> None:
+    """Retire grants against the old credentials, even after OAuth replaced them."""
+    base, bearer = credentials
+    try:
+        try:
+            if base == PRODUCTION:
+                forget(base=base, bearer=bearer)
+        finally:
+            if hasattr(sdk, "token_path"):
+                from .side_grant_retire import retire
+
+                retire(sdk.token_path(), lambda: credentials)
+    except Exception:
+        _sync_auth_session_logout(sdk, None, remote_revocation="incomplete")
+        raise
+
+
+@person_asks()
 def reauthenticate(device: bool | None = None) -> str:
     """Renew the SDK session without changing inference enrollment.
 
@@ -618,7 +660,7 @@ def reauthenticate(device: bool | None = None) -> str:
     to the RFC 8628 device flow (the CLI's ``login --device``) when none can.
     Browser/device interaction runs strictly outside the credential write lock.
     """
-    from . import oauth
+    from . import enrollment, oauth
     from .enrollment import changing_credentials
     from .synth_authority import AuthorityRefused, sdk_error
 
@@ -630,12 +672,33 @@ def reauthenticate(device: bool | None = None) -> str:
         )
     try:
         sdk = authority()
+        prev_base, prev_bearer = _logout_credentials(sdk, _default_ports())
+        prev_identity = None
+        if prev_base and prev_bearer:
+            try:
+                prev_identity = _account_identity(account_receipt(prev_base, prev_bearer))
+            except (AdapterError, ValueError, TypeError, KeyError):
+                prev_identity = None
         if device is None:
             device = not oauth.browser_available()
         # Keep interactive browser/device wait outside the credential write lock.
         _oauth_sign_in(sdk, device, {})
         with changing_credentials():
-            account_receipt(*customer())
+            try:
+                new_receipt = account_receipt(*customer())
+            except Exception:
+                # OAuth already replaced the token. Without a receipt we cannot
+                # establish that the old principal still owns this session.
+                if prev_base:
+                    _retire_previous_account(sdk, (prev_base, prev_bearer), enrollment.forget)
+                    _sync_auth_session_logout(sdk, None, remote_revocation="incomplete")
+                raise
+            changed = bool(prev_base) and (
+                prev_identity is None or _account_identity(new_receipt) != prev_identity
+            )
+            if changed:
+                _retire_previous_account(sdk, (prev_base, prev_bearer), enrollment.forget)
+            _sync_auth_session_login(sdk, new_receipt, account_only=False if changed else None, identity_changed=changed)
     except oauth.SignInTimedOut as error:
         raise RuntimeError("Synth account sign-in failed: login_timed_out") from error
     except (SynthError, AuthorityRefused, AdapterError) as error:
@@ -719,10 +782,13 @@ def current_funding() -> Mapping[str, Any] | None:
     from synth_ai import SynthClient
     from synth_ai.errors import SynthError
 
+    from .sdk_sign_in import sdk_http_client
+
     try:
         base, token = customer()
         with SynthClient(
-            api_key=token, base_url=base, timeout=LIMITS.synth_client_timeout_seconds, retries=0
+            api_key=token, base_url=base, timeout=LIMITS.synth_client_timeout_seconds, retries=0,
+            http_client=sdk_http_client(token, timeout=LIMITS.synth_client_timeout_seconds),
         ) as sdk:
             window = usage_window("current", now=datetime.now(UTC))
             funding = sdk.account.usage_summary(**window).model_dump(mode="json").get("funding")
@@ -850,6 +916,7 @@ def _read_account(ports: LoginPorts) -> dict[str, Any]:
         raise AccountPayloadError("account_payload_invalid", uncertain=False) from error
 
 
+@person_asks()
 def _needs_sign_in(ports: LoginPorts, sdk: Any) -> bool:
     """Whether ``login`` must open a sign-in: none is stored, or Synth no longer accepts it.
 
@@ -868,13 +935,125 @@ def _needs_sign_in(ports: LoginPorts, sdk: Any) -> bool:
     return False
 
 
+def _auth_generation_store_for_sdk(sdk: Any):
+    """Return the active profile's `AccountGenerationStore` when `sdk` targets its credential file."""
+    from pathlib import Path
+
+    token_path_fn = getattr(sdk, "token_path", None)
+    if not callable(token_path_fn):
+        return None
+    try:
+        from .auth_session.locking import AccountGenerationStore
+        from .auth_session.profiles import resolve_profile
+
+        profile = resolve_profile()
+        sdk_path = Path(token_path_fn()).resolve()
+        if sdk_path != profile.synth_credential_file.resolve():
+            return None
+        return AccountGenerationStore(
+            profile.state_dir,
+            lock_target=profile.synth_credential_file,
+            profile_name=profile.name,
+        )
+    except Exception:  # noqa: BLE001 - non-standard or mock SDK without profile state
+        return None
+
+
+def _sync_auth_session_login(
+    sdk: Any,
+    receipt: Mapping[str, Any] | None,
+    *,
+    account_only: bool | None,
+    identity_changed: bool = False,
+) -> None:
+    """Keep `AccountGenerationStore` aligned after CLI `login` or `reauthenticate` (already locked)."""
+    if not isinstance(receipt, Mapping):
+        return
+    store = _auth_generation_store_for_sdk(sdk)
+    if store is None:
+        return
+    from .auth_session.schema import AuthProvider
+
+    principal = receipt.get("principal")
+    org_id = receipt.get("org_id") or (principal.get("org_id") if isinstance(principal, Mapping) else None)
+    org_name = receipt.get("organization") if isinstance(receipt.get("organization"), str) else None
+    plan = receipt.get("plan") if isinstance(receipt.get("plan"), str) else None
+    label = org_name.strip() if isinstance(org_name, str) and org_name.strip() else None
+    store.sync_signed_in(
+        AuthProvider.SYNTH,
+        organization_id=org_id if isinstance(org_id, str) and org_id else None,
+        identity_label=label,
+        organization_name=org_name,
+        plan=plan,
+        account_only_consent=account_only,
+        identity_changed=identity_changed,
+        already_locked=True,
+    )
+
+
+def _sync_auth_session_logout(
+    sdk: Any,
+    removed: Mapping[str, Any] | None,
+    *,
+    remote_revocation: str | None = None,
+) -> None:
+    """Bump `AccountGenerationStore` generation and clear stale org metadata after CLI `logout`."""
+    store = _auth_generation_store_for_sdk(sdk)
+    if store is None:
+        return
+    from .auth_session.schema import AuthProvider, RevocationState
+
+    if remote_revocation == "incomplete":
+        revocation = RevocationState.INCOMPLETE
+    elif remote_revocation == "not_applicable":
+        revocation = RevocationState.NOT_APPLICABLE
+    else:
+        lease_rev = removed.get("remote_revocation") if isinstance(removed, Mapping) else None
+        revocation = (
+            RevocationState.UNCERTAIN
+            if (remote_revocation == "uncertain" or lease_rev == "uncertain")
+            else RevocationState.CONFIRMED
+        )
+    store.increment_generation(
+        AuthProvider.SYNTH,
+        revocation_state=revocation,
+        clear_account_only=True,
+        clear_identity=True,
+        already_locked=True,
+    )
+
+
+def _ensure_local_credentials_removed(sdk: Any, base: str) -> bool:
+    """Guarantee the local credential record for `base` is gone even after failed remote logout."""
+    read_tokens = getattr(sdk, "read_tokens", None)
+    save_tokens = getattr(sdk, "save_tokens", None)
+    if not callable(read_tokens) or not callable(save_tokens):
+        return not sdk.status().authenticated
+    from .synth_authority import AuthorityRefused
+
+    try:
+        records = read_tokens()
+        if base in records:
+            updated = dict(records)
+            updated.pop(base, None)
+            save_tokens(updated)
+        return base not in read_tokens()
+    except (AuthorityRefused, OSError):
+        return False
+
+
 def _logout_credentials(sdk: Any, ports: LoginPorts) -> tuple[str | None, str | None]:
     """Core's address and the person's own token, or `(None, None)` without a browser sign-in."""
-    if sdk.status().source != "oauth" or beta_env("SYNTH_CODE_CUSTOMER_KEY"):
+    status = sdk.status()
+    if status.source != "oauth" or beta_env("SYNTH_CODE_CUSTOMER_KEY"):
         return None, None
     try:
         return ports.customer()
     except AdapterError:
+        # An expired OAuth record still owns local grants. Never revoke them
+        # with the replacement user's token.
+        if callable(getattr(sdk, "token_path", None)):
+            return status.base_url, None
         return None, None
 
 
@@ -897,8 +1076,8 @@ def lifecycle(
     """
     if action not in _VALID_ACTIONS:
         raise ValueError(f"unknown_account_action:{action}")
-    if with_index and not edition.feature_available(edition.Feature.INDEX):
-        raise edition.EditionUnavailable(edition.Feature.INDEX)
+    if with_index and not edition.feature_available(edition.Feature.INDEX_TOOLS):
+        raise edition.EditionUnavailable(edition.Feature.INDEX_TOOLS)
     from .synth_authority import AuthorityRefused, sdk_error
 
     SynthError = sdk_error(action if action != "status" else "account")
@@ -916,7 +1095,15 @@ def lifecycle(
             if with_index and beta_env("SYNTH_CODE_CUSTOMER_KEY"):
                 raise ValueError("index_consent_requires_interactive_signin")
             sdk = ports.authority()
+            prev_creds: tuple[str | None, str | None] = (None, None)
+            prev_identity: tuple[str | None, str | None, str | None] | None = None
             if renew or with_index or _needs_sign_in(ports, sdk):
+                prev_creds = _logout_credentials(sdk, ports)
+                if prev_creds[0] and prev_creds[1]:
+                    try:
+                        prev_identity = _account_identity(ports.account_receipt(prev_creds[0], prev_creds[1]))
+                    except (AdapterError, ValueError, TypeError, KeyError):
+                        prev_identity = None
                 # Keep browser/device user interaction strictly outside the credential write lock
                 # so concurrent clients never hit credential_store_busy while waiting on a browser.
                 use_device = device or not allow_browser_login or not ports.browser_available()
@@ -933,6 +1120,8 @@ def lifecycle(
             return _lifecycle(
                 action, device, account_only, ceiling_micros, allow_paid, renew, with_index,
                 allow_browser_login=allow_browser_login, ports=ports, oauth_completed=True,
+                prev_creds=prev_creds if action == "login" else (None, None),
+                prev_identity=prev_identity if action == "login" else None,
             )
     except (SynthError, AuthorityRefused) as error:
         raise RuntimeError(f"Synth account request failed: {_refusal_code(error)}") from error
@@ -950,6 +1139,8 @@ def _lifecycle(
     allow_browser_login: bool,
     ports: LoginPorts,
     oauth_completed: bool = False,
+    prev_creds: tuple[str | None, str | None] = (None, None),
+    prev_identity: tuple[str | None, str | None, str | None] | None = None,
 ) -> dict[str, Any]:
     if action == "login":
         if (account_only and allow_paid) or (
@@ -963,6 +1154,8 @@ def _lifecycle(
     sdk = ports.authority()
     if action == "login" and with_index and beta_env("SYNTH_CODE_CUSTOMER_KEY"):
         raise ValueError("index_consent_requires_interactive_signin")
+    local_cleaned_up = True
+    remote_revocation = "not_applicable"
     if not oauth_completed and action == "login" and (renew or with_index or sdk.status().source != "oauth"):
         # SYN-6700: no terminal or no browser means a device code, never a refusal.
         device = device or not allow_browser_login or not ports.browser_available()
@@ -978,40 +1171,84 @@ def _lifecycle(
     elif action == "logout":
         # Revoke the parent checkout key server-side while the OAuth grant is still
         # active so even a copied local Shoal session lease is invalidated immediately.
-        if sdk.status().base_url == PRODUCTION:
-            logout_base, logout_bearer = _logout_credentials(sdk, ports)
-            removed = ports.forget(base=logout_base, bearer=logout_bearer)
+        logout_base = logout_bearer = None
+        status_before = sdk.status()
         from .side_grant_retire import retire
 
-        # Before the sign-in goes: Core revokes the grant only for a signed-in owner.
-        retired = retire(sdk.token_path(), lambda: _logout_credentials(sdk, ports))
-        sdk.logout()
+        grants_processed = False
+        try:
+            try:
+                if status_before.base_url == PRODUCTION:
+                    logout_base, logout_bearer = _logout_credentials(sdk, ports)
+                    removed = ports.forget(base=logout_base, bearer=logout_bearer)
+            finally:
+                # Core can revoke the side grant only before SDK logout.
+                retired = retire(sdk.token_path(), lambda: _logout_credentials(sdk, ports))
+            grants_processed = True
+        finally:
+            stored = status_before.source == "oauth"
+            read_tokens = getattr(sdk, "read_tokens", None)
+            if callable(read_tokens):
+                try:
+                    stored = status_before.base_url in read_tokens()
+                except Exception:  # noqa: BLE001 - fall back to status().source if token file cannot be read
+                    stored = status_before.source == "oauth"
+            try:
+                sdk.logout()
+                if stored:
+                    lease_rev = removed.get("remote_revocation") if isinstance(removed, Mapping) else None
+                    remote_revocation = "uncertain" if lease_rev == "uncertain" else "confirmed"
+            except Exception:  # noqa: BLE001 - offline or remote revocation failure must never block local logout cleanup
+                remote_revocation = "incomplete" if stored else "not_applicable"
+            local_cleaned_up = _ensure_local_credentials_removed(sdk, status_before.base_url)
+            # A failed grant cleanup still invalidates previously issued sessions.
+            _sync_auth_session_logout(
+                sdk, removed, remote_revocation=remote_revocation if grants_processed else "incomplete",
+            )
         if removed and removed.get("remote_revocation") == "awaiting_oauth_revocation":
-            removed["remote_revocation"] = "revoked" if logout_bearer else "expires_independently"
+            if remote_revocation == "confirmed":
+                removed["remote_revocation"] = "revoked" if logout_bearer else "expires_independently"
+            else:
+                removed["remote_revocation"] = "incomplete"
     status = sdk.status().model_dump(mode="json")
     if beta_env("SYNTH_CODE_CUSTOMER_KEY"):
         status.update(authenticated=True, source="customer_environment")
     if action == "logout":
         status["account_state"] = "logged_out"
         status["inference_grant"] = "logged_out"
+        status["local_cleaned_up"] = local_cleaned_up
+        status["remote_revocation"] = remote_revocation
         if removed:
             status["inference_logout"] = removed
         if retired is not None:
             status["side_grant"] = retired.receipt()
         return status
     account: dict[str, Any] | AdapterError | None = None
-    if not status["authenticated"]:
-        status["account_state"] = "unauthenticated"
-    else:
-        from .account_check import AccountCheck
+    try:
+        if not status["authenticated"]:
+            status["account_state"] = "unauthenticated"
+        else:
+            from .account_check import AccountCheck
 
-        try:
-            account = status["account"] = _read_account(ports)
-            status["account_state"] = "verified"
-        except AdapterError as error:
-            account = error
-            status["account_state"] = str(error)
-            status["account_check"] = AccountCheck.of(error.kind).value
+            try:
+                account = status["account"] = _read_account(ports)
+                status["account_state"] = "verified"
+            except AdapterError as error:
+                account = error
+                status["account_state"] = str(error)
+                status["account_check"] = AccountCheck.of(error.kind).value
+    finally:
+        # OAuth has already replaced the credentials, even if the receipt read failed.
+        if action == "login":
+            changed = bool(prev_creds[0]) and (
+                prev_identity is None or not isinstance(account, Mapping) or _account_identity(account) != prev_identity
+            )
+            if changed:
+                _retire_previous_account(sdk, prev_creds, ports.forget)
+            if isinstance(account, Mapping):
+                _sync_auth_session_login(sdk, account, account_only=account_only, identity_changed=changed)
+            elif changed:
+                _sync_auth_session_logout(sdk, None, remote_revocation="incomplete")
     if with_index:
         from .oauth import INDEX_OAUTH_SCOPES
 

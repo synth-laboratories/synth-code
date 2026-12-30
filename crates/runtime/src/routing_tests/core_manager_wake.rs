@@ -64,6 +64,8 @@ fn reran_with_provider(name: &str) -> Result<bool> {
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", &test])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
+        // Other tests move this process into folders that they remove afterwards.
+        .current_dir(std::env::temp_dir())
         .status()?;
     anyhow::ensure!(status.success(), "{test} failed in its provider child");
     Ok(true)
@@ -82,6 +84,8 @@ fn manager_request_after_cores_last_step_starts_one_core_turn_that_reserves_it()
     assert_eq!(queued_core(&db)?.len(), 1);
     let (turn, role) = claim(&mut db)?.context("Core's turn for the Manager request")?;
     assert_eq!(role, "core");
+    assert!(crate::wakes::core_manager::limits_reach(&db, RUN, &turn)?);
+    assert!(!crate::wakes::core_manager::limits_reach(&db, RUN, "core-turn")?, "the owner's turn keeps its reach");
     let reserved: i64 = db.query_row(
         "SELECT e.seq FROM events e JOIN fact_metadata m ON m.run=e.run AND m.seq=e.seq
          WHERE e.run=? AND e.kind='turn.reserved' AND m.turn=?",
@@ -92,6 +96,9 @@ fn manager_request_after_cores_last_step_starts_one_core_turn_that_reserves_it()
     assert_eq!(consumed(&db, message)?, Some(reserved));
     assert!(reserved > message);
     assert_eq!(manager_wakes(&db)?, 1);
+    // Only the owner's steer lifts the limit: a second Manager request during the turn does not.
+    manager_queue(&mut db, "Still failing.")?;
+    assert!(crate::wakes::core_manager::limits_reach(&db, RUN, &turn)?);
     Ok(())
 }
 
@@ -206,5 +213,6 @@ fn a_manager_request_whose_turn_met_a_pause_is_read_again_after_the_resume() -> 
     let (second, role) = claim(&mut db)?.context("the request was lost")?;
     assert_eq!(role, "core");
     assert!(second != first && consumed(&db, message)?.is_some(), "{second}");
+    assert!(crate::wakes::core_manager::limits_reach(&db, RUN, &second)?, "a second try stays limited");
     Ok(())
 }

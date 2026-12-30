@@ -73,6 +73,12 @@ class PressureBook:
             if (kind is None or row.record.kind is kind) and (state is None or row.state is state)
         )
 
+    def readable(self) -> tuple[Listed, ...]:
+        """The records of `list` that a turn in this project may show."""
+        # A record that is replaced stays so when its successor may not be shown.
+        replaced = self._superseded()
+        return tuple(_listed(item, replaced) for item in self._store.readable())
+
     def read(self, entry_id: EntryId) -> PressureRecord:
         """Journaled read of one record for a model turn."""
         return PressureRecord.from_entry(self._store.read(entry_id).entry)

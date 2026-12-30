@@ -52,9 +52,11 @@ pub(crate) fn authority(caller: Option<&AgentEntry>, requested: Requested<'_>) -
     let may_target = |agent: &str| agent == caller.name || caller.grants.revise_others;
     match requested {
         Requested::Revise { agent, .. } if !may_target(agent) => Authority::NotGranted,
-        Requested::Revise { revision: AgentRevision::Tools(_) | AgentRevision::Grants(_), .. } => {
-            Authority::NeedsApproval
-        }
+        // Its role decides the pool of tools. An agent that is off may be off by the owner's choice.
+        Requested::Revise {
+            revision: AgentRevision::Tools(_) | AgentRevision::Grants(_) | AgentRevision::Role(_) | AgentRevision::Enabled(true),
+            ..
+        } => Authority::NeedsApproval,
         Requested::Revise { .. } => Authority::Allowed,
         Requested::Remove { agent } if may_target(agent) && agent != caller.name => {
             if caller.grants.revise_others { Authority::Allowed } else { Authority::NotGranted }

@@ -1,6 +1,21 @@
 // SUB-868. How the open block's text reaches the project: after a pause, before a step that needs it, and on leaving.
 import AppKit
 
+struct NotebookAfterWord: Equatable {
+  var saves = false, reads = false
+}
+
+/// A change that is sent again and again, because another program wrote each time before it came.
+struct NotebookTries {
+  let since: TimeInterval
+  /// What the page was read as when the change was refused last.
+  var revision: String?
+  var count = 0
+
+  /// The first try is at once.
+  var pause: TimeInterval { count < 2 ? 0 : min(0.5, 0.05 * pow(2, Double(min(count, 8) - 2))) }
+}
+
 struct NotebookSaving {
   var pace = NotebookSavePace()
   var timer: DispatchWorkItem?
@@ -16,9 +31,30 @@ struct NotebookSaving {
   /// What the person asked for that needs the text saved.
   var next: (() -> Void)?
   /// Sends a change once more, after another writer changed the project first.
-  var again: (() -> Void)? { didSet { if again == nil { redo = nil } } }
+  var again: (() -> Void)? { didSet { if again == nil { (redo, tries, asked) = (nil, nil, nil) } } }
+  var tries: NotebookTries?
+  /// The action of what waits for the running save, or is sent once more.
+  var asked: String?
+  /// A split or a join without an answer. The page is read to find out where the held keys belong.
+  var doubt: String?
+  /// The line that the held keys are for was not made. They and the next ones stay together, and go into no other line.
+  /// It says why.
+  var stray: String?
+  var strays: Bool { stray != nil }
+  /// What the page says for a moment.
+  var notice: String?
+  /// When that ends.
+  var noticeEnd: TimeInterval = 0
   /// Makes the change that runs anew from the page as it is then, where its text may be an older one.
   var redo: (() -> Void)?
+  /// The last dropped words that the store has, though their answer was lost.
+  var dropped: String?
+  /// The request that runs reads the open page again, and nobody asked for another one.
+  var rereads = false
+  /// While what waited is made: where in the queue it goes if it has to wait once more.
+  var replaying: Int?
+  /// What waits until the input method has finished a word.
+  var afterWord = NotebookAfterWord()
   /// Why the text is not in the project. It stays until a save succeeds.
   var failure: String?
   /// Why a change other than a text may not be made. The page says so when it was not.
@@ -52,8 +88,12 @@ extension NotebookWorkspace {
 
   /// Writes the open block as it stands, and the outline waits for it. A new line becomes the last block shown.
   func sendDraft() {
+    // Half a word is not sent. The keyboard went elsewhere, or the word ends soon.
+    if window?.firstResponder !== editor { editor.finishWord() }
+    if editor.hasMarkedText() { saving.afterWord.saves = true; return }
     if saving.token != nil {
       busy = true
+      saving.asked = "edit"
       saving.waiting = { [weak self] in self?.sendDraft() }
       refreshControls()
       return
@@ -113,24 +153,31 @@ extension NotebookWorkspace {
     else { return }
     guard !busy, !editor.hasMarkedText() else { planSave(); return }
     if state.saving != nil || state.sent != nil { reload(); return }
-    let (text, token, open) = (editor.string, UUID(), generation)
+    let (text, line, token, open) = (editor.string, state.blockID, UUID(), generation)
     saving.token = token
     saving.last = ProcessInfo.processInfo.systemUptime
     (state.saving, state.savingUnder) = (text, state.blockID == nil ? zoomID : nil)
     let sent = NotebookSentChange(id: UUID().uuidString, action: state.blockID == nil ? "append" : "edit", text: text, into: nil)
     state.sent = sent
     remember()
+    lineSent()
+    let origins = lineOrigins()
     onRequest(NotebookRequest(
       action: state.blockID == nil ? "append" : "edit", project: project, projectID: state.projectID,
       revision: state.revision, pageID: state.pageID, blockID: state.blockID ?? zoomID, text: text,
-      change: sent.id)
+      change: sent.id, copied: origins.copied, typed: origins.typed)
     ) { [weak self] result in
       DispatchQueue.main.async {
         guard let self, self.generation == open, self.saving.token == token else { return }
         self.saving.token = nil
         self.busy = false
         switch result {
-        case .success(let value): self.keep(value, text: text)
+        case .success(let value):
+          if self.state.blockID == line { self.keep(value, text: text) } else {
+            // Another line is open. The answer is not about it.
+            (self.state.saving, self.state.sent) = (nil, nil)
+            self.reload()
+          }
         case .failure(let error): self.keepDraft(error)
         }
         self.refreshControls()
@@ -167,18 +214,33 @@ extension NotebookWorkspace {
     saving.stretch = state.blockID
     saving.failure = nil
     response = value
+    lineKept(text)
     if pages != value.pages { showPages(value) }
     if navigationPosition < 0, let page = value.pageID { visit(page, block: nil) }
     let others = { (blocks: [NotebookBlock]) in blocks.filter { $0.id != self.state.blockID } }
-    if fresh || others(rows) != others(value.blocks) || sources != references { redrawRows() }
+    if fresh || others(rows) != others(value.blocks) || sources != references { redrawRows() } else { refreshOpenMark() }
     updateCaption()
     remember()
   }
 
   /// The text stays where it is. A save without an answer may have been written, so the page is read before another.
   private func keepDraft(_ error: Error) {
+    if NotebookBridge.Failure.isStale(error), let waiting = saving.waiting {
+      // What waited for this save is done on the page as it is now.
+      (state.saving, state.sent, saving.waiting) = (nil, nil, nil)
+      saving.again = { [weak self] in
+        self?.saving.again = nil
+        waiting()
+      }
+      reload()
+      return
+    }
     // The step that waited for this save is not made, and what was typed after it has no line.
-    if saving.waiting != nil { dropLine() }
+    if saving.waiting != nil, !keysStay(after: saving.asked) { dropLine() }
+    if NotebookBridge.Failure.isUnknownCopy(error), disownCopies() {
+      (state.saving, state.sent) = (nil, nil)
+      return
+    }
     saving.waiting = nil
     clearPendingContinuations()
     if NotebookBridge.Failure.isStale(error) {
@@ -190,11 +252,27 @@ extension NotebookWorkspace {
     }
   }
 
-  /// An agent wrote to the project in between. The page is read, and the person's change is made on it, once.
+  /// An agent wrote to the project in between. The page is read, and the person's change is made on it. That goes on as
+  /// long as the notebook has a new revision each time, for a while.
   func sendAgain(after action: String, _ change: @escaping () -> Void) -> Bool {
-    guard saving.again == nil, ["append", "edit", "split", "join"].contains(action) else { return false }
+    guard ["append", "edit", "link-new-page", "split", "join", "capture", "capture-at", "page-restore"].contains(action) else { return false }
+    let now = ProcessInfo.processInfo.systemUptime
+    var tries = saving.tries ?? NotebookTries(since: now)
+    if tries.count > 0, tries.revision == state.revision || now - tries.since > saving.pace.again { return false }
+    tries.revision = state.revision
+    tries.count += 1
     saving.again = saving.redo ?? onPageAsRead(action, change)
-    reload()
+    (saving.tries, saving.asked) = (tries, action)
+    guard tries.pause > 0 else { reload(); return true }
+    // The line stays locked in the pause, and the keys go on waiting.
+    busy = true
+    refreshControls()
+    let open = generation
+    DispatchQueue.main.asyncAfter(deadline: .now() + tries.pause) { [weak self] in
+      guard let self, self.generation == open, self.saving.tries?.count == tries.count else { return }
+      self.busy = false
+      self.reload()
+    }
     return true
   }
 
@@ -203,10 +281,10 @@ extension NotebookWorkspace {
     let (line, text, caret) = (state.blockID, editor.string, editor.selectedRange().location)
     let row = visibleBlocks.firstIndex { $0.id == line } ?? 0
     let above = row > 0 ? visibleBlocks[row - 1].id : nil
-    let writes = ["edit", "split", "join"].contains(action)
+    let writes = ["edit", "link-new-page", "split", "join"].contains(action)
     return { [weak self] in
       guard let self else { return }
-      if action == "append" || self.state.blockID == line && (!writes || self.editor.string == text) { change(); return }
+      if ["append", "capture", "capture-at", "page-restore"].contains(action) || self.state.blockID == line && (!writes || self.editor.string == text) { change(); return }
       self.remake(action, line: line, above: above, atStart: caret == 0, atEnd: caret == (text as NSString).length)
     }
   }
@@ -220,7 +298,9 @@ extension NotebookWorkspace {
     case "join": request(action, pageID: page, blockID: line, text: text, suffix: above)
     case "split" where atEnd: request(action, pageID: page, blockID: line, text: text, suffix: "")
     case "split" where atStart: request(action, pageID: page, blockID: line, text: "", suffix: text)
-    default: changedMeanwhile()
+    default:
+      clearPendingContinuations()
+      stray("Block changed")
     }
   }
 
@@ -242,12 +322,18 @@ extension NotebookWorkspace {
   }
 
   /// A change whose answer was lost is found out about before ACTION is sent. CHANGE sends it, on the page as it is then.
-  func asksFirst(before action: String, _ change: @escaping () -> Void) -> Bool {
+  /// The same words dropped again are the same try. NOTE holds them.
+  func asksFirst(before action: String, note: String? = nil, _ change: @escaping () -> Void) -> Bool {
     guard state.sent != nil else { return false }
     let again = onPageAsRead(action, change)
+    let tried = action == "capture" && state.captureDraft != nil && state.captureDraft == state.sent?.note
+    let dropped = action == "capture-at" && state.sent?.action == action && state.sent?.note == note ? state.sent?.id : nil
     saving.again = { [weak self] in
       self?.saving.again = nil
       self?.state.sent = nil
+      if let dropped, self?.saving.dropped == dropped { return }
+      // The same note is not made twice. Its text is gone from here when the store has it.
+      if tried, self?.state.captureDraft == nil { return }
       again()
     }
     reload()
@@ -277,8 +363,9 @@ extension NotebookWorkspace {
     }
     if let revision = outcome.revision { recordStep(sent.action, from: outcome.before, to: revision, on: page, next: state.pageID) }
     (saving.failure, saving.unmade) = (nil, nil)
-    if sent.action == "capture" { state.captureDraft = nil }
+    if sent.action == "capture", sent.note == nil || sent.note == state.captureDraft { state.captureDraft = nil }
     if sent.action == "question-details" { state.questionDraft = nil }
+    if sent.action == "capture-at" { saving.dropped = sent.id }
     guard let text = sent.text else { return }
     // Words written after it stay a draft against what was sent.
     state.original = text
@@ -314,10 +401,13 @@ extension NotebookWorkspace {
 
   /// The line over the page while a text is not saved. Writing itself needs no word.
   func showSaveState() {
+    // The reason is for the text that was not saved. The next text has none yet.
+    if !state.dirty { saving.failure = nil }
     if let failure = saving.failure, state.dirty {
       status.stringValue = "Not saved · " + failure
     } else if status.stringValue.hasPrefix("Not saved · ") || state.dirty && status.stringValue == "Saved" {
       status.stringValue = ""
     }
+    if let notice = saving.notice, status.stringValue.isEmpty { status.stringValue = notice }
   }
 }

@@ -10,7 +10,9 @@ from pathlib import Path
 from .notebook_evidence import (
     EvidenceError,
     EvidencePin,
+    EvidenceRelation,
     EvidenceStore,
+    _display_pin,
     _now,
     selected_claim,
 )
@@ -18,7 +20,7 @@ from .notebook_evidence_source import SourceFile
 from .notebook_links import NotebookLinks
 from .notebook_project import Block, NotebookProject, ProjectError
 
-__all__ = ["evidence_rows", "handle"]
+__all__ = ["evidence_rows", "handle", "handoff_selection"]
 
 _FIELDS = {
     "block_id",
@@ -93,7 +95,7 @@ def evidence_rows(project: NotebookProject) -> list[dict]:
 
 
 def _row(store: EvidenceStore, pin: EvidencePin) -> dict:
-    return {**asdict(pin), "status": store.status(pin).value}
+    return {**asdict(pin), "status": store.status(pin).value, "comparison_decision": pin.comparison_decision}
 
 
 def _pin(store, revision):
@@ -143,7 +145,7 @@ def _preview(project, store, params):
     )
     if candidate["kind"] not in ("informal", "experiment", "formal"):
         raise EvidenceUIError("invalid_kind")
-    if candidate["relation"] not in ("supporting", "contrary", "failed"):
+    if candidate["relation"] not in tuple(EvidenceRelation) or candidate["relation"] == EvidenceRelation.NEEDS_REVIEW:
         raise EvidenceUIError("invalid_relation")
     for key in ("inputs", "affected_blocks"):
         items = params.get(key, [])
@@ -214,6 +216,7 @@ def _inspect(project, store, pin):
         original = project.revision(pin.project_revision)
         block = _block(original, pin.block_id)
         block["anchor"]["revision"] = original.revision
+        block["page_title"] = next(page.title for page in original.pages if page.id == block["anchor"]["page_id"])
     except (ProjectError, EvidenceUIError):
         # The evidence claim is retained independently; never substitute a live block.
         block = {"text": pin.claim, "historical_block_unavailable": True}
@@ -221,6 +224,40 @@ def _inspect(project, store, pin):
         "pin": _row(store, pin),
         "source": _retained_view(store, pin),
         "block": block,
+    }
+
+
+def handoff_selection(project: NotebookProject, snapshot, context: dict) -> dict:
+    """Quote the displayed claim and its standing. Never include source bytes or adjacent text."""
+    store = EvidenceStore(project)
+    filters = context.get("filters")
+    if not isinstance(filters, dict) or context.get("revision") != snapshot.revision:
+        raise EvidenceUIError("stale_selection")
+    pin = _pin(store, _text(filters, "pin_revision"))
+    inspected = _inspect(project, store, pin)
+    status = inspected["pin"]["status"]
+    expected = {"pin_revision": pin.revision, "source_digest": pin.source_digest, "status": status}
+    if (
+        filters != expected or status == "withdrawn" or context.get("target_id") != pin.source_path
+        or project.read().revision != snapshot.revision
+    ):
+        raise EvidenceUIError("stale_selection")
+    page = inspected["block"].get("page_title") or "Original page unavailable"
+    lines = [
+        f"{pin.relation.replace('_', ' ').capitalize()} · {pin.kind.capitalize()} · {status.replace('_', ' ')} at quote",
+        f"Page · {page}",
+        f"Claim · {pin.claim}",
+        f"Method · {pin.method}",
+    ]
+    if pin.comparison_decision:
+        lines.append(f"Decision · {pin.decision}")
+    # The inspector hides structured outcome payloads. They can include private raw traces.
+    if pin.outcome and not pin.outcome.lstrip().startswith(("{", "[")):
+        lines.append(f"Outcome · {pin.outcome}")
+    lines.extend([f"Location · {pin.locator}", f"Source SHA-256 · {pin.source_digest}", f"Pin · {pin.revision}"])
+    return {
+        "kind": "evidence", "target_id": pin.source_path, "revision": snapshot.revision,
+        "filters": expected, "excerpt": "\n".join(lines),
     }
 
 
@@ -249,6 +286,12 @@ def _review(store, params):
         latest = store._latest(revisions, original.pin.evidence_id)
         if latest is None or latest.pin.revision != revision:
             raise EvidenceUIError("stale_evidence_revision")
+        if _display_pin(original.pin).relation == EvidenceRelation.NEEDS_REVIEW:
+            raise EvidenceUIError("conflicting_comparison_requires_revision")
+        if original.pin.comparison_decision:
+            if decision and decision != original.pin.decision:
+                raise EvidenceUIError("comparison_decision_is_fixed")
+            decision = original.pin.decision
         pin = replace(
             original.pin,
             parent_revision=revision,
@@ -257,7 +300,7 @@ def _review(store, params):
             created_at=_now(),
         )
         reviewed = store._append(directory, revisions, pin, original.source)
-    return {"pin": _row(store, reviewed)}
+    return {"pin": _row(store, _display_pin(reviewed))}
 
 
 def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> dict:

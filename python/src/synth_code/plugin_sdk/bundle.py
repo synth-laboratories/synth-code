@@ -11,11 +11,12 @@ import stat
 import tarfile
 import tempfile
 import tomllib
+import unicodedata
 import zipfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import BinaryIO, Final
 
 from ..versioning import HOST_RELEASE
 from .bundle_models import (
@@ -55,6 +56,7 @@ __all__ = (
 
 _MAX_ARCHIVE_FILES = 512
 _MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
+_STREAM_CHUNK_BYTES = 64 * 1024
 DEFAULT_HOST_DEPS: dict[str, str] = {
     "jobs": HOST_RELEASE,
     "glyph": HOST_RELEASE,
@@ -70,7 +72,7 @@ def _validate_safe_relpath(raw: str, subject: str) -> str:
         raise PackageError(
             PackageErrorCode.UNSAFE_PATH, subject, f"unsafe path {raw!r}"
         )
-    normalized = raw[2:] if raw.startswith("./") else raw
+    normalized = raw.removeprefix("./")
     if normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":"):
         raise PackageError(
             PackageErrorCode.UNSAFE_PATH, subject, f"absolute path {raw!r} is forbidden"
@@ -91,13 +93,72 @@ def _compute_file_digests(files: Mapping[str, bytes]) -> tuple[dict[str, str], s
             continue
         digest = hashlib.sha256(files[rel]).hexdigest()
         per_file[rel] = digest
-        agg.update(f"{rel}:{digest}\n".encode("utf-8"))
+        agg.update(f"{rel}:{digest}\n".encode())
     return per_file, agg.hexdigest()
+
+
+def _fs_collision_key(rel: str) -> str:
+    """Canonical case-insensitive, Unicode-normalized key matching APFS path equivalence."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", rel).casefold())
+
+
+def _assert_no_path_collisions(files: Mapping[str, bytes], subject: str) -> None:
+    """Reject APFS case-insensitive/NFC-NFD collisions and file-vs-directory conflicts."""
+    seen_files: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
+    for rel in files:
+        key = _fs_collision_key(rel)
+        if key in seen_files:
+            raise PackageError(
+                PackageErrorCode.BUNDLE_INVALID,
+                subject,
+                f"colliding bundle paths {seen_files[key]!r} and {rel!r}",
+            )
+        seen_files[key] = rel
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            prefix = "/".join(parts[:depth])
+            dir_key = _fs_collision_key(prefix)
+            prior_dir = seen_dirs.get(dir_key)
+            if prior_dir is not None and prior_dir != prefix:
+                raise PackageError(
+                    PackageErrorCode.BUNDLE_INVALID,
+                    subject,
+                    f"colliding directory casing {prior_dir!r} and {prefix!r}",
+                )
+            seen_dirs[dir_key] = prefix
+    for file_key, rel in seen_files.items():
+        if file_key in seen_dirs:
+            raise PackageError(
+                PackageErrorCode.BUNDLE_INVALID,
+                subject,
+                f"path {rel!r} conflicts with directory {seen_dirs[file_key]!r}",
+            )
+
+
+def _read_bounded_stream(stream: BinaryIO, remaining: int, subject: str) -> bytes:
+    """Read at most `remaining` bytes from an archive/file stream without unbounded buffering."""
+    chunks: list[bytes] = []
+    entry_bytes = 0
+    while True:
+        chunk = stream.read(min(_STREAM_CHUNK_BYTES, remaining - entry_bytes + 1))
+        if not chunk:
+            break
+        entry_bytes += len(chunk)
+        if entry_bytes > remaining:
+            raise PackageError(
+                PackageErrorCode.BUNDLE_INVALID,
+                subject,
+                "archive exceeds byte budget",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _read_directory_files(directory: Path) -> dict[str, bytes]:
     root = directory.resolve()
     files: dict[str, bytes] = {}
+    seen_keys: dict[str, str] = {}
     total_bytes = 0
     for item in sorted(directory.rglob("*")):
         rel_obj = item.relative_to(directory)
@@ -124,31 +185,50 @@ def _read_directory_files(directory: Path) -> dict[str, bytes]:
                 f"path {rel_obj.as_posix()!r} escapes bundle root",
             )
         rel = _validate_safe_relpath(rel_obj.as_posix(), str(directory))
-        data = item.read_bytes()
-        total_bytes += len(data)
-        if len(files) >= _MAX_ARCHIVE_FILES or total_bytes > _MAX_ARCHIVE_BYTES:
+        key = _fs_collision_key(rel)
+        if key in seen_keys:
+            raise PackageError(
+                PackageErrorCode.BUNDLE_INVALID,
+                str(directory),
+                f"colliding bundle paths {seen_keys[key]!r} and {rel!r}",
+            )
+        if len(files) >= _MAX_ARCHIVE_FILES:
             raise PackageError(
                 PackageErrorCode.BUNDLE_INVALID,
                 str(directory),
                 "bundle exceeds file count or byte budget",
             )
+        remaining = _MAX_ARCHIVE_BYTES - total_bytes
+        if item.stat().st_size > remaining:
+            raise PackageError(
+                PackageErrorCode.BUNDLE_INVALID,
+                str(directory),
+                "bundle exceeds file count or byte budget",
+            )
+        with item.open("rb") as stream:
+            data = _read_bounded_stream(stream, remaining, str(directory))
+        total_bytes += len(data)
         files[rel] = data
+        seen_keys[key] = rel
+    _assert_no_path_collisions(files, str(directory))
     return files
 
 
 def _read_tar_files(archive: Path) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
+    seen_keys: dict[str, str] = {}
     total_bytes = 0
+    member_count = 0
     try:
         with tarfile.open(archive, mode="r:*") as tf:
-            members = tf.getmembers()
-            if len(members) > _MAX_ARCHIVE_FILES:
-                raise PackageError(
-                    PackageErrorCode.BUNDLE_INVALID,
-                    str(archive),
-                    f"archive exceeds {_MAX_ARCHIVE_FILES} entries",
-                )
-            for member in members:
+            while (member := tf.next()) is not None:
+                member_count += 1
+                if member_count > _MAX_ARCHIVE_FILES:
+                    raise PackageError(
+                        PackageErrorCode.BUNDLE_INVALID,
+                        str(archive),
+                        f"archive exceeds {_MAX_ARCHIVE_FILES} entries",
+                    )
                 if member.isdir():
                     if member.name not in (".", "./"):
                         _validate_safe_relpath(member.name.rstrip("/"), str(archive))
@@ -166,6 +246,20 @@ def _read_tar_files(archive: Path) -> dict[str, bytes]:
                         str(archive),
                         f"duplicate tar entry {rel!r}",
                     )
+                key = _fs_collision_key(rel)
+                if key in seen_keys:
+                    raise PackageError(
+                        PackageErrorCode.BUNDLE_INVALID,
+                        str(archive),
+                        f"colliding tar entries {seen_keys[key]!r} and {rel!r}",
+                    )
+                remaining = _MAX_ARCHIVE_BYTES - total_bytes
+                if member.size > remaining:
+                    raise PackageError(
+                        PackageErrorCode.BUNDLE_INVALID,
+                        str(archive),
+                        "archive exceeds byte budget",
+                    )
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     raise PackageError(
@@ -173,24 +267,21 @@ def _read_tar_files(archive: Path) -> dict[str, bytes]:
                         str(archive),
                         f"unable to extract tar entry {rel!r}",
                     )
-                data = extracted.read(_MAX_ARCHIVE_BYTES + 1)
+                data = _read_bounded_stream(extracted, remaining, str(archive))
                 total_bytes += len(data)
-                if total_bytes > _MAX_ARCHIVE_BYTES:
-                    raise PackageError(
-                        PackageErrorCode.BUNDLE_INVALID,
-                        str(archive),
-                        "archive exceeds byte budget",
-                    )
                 files[rel] = data
+                seen_keys[key] = rel
     except (tarfile.TarError, OSError) as exc:
         raise PackageError(
             PackageErrorCode.BUNDLE_INVALID, str(archive), f"invalid tar archive: {exc}"
         ) from exc
+    _assert_no_path_collisions(files, str(archive))
     return files
 
 
 def _read_zip_files(archive: Path) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
+    seen_keys: dict[str, str] = {}
     total_bytes = 0
     try:
         with zipfile.ZipFile(archive, mode="r") as zf:
@@ -207,11 +298,12 @@ def _read_zip_files(archive: Path) -> dict[str, bytes]:
                         _validate_safe_relpath(info.filename.rstrip("/"), str(archive))
                     continue
                 unix_mode = info.external_attr >> 16
-                if stat.S_ISLNK(unix_mode):
+                unix_type = stat.S_IFMT(unix_mode)
+                if stat.S_ISLNK(unix_mode) or unix_type not in (0, stat.S_IFREG):
                     raise PackageError(
                         PackageErrorCode.UNSAFE_PATH,
                         str(archive),
-                        f"zip entry {info.filename!r} is a symlink",
+                        f"zip entry {info.filename!r} is a symlink or non-regular file",
                     )
                 rel = _validate_safe_relpath(info.filename, str(archive))
                 if rel in files:
@@ -220,19 +312,30 @@ def _read_zip_files(archive: Path) -> dict[str, bytes]:
                         str(archive),
                         f"duplicate zip entry {rel!r}",
                     )
-                data = zf.read(info)
-                total_bytes += len(data)
-                if total_bytes > _MAX_ARCHIVE_BYTES:
+                key = _fs_collision_key(rel)
+                if key in seen_keys:
+                    raise PackageError(
+                        PackageErrorCode.BUNDLE_INVALID,
+                        str(archive),
+                        f"colliding zip entries {seen_keys[key]!r} and {rel!r}",
+                    )
+                remaining = _MAX_ARCHIVE_BYTES - total_bytes
+                if info.file_size > remaining:
                     raise PackageError(
                         PackageErrorCode.BUNDLE_INVALID,
                         str(archive),
                         "archive exceeds byte budget",
                     )
+                with zf.open(info, "r") as stream:
+                    data = _read_bounded_stream(stream, remaining, str(archive))
+                total_bytes += len(data)
                 files[rel] = data
-    except (zipfile.BadZipFile, OSError) as exc:
+                seen_keys[key] = rel
+    except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
         raise PackageError(
             PackageErrorCode.BUNDLE_INVALID, str(archive), f"invalid zip archive: {exc}"
         ) from exc
+    _assert_no_path_collisions(files, str(archive))
     return files
 
 
@@ -274,7 +377,12 @@ def _packed_files(files: dict[str, bytes]) -> dict[str, bytes]:
 
 def _verify_data_only_pack_json(path: Path) -> VerifiedBundle:
     """Support existing `synth-code.downloaded-pack-source.v1` data-only packs without code exec."""
-    raw = path.read_bytes()
+    if path.stat().st_size > _MAX_ARCHIVE_BYTES:
+        raise PackageError(
+            PackageErrorCode.BUNDLE_INVALID, str(path), "data-only pack exceeds byte budget"
+        )
+    with path.open("rb") as stream:
+        raw = _read_bounded_stream(stream, _MAX_ARCHIVE_BYTES, str(path))
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -532,6 +640,7 @@ def verify_bundle(
         lock_meta = BundleMetadata.from_dict(lock_doc)
 
     payload_files = {k: v for k, v in files.items() if k != BUNDLE_LOCK_FILENAME}
+    _assert_no_path_collisions(payload_files, str(source))
     file_digests, actual_digest = _compute_file_digests(payload_files)
 
     if lock_meta is not None:

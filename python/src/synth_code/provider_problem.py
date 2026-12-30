@@ -57,7 +57,8 @@ OVERLOADS = frozenset(
 GATEWAY_FULL = frozenset({"overloaded", "queue_full", "session_capacity_saturated", "model_capacity_limit"})
 
 # Shoal took the request, and cannot say whether the model answered or what was charged
-# (`shoal/v2/errors.py`, `service.py`). Nothing here asks again: only the person does.
+# (`shoal/v2/errors.py`, `service.py`). The runtime asks again a few times when
+# nothing was shown (`src/step_transport.rs` `answer_lost`); after that only the person does.
 ANSWER_LOST = frozenset(
     {
         "worker_execution_uncertain",

@@ -3,20 +3,39 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
+import threading
+from collections.abc import Mapping
 from contextlib import nullcontext
 from functools import partial
 
+from .. import (
+    agent_box,
+    auto_approve_command,
+    box_command,
+    egress_sites_edit,
+    leak_command,
+    model_access,
+    research_comparison,
+    run_plan,
+    security_command,
+)
+from ..agent_accounts import SYNTH, by_provider
 from ..agent_labels import NODE_LABELS, agent_name
 from ..agent_progress import without_handoff_markers
+from ..core_accounts import SignInRequired, has_account, require_account, use_connected_account
 from ..labels import capital, refusal_words
+from ..live_thinking import read_live_activity, read_live_thinking
+from ..model_ui.picker_types import format_provider_label
 from ..paste_blob import long_message_parts, upload_blob
 from ..runtime_refusal import RuntimeUnreachable
 from ..session_command import session_command
+from ..swarms_offered import SWARMS_OFFERED
 from ..terminal_output import print_text
 from ..turn_phase import stop_taken
 from ..unanswered import UnansweredJournal
-from . import CONTEXT_OPERATIONS, MEASUREMENT, MEASUREMENT_OPERATIONS, SOURCE_CONTEXT
+from . import CONTEXT_OPERATIONS, MEASUREMENT, MEASUREMENT_OPERATIONS, SOURCE_CONTEXT, desktop_branch
 from .desktop_agents import (
     NOTICE_KINDS,
     SHIPPED_RECIPIENTS,
@@ -28,11 +47,22 @@ from .desktop_agents import (
     progress_fields,
     running_facts,
     send_steer,
+    side_turn_faults,
     thread_recipients,
     totals_partial,
 )
+from .desktop_queue import (
+    compact_queued_effort,
+    context_meter,
+    core_turn,
+    queue_action,
+    queued_changes,
+    running_model,
+    split_queue,
+)
 from .desktop_recovery import RECOVERY_ACTIONS, recover
-from .desktop_waiting import OwnerQueue, mark_paused, resumable, waiting_rows
+from .desktop_waiting import OwnerQueue, held_back, held_by, mark_paused, name_holds, resumable, waiting_rows
+from .desktop_wakes import desktop_timers, wake_now, woke_words
 
 _SOURCE = CONTEXT_OPERATIONS if SOURCE_CONTEXT else ()
 
@@ -111,76 +141,100 @@ def parsers(parser):
     parser.add_argument("--input", dest="angel_input", default="{}", help="JSON object, or - to read from stdin")
     parser.add_argument("--block", dest="angel_block", help="Named display block")
     parser.add_argument("--reopen-saved-thread", action="store_true",
-                        help="Reconnect an existing private desktop conversation on selection")
+                        help="Start the runtime of a recorded thread that a person opens")
 
 
-def _reopen_saved_thread(local, *, project=False):
-    """One explicit sidebar selection. Never start a run or resume in-flight work."""
-    import re
+def _reopen_saved_thread(local):
+    """A person opens a recorded thread. This starts its runtime, never a new run.
+
+    Work that the journal calls running may be left from a runtime that was killed, and only the next runtime can
+    settle it. So the journal's word does not refuse: one runtime at a time holds the writer lock.
+    """
     import sqlite3
     from contextlib import closing
-    from pathlib import Path
 
-    from .. import installer, runtimes, session
+    from .. import installer, session
     from . import pairing
+    from .manager_sessions import MANAGER_PREFIX
+    from .recorded_threads import CONVERSATION_RUN, PERSONS_RUNS, conversations_root
 
     client = local.client
-    root = Path.home() / "Library/Application Support/Synth Code/Threads"
+    root = conversations_root()
     if client.viewer is not None or client.state != session.state_for(local.workspace):
         raise ValueError("invalid_saved_thread")
-    if local.workspace.is_relative_to(root) or not project:
-        if (local.workspace != root / client.run
-                or not re.fullmatch(r"code-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", client.run)):
-            raise ValueError("invalid_saved_thread")
-    elif not re.fullmatch(r"code-[A-Za-z0-9][A-Za-z0-9_.-]{0,89}", client.run):
+    private = local.workspace.is_relative_to(root)
+    own_folder = local.workspace == root / client.run and CONVERSATION_RUN.fullmatch(client.run)
+    if client.run.startswith(MANAGER_PREFIX) or (private and not own_folder):
         raise ValueError("invalid_saved_thread")
     try:
         pairing.verify_runtime(local)
         return
-    except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
+    except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, session.RuntimeIdentityMismatch):
         pass
 
     with installer.command_guard():
         journal = client.state / "journal.sqlite"
-        if not journal.is_file() or journal.resolve() != journal or runtimes.journal_busy(client.state):
+        if not journal.is_file() or journal.resolve() != journal:
             raise ValueError("saved_thread_unavailable")
         try:
             with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
-                # The TUI stores Manager and its delegated tasks alongside the Core thread.
-                runs = db.execute("SELECT run FROM runs WHERE run NOT GLOB 'mgr-*' LIMIT 2").fetchall()
+                runs = {run for (run,) in db.execute(PERSONS_RUNS)}
                 saved = db.execute("SELECT 1 FROM profiles WHERE run=? LIMIT 1", (client.run,)).fetchone()
-                if runs != [(client.run,)] or not saved:
+                # A project holds many threads. The folder of a private conversation holds that one alone.
+                known = runs == {client.run} if private else client.run in runs
+                if not known or not saved:
                     raise ValueError("invalid_saved_thread")
         except sqlite3.Error as error:
             raise ValueError("saved_thread_unavailable") from error
         session.connect_runtime(client, local.workspace)
 
 
+_OFFLINE_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_OFFLINE_REFUSED_ACTIONS = frozenset({
+    "keys-refresh",
+    "reconcile",
+    "desktop-swarm-detail",
+    "desktop-swarm-cancel",
+})
+
+
+def _env_offline() -> bool:
+    return (os.environ.get("SYNTH_CODE_OFFLINE") or "").strip().lower() in _OFFLINE_TRUTHY
+
+
 def run(client, workspace, *, angel_action, angel_input, angel_block, offline=False, reopen_saved_thread=False):
+    from ..auth_session.service import AuthSessionService
     from ..cli import CliInputError
-    from . import bridge, display, owner, pairing
+    from . import bridge, owner, pairing
     from .index_setup import IndexSetupRefused
     from .state import Session
     from .storage import Local, canonical, decode
 
+    env_offline = _env_offline()
+    effective_offline = bool(offline) or env_offline
     try:
-        if offline and angel_action in {"keys-refresh", "reconcile"}:
+        if effective_offline and angel_action in _OFFLINE_REFUSED_ACTIONS:
             raise ValueError("offline")
         if angel_action == "auth-session":
             from ..auth_session.pipe import run_pipe_operation, serve_pipe_session
 
             if angel_block:
                 raise ValueError("invalid_command")
+            # Desktop helpers always pass CLI `--offline` to suppress release update checks while
+            # keeping interactive auth working; strict zero-egress is gated by SYNTH_CODE_OFFLINE.
+            service = AuthSessionService(offline=env_offline)
             if angel_input == "-":
-                serve_pipe_session(sys.stdin.buffer, sys.stdout.buffer)
+                serve_pipe_session(sys.stdin.buffer, sys.stdout.buffer, service=service)
                 return
-            code = run_pipe_operation(angel_input.encode("utf-8"), sys.stdout.buffer)
+            code = run_pipe_operation(angel_input.encode("utf-8"), sys.stdout.buffer, service=service)
             if code != 0:
                 raise SystemExit(code)
             return
         local = Local(client, workspace)
+        local.offline = effective_offline
+        local.strict_offline = env_offline
         if reopen_saved_thread:
-            if angel_action != "app" or not offline:
+            if angel_action != "app" or not effective_offline:
                 raise ValueError("invalid_saved_thread")
             _reopen_saved_thread(local)
         if angel_action == "app":
@@ -190,6 +244,8 @@ def run(client, workspace, *, angel_action, angel_input, angel_block, offline=Fa
             bridge.serve(local)
             return
         if angel_action == "display":
+            from . import display
+
             pairing.attach(local)
             if not angel_block:
                 raise ValueError("block_required")
@@ -244,13 +300,34 @@ def index_refusal(client, workspace, refused):
     return "\n".join(lines)
 
 _DESKTOP = frozenset({
-    "desktop-draft", "desktop-thread", "desktop-send", "desktop-manager", "desktop-agent-send",
-    "desktop-playbook", "desktop-agent-stop", "desktop-job-stop", "desktop-cancel", "desktop-steer", "desktop-decision", "desktop-options", "desktop-setting",
-    "desktop-memory", *RECOVERY_ACTIONS,
+    "desktop-draft", "desktop-attachment", "desktop-thread", "desktop-send", "desktop-manager", "desktop-agent-send",
+    "desktop-playbook", "desktop-agent-stop", "desktop-job-stop", "desktop-cancel", "desktop-steer",
+    "desktop-decision", "desktop-decision-all", "desktop-options", "desktop-setting", "desktop-slash",
+    "desktop-grants", "desktop-grant-folder", "desktop-grant-mode", "desktop-grant-revoke",
+    "desktop-folder", "desktop-off-limits", "desktop-model-access", "desktop-security", "desktop-box",
+    "desktop-leak", "desktop-auto-approve", "desktop-sites", "desktop-memory", "desktop-inline", "desktop-result",
+    "desktop-queue-withdraw", "desktop-queue-steer", "desktop-wake-now",
+    "desktop-comparison-pairs",
+    "desktop-command-preview",
+    "desktop-compact", "desktop-set-goal", "desktop-fork", "desktop-move-preview", "desktop-move",
+    "desktop-export-markdown", *RECOVERY_ACTIONS,
+    "desktop-box-workflow-detail", "desktop-box-workflow-stop", "desktop-box-workflow-changes",
+    "desktop-thread-links", "desktop-thread-link-grant", "desktop-thread-link-revoke",
+    "desktop-thread-send", "desktop-thread-inbox",
+})
+_SWARMS = frozenset({"desktop-swarm-detail", "desktop-swarm-cancel"}) if SWARMS_OFFERED else frozenset()
+# What acts on the turn that runs reads it at the owner's cursor.
+_AT_CURSOR = frozenset({"desktop-thread", "desktop-steer", "desktop-queue-withdraw", "desktop-queue-steer"})
+# What gives an agent work. Without an account none of it leaves the app.
+_AGENT_WORK = frozenset({
+    "desktop-send", "desktop-manager", "desktop-agent-send", "desktop-playbook", "desktop-steer", "desktop-queue-steer",
+    "desktop-wake-now", *RECOVERY_ACTIONS,
 })
 _APP_ACTIONS = frozenset({
     *_TEMPER_DAG,
-    *_DESKTOP, "desktop-resume", "desktop-automation", "automation-action",
+    *_DESKTOP, *_SWARMS, "desktop-resume", "desktop-thread-states", "desktop-recorded-threads", "desktop-offers", "desktop-new-thread-model",
+    "desktop-key-account", "desktop-opening-snapshot",
+    "desktop-automation", "automation-action",
     "temper-stream-deploy", "temper-stream-receipt",
     *_MANAGER,
     *_PLUGINS_UI,
@@ -258,7 +335,7 @@ _APP_ACTIONS = frozenset({
     *_RESEARCH_LITE,
     *_PORTALS_UI,
     *_NOTEBOOK,
-    "snapshot", "answer", "defer", "panels", "present", "detach", "manager", "stop", "submit", "submitted",
+    "snapshot", "answer", "defer", "panels", "pill", "present", "detach", "manager", "stop", "submit", "submitted",
     "preferences", "preference", "keys", "usage", "open", "decide", "show", "search", "results", "recall",
     *_SOURCE, *(("window-review",) if SOURCE_CONTEXT else ()),
 })
@@ -315,6 +392,15 @@ def _desktop_swarms(events):
             rows[uid] = {"id": uid, "name": f"Swarm #{event['seq']}", "group": "swarm",
                          "status": _member_word(state)}
     return list(rows.values())[-16:]
+
+
+def _read_workspace_grants(workspace):
+    from .. import notebook_grants
+
+    try:
+        return notebook_grants.list_grants(workspace)
+    except (OSError, ValueError):
+        return {"workspace": str(workspace), "workspace_name": "", "grants": []}
 
 
 # A side agent that runs nothing. Whether it wakes by itself is one word on both clients.
@@ -396,14 +482,14 @@ def _desktop_agents(client, owner, events, targets=None, delegation=None, progre
             panels.progress.observe(event)  # names the file a call works on
     # The owner snapshot is authoritative even if a turn began before the history window.
     panels.restore_snapshot(owner["profile"], owner["side_activity"], nodes=tuple(owner["nodes"]))
-    if delegation is not None:
-        if (status := panels.delegation_status()) is not None:
-            label, recovery = status
-            delegation["delegation_status"] = {"label": label, "recovery": recovery}
+    if delegation is not None and (status := panels.delegation_status()) is not None:
+        label, recovery = status
+        delegation["delegation_status"] = {"label": label, "recovery": recovery}
     activity_by_role = {}
     for fact in owner["side_activity"]:
         key = lifecycle.keys.get(fact["role"], fact["role"])
         activity_by_role.setdefault(key, fact)
+    faults = {} if progress is None else side_turn_faults(client, events, activity_by_role)
     rows = []
     nodes = {node["id"]: node for node in owner["nodes"]}
     for uid, agent in panels.agents.items():
@@ -418,14 +504,21 @@ def _desktop_agents(client, owner, events, targets=None, delegation=None, progre
         # The row says `Running` beside it.
         activity = activity.removeprefix("Running · ")
         fields = {} if progress is None else {"progress": progress_fields(agent, uid, progress)}
-        if fields and agent.failure:
-            fields["progress"].setdefault("check", agent.failure)
+        turn_id = (activity_by_role.get(uid) or {}).get("turn") or agent.last_turn
+        fault_info = faults.get(turn_id) if agent.group == "side" and turn_id else None
+        failure_text = (fault_info or {}).get("fault_label") or agent.failure
+        if fields:
+            if fault_info:
+                for fk, fv in fault_info.items():
+                    fields["progress"].setdefault(fk, fv)
+            if failure_text:
+                fields["progress"].setdefault("check", failure_text)
         rows.append({"id": uid, "name": agent.name[:100], "group": agent.group,
                      "parent": nodes.get(uid, {}).get("parent") or parents.get(uid, "core"),
                      "started": started, "elapsed_ms": agent.elapsed_ms,
                      "activity": (activity if agent.state == "Running" else agent.doing())[:160],
                      "status": agent.standing, "goal": agent.goal[:400],
-                     "result": (agent.failure or agent.result or agent.last_inference_summary)[:1200],
+                     "result": (failure_text or agent.result or agent.last_inference_summary)[:1200],
                      **fields})
     # An opening event may be older than the conversation window.
     for uid, node in nodes.items():
@@ -456,7 +549,75 @@ def _desktop_agents(client, owner, events, targets=None, delegation=None, progre
     remaining = 64 - len(sides)
     # The newest members are kept, and a member that waits for the owner is never the one left out.
     tasks.sort(key=lambda row: row["status"] == APPROVAL_NEEDED)
-    return sides[:64] if remaining <= 0 else sides + tasks[-remaining:]
+    result = sides[:64] if remaining <= 0 else sides + tasks[-remaining:]
+    from .desktop_subagents import enrich_subagent_rows
+
+    return enrich_subagent_rows(client, result)
+
+
+def _enforce_temporal_order(items: list[dict]) -> list[dict]:
+    """Enforce monotonic chronological ordering without crashing; logs and repairs out-of-order frames.
+
+    The rows stay the same objects: live views and result cards are put on the row of their call by identity.
+    """
+    log = logging.getLogger(__name__)
+    max_seq = max((row["seq"] for row in items if type(row.get("seq")) is int), default=0)
+    indexed = []
+    prev_in_seq: int | None = None
+    inversions = 0
+    for idx, row in enumerate(items):
+        is_live = bool(row.get("_live"))
+        if "_live" in row:  # the caller's row stays as it is
+            row = {name: value for name, value in row.items() if name != "_live"}
+        seq = row.get("seq")
+        if type(seq) is int:
+            if prev_in_seq is not None and seq < prev_in_seq:
+                inversions += 1
+            prev_in_seq = seq
+            key = (seq, 1 if is_live else 0, idx)
+        else:
+            key = (max_seq + 1, 2, idx)
+        indexed.append((key, row))
+    if inversions:
+        log.warning("Repaired %d temporal ordering inversion(s) across %d frame item(s)", inversions, len(items))
+    indexed.sort(key=lambda pair: pair[0])
+    ordered: list[dict] = []
+    seen_exact: set[tuple[int, str, str, str]] = set()
+    prev_seq: int | None = None
+    for _, row in indexed:
+        seq = row.get("seq")
+        if type(seq) is int:
+            dedup_key = (seq, str(row.get("recipient") or ""), str(row.get("role") or ""), str(row.get("text") or ""))
+            if dedup_key in seen_exact:
+                continue
+            seen_exact.add(dedup_key)
+            if prev_seq is not None and seq < prev_seq:
+                log.warning("Clamping residual out-of-order seq %d < %d during temporal repair", seq, prev_seq)
+                row["seq"] = prev_seq
+                seq = prev_seq
+            prev_seq = seq
+        ordered.append(row)
+    return ordered
+
+
+def _desktop_turn_end(kind, outcome, fault):
+    """Typed turn-end classification paired with `_desktop_turn_status` for Desktop rendering."""
+    if kind == "input.not_delivered":
+        return "not_sent"
+    if kind != "turn.finished":
+        return None
+    if outcome == "cancelled":
+        return "other"
+    if outcome == "failed":
+        if isinstance(fault, dict):
+            if fault.get("code") in {"signed_out", "usage_limit_exceeded"}:
+                return "other"
+            from ..policy_config import classify_policy_fault
+
+            if classify_policy_fault(fault) is not None:
+                return "not_sent"
+        return "failed"
+    return None
 
 
 def _desktop_turn_status(outcome, fault, plugin=None):
@@ -481,28 +642,105 @@ def _desktop_turn_status(outcome, fault, plugin=None):
     return str(outcome or "Finished").replace("_", " ").capitalize()
 
 
-def _desktop_live(local, cursor, active):
-    """Share one transient TUI stream for the lifetime of this owner pipe."""
+# Only the two explicit admission notices from step_transport. Arbitrary provider text
+# and token chunks never become an agent's display name or status.
+_SLOT_NOTICES = {
+    "Waiting for the local model…": "Waiting for local model",
+    "Waiting for an available provider slot…": "Waiting for provider slot",
+}
+
+
+_LOCAL_LOCK_GUARD = threading.Lock()
+
+
+def _local_lock(local) -> threading.RLock:
+    """Return a per-`local` reentrant lock, attaching one lazily even for SimpleNamespace doubles."""
+    lock = getattr(local, "_state_lock", None)
+    if lock is not None:
+        return lock
+    with _LOCAL_LOCK_GUARD:
+        lock = getattr(local, "_state_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            local._state_lock = lock
+        return lock
+
+
+def _ensure_approval_coordinator(local):
+    from ..structured_approvals import ApprovalCoordinator
+
+    with _local_lock(local):
+        coordinator = getattr(local, "approval_coordinator", None)
+        if coordinator is None:
+            coordinator = ApprovalCoordinator()
+            local.approval_coordinator = coordinator
+        return coordinator
+
+
+class _EarlierMessagesView(list):
+    """Per-request earlier messages list carrying its paired artifacts without mutating `local`."""
+
+    __slots__ = ("calls", "events", "has_earlier", "notes")
+
+    def __init__(
+        self,
+        messages: list[dict],
+        *,
+        events: tuple[dict, ...] = (),
+        calls: dict | None = None,
+        notes: set | None = None,
+        has_earlier: bool = False,
+    ) -> None:
+        super().__init__(messages)
+        self.events = events
+        self.calls = dict(calls) if calls else {}
+        self.notes = set(notes) if notes else set()
+        self.has_earlier = bool(has_earlier)
+
+
+def _desktop_live(local, cursor, active, journaled=()):
+    """Share one transient TUI stream for the lifetime of this owner pipe.
+
+    A stream that begins inside a turn opens with everything the turn wrote. JOURNALED has rows of their own already.
+    """
     from ..transcript_frames import LiveTranscript
     from ..wire import FrameType, WireRefusal, decode_frame
 
-    if not hasattr(local, "desktop_subscription"):
-        local.desktop_subscription = local.client.subscribe(after=cursor)
-        local.desktop_stream = LiveTranscript()
-    stream = local.desktop_stream
-    for raw in local.desktop_subscription.drain():
-        decoded = decode_frame(raw)
-        if isinstance(decoded, WireRefusal):
-            stream.reset()
-            continue
-        if decoded.type == FrameType.LIVE:
-            stream.observe(decoded.body["frame"], cursor)
-        elif decoded.type == FrameType.EVENT:
-            stream.commit(decoded.body["event"])
-        elif decoded.type in (FrameType.RESYNCING, FrameType.DISCONNECTED):
-            stream.reset()
-    return [{"recipient": active[turn], "role": "agent", "text": "".join(value.parts)[:8000]}
-            for (turn, _), value in stream.messages.items() if turn in active and value.parts][:4]
+    with _local_lock(local):
+        if getattr(local, "desktop_subscription", None) is None:
+            local.desktop_subscription = local.client.subscribe(after=cursor)
+            local.desktop_stream = LiveTranscript()
+            local.desktop_admission = {}
+        stream = local.desktop_stream
+        waits = {turn: label for turn, label in getattr(local, "desktop_admission", {}).items() if turn in active}
+        for raw in local.desktop_subscription.drain():
+            decoded = decode_frame(raw)
+            if isinstance(decoded, WireRefusal):
+                stream.reset()
+                waits.clear()
+                continue
+            if decoded.type == FrameType.LIVE:
+                frame = decoded.body["frame"]
+                stream.observe(frame, cursor)
+                if (turn := frame.get("turn")) in active:
+                    if frame["kind"] == "turn.progress" and (label := _SLOT_NOTICES.get(frame["label"])):
+                        waits[turn] = label
+                    else:
+                        waits.pop(turn, None)
+            elif decoded.type == FrameType.EVENT:
+                event = decoded.body["event"]
+                stream.commit(event)
+                if event["kind"] == "turn.finished":
+                    waits.pop(event.get("turn"), None)
+            elif decoded.type in (FrameType.RESYNCING, FrameType.DISCONNECTED):
+                stream.reset()
+                waits.clear()
+        local.desktop_admission = waits
+        for event in journaled:
+            if event["kind"] == "message.completed" and event.get("turn") in active and event["payload"].get("message_id"):
+                stream.commit(event)
+        return [{"recipient": active[turn], "role": "agent", "streaming": True, "text": "".join(value.parts)[:8000]}
+                for (turn, _), value in stream.messages.items() if turn in active and value.parts][:4]
 
 
 def _plugin_context(card) -> tuple[str, ...]:
@@ -523,40 +761,43 @@ def _plugin_context(card) -> tuple[str, ...]:
 
 def _closed_approvals(local) -> set[tuple[str, str]]:
     """Replaced cards the owner closed in this companion session; kept on LOCAL like the coordinator."""
-    if not hasattr(local, "approval_closed"):
-        local.approval_closed = set()
-    return local.approval_closed
+    with _local_lock(local):
+        if not hasattr(local, "approval_closed"):
+            local.approval_closed = set()
+        return local.approval_closed
 
 
 def _revoked_approvals(local, events=()) -> set[str]:
     """Effects whose plugin grant the owner revoked (`effect.invalidated {reason: grant_revoked}`), on LOCAL."""
-    if not hasattr(local, "approval_revoked"):
-        local.approval_revoked = set()
     from collections.abc import Mapping
 
-    for event in events:
-        if not isinstance(event, Mapping) or event.get("kind") != "effect.invalidated":
-            continue
-        payload = event.get("payload")
-        if (isinstance(payload, Mapping) and payload.get("reason") == "grant_revoked"
-                and isinstance(payload.get("effect"), str)):
-            local.approval_revoked.add(payload["effect"])
-    return local.approval_revoked
+    with _local_lock(local):
+        if not hasattr(local, "approval_revoked"):
+            local.approval_revoked = set()
+        for event in events:
+            if not isinstance(event, Mapping) or event.get("kind") != "effect.invalidated":
+                continue
+            payload = event.get("payload")
+            if (isinstance(payload, Mapping) and payload.get("reason") == "grant_revoked"
+                    and isinstance(payload.get("effect"), str)):
+                local.approval_revoked.add(payload["effect"])
+        return set(local.approval_revoked)
 
 
 def _superseded_approvals(local, events=()) -> set[str]:
     """Effects the runtime settled as replaced (`effect.superseded`), folded from EVENTS onto LOCAL."""
-    if not hasattr(local, "approval_superseded"):
-        local.approval_superseded = set()
     from collections.abc import Mapping
 
-    for event in events:
-        if not isinstance(event, Mapping) or event.get("kind") != "effect.superseded":
-            continue
-        payload = event.get("payload")
-        if isinstance(payload, Mapping) and isinstance(payload.get("effect"), str):
-            local.approval_superseded.add(payload["effect"])
-    return local.approval_superseded
+    with _local_lock(local):
+        if not hasattr(local, "approval_superseded"):
+            local.approval_superseded = set()
+        for event in events:
+            if not isinstance(event, Mapping) or event.get("kind") != "effect.superseded":
+                continue
+            payload = event.get("payload")
+            if isinstance(payload, Mapping) and isinstance(payload.get("effect"), str):
+                local.approval_superseded.add(payload["effect"])
+        return set(local.approval_superseded)
 
 
 _APPROVAL_REFUSED_WORDS = {"stale": "request changed", "superseded": "replaced by a newer request"}
@@ -593,6 +834,181 @@ def _revoked_read_row(data, context) -> str:
                                         "read" if name else "", name) if part) or "Revoked"
 
 
+def _effective_permissions(owner, local=None):
+    """Show the thread's permission mode or 'unavailable' for damaged grants."""
+    from ..standing_approvals import GrantRule, read_grants
+
+    if local is not None and getattr(local, "auto_allow", False):
+        return "auto_allow"
+    if local is not None and getattr(local, "pending_manual", False):
+        return "manual"
+    if local is not None and getattr(local, "pending_yolo", False):
+        return "yolo"
+    try:
+        if any(g.rule is GrantRule.ALL for g in read_grants(owner)):
+            return "auto_allow"
+    except (ValueError, KeyError, TypeError):
+        return "unavailable"
+    if (owner.get("profile") or {}).get("permissions") == "yolo":
+        return "yolo"
+    return "manual"
+
+
+def _permission_words(owner, local) -> str:
+    """The mode, and that it waits: until the turn ends, the runtime keeps the mode that the turn began with."""
+    waits = getattr(local, "pending_manual", False) or getattr(local, "pending_yolo", False)
+    return _effective_permissions(owner, local) + (" (after turn)" if waits else "")
+
+
+def _drain_auto_allow_approvals(local, client, owner) -> int:
+    """Auto-approve pending effects in beta Auto-allow testing mode and arm the runtime `ALL` grant."""
+    from ..approvals import ApprovalQueue, ApprovalScope, installing_with
+    from ..edition import BUILD_EDITION, Edition, auto_approve_available
+    from ..standing_approvals import is_auto_allow_protected
+    from ..structured_approvals import (
+        ApprovalAudience,
+        ApprovalChoice,
+        ApprovalDecision,
+        build_effect_preview,
+    )
+
+    raw_edition = getattr(client, "edition", None) or BUILD_EDITION
+    edition = raw_edition if isinstance(raw_edition, Edition) else Edition(raw_edition)
+    if not auto_approve_available(edition):
+        return 0
+    coordinator = _ensure_approval_coordinator(local)
+    queue = ApprovalQueue()
+    queue.closed = _closed_approvals(local)
+    queue.superseded = set(_superseded_approvals(local))
+    queue.revoked = set(_revoked_approvals(local))
+    queue.sync(client)
+    run_id = getattr(client, "run", None) or owner.get("run") or "local-owner"
+    audience = ApprovalAudience.OWNER if getattr(client, "viewer", None) is None else ApprovalAudience.VIEWER
+    installs = getattr(local, "pack_installs", None)
+    settled = 0
+    for qcard in list(queue.cards):
+        if is_auto_allow_protected(qcard):
+            continue
+        qpreview = build_effect_preview(qcard, run_id=run_id, edition=edition, audience=audience)
+        if qpreview.persons_own:
+            continue
+        if ApprovalChoice.GRANT_ALL.value in qpreview.allowed_choices:
+            choice = ApprovalChoice.GRANT_ALL.value
+            scope = ApprovalScope.ALL
+        elif ApprovalChoice.APPROVE.value in qpreview.allowed_choices:
+            choice = ApprovalChoice.APPROVE.value
+            scope = ApprovalScope.ONCE
+        else:
+            continue
+        pages = tuple(range(1, max(1, len(qpreview.diff_pages)) + 1))
+        adec = ApprovalDecision(
+            decision_kind=qpreview.decision_kind,
+            run_id=run_id,
+            effect_id=qcard.effect,
+            digest_sha256=qcard.digest,
+            choice=choice,
+            scope=scope,
+            audience=audience,
+            edition=edition,
+            client_id="desktop",
+            reviewed_pages=pages,
+        )
+        try:
+            with nullcontext() if installs is None else installing_with(installs.approve):
+                ev = coordinator.settle(client, qpreview, adec)
+            if ev.recorded:
+                settled += 1
+        except (RuntimeError, ValueError, TypeError, OSError, KeyError) as err:
+            logging.getLogger(__name__).debug("auto_allow settle skipped for %s: %s", qcard.effect, err)
+    return settled
+
+
+def _allow_in_batch(card, preview):
+    """Match the button count to the requests the owner can settle together."""
+    from ..standing_approvals import is_auto_allow_protected
+    from ..structured_approvals import ApprovalChoice
+
+    return (
+        not is_auto_allow_protected(card)
+        and not preview.persons_own
+        and preview.total_pages == 1
+        and ApprovalChoice.APPROVE.value in preview.allowed_choices
+    )
+
+
+def _desktop_batch(local, owner, args):
+    """Preflight the visible requests before the first write. Never enlarge a selection on refresh."""
+    from ..approvals import ApprovalQueue, ApprovalScope, installing_with
+    from ..edition import BUILD_EDITION, Edition
+    from ..structured_approvals import (
+        ApprovalAudience,
+        ApprovalChoice,
+        ApprovalDecision,
+        build_effect_preview,
+    )
+
+    if set(args) != {"epoch", "choice", "requests"} or args["choice"] not in ("approve", "deny"):
+        raise ValueError("invalid_decision_all_choice")
+    choice = args["choice"]
+    requests = args["requests"]
+    # The card displays its primary request and at most three queued previews.
+    if not isinstance(requests, list) or not 2 <= len(requests) <= 4:
+        raise ValueError("invalid_decision_selection")
+    seen: set[str] = set()
+    for item in requests:
+        if (not isinstance(item, dict) or set(item) != {"effect", "digest"}
+                or not all(isinstance(v, str) and v for v in item.values()) or item["effect"] in seen):
+            raise ValueError("invalid_decision_selection")
+        seen.add(item["effect"])
+
+    client = local.client
+    queue = ApprovalQueue()
+    queue.closed = _closed_approvals(local)
+    queue.superseded = set(_superseded_approvals(local))
+    queue.revoked = set(_revoked_approvals(local))
+    queue.sync(client)
+    run_id = getattr(client, "run", None) or owner.get("run") or "local-owner"
+    raw_edition = getattr(client, "edition", None) or BUILD_EDITION
+    edition = raw_edition if isinstance(raw_edition, Edition) else Edition(raw_edition)
+    audience = ApprovalAudience.OWNER if getattr(client, "viewer", None) is None else ApprovalAudience.VIEWER
+    cards = list(queue.cards)[:len(requests)]
+    changed = {"ok": False, "settled": 0, "status": "Requests changed · None answered"}
+    if [{"effect": item.effect, "digest": item.digest} for item in cards] != requests:
+        return changed
+    previews = []
+    for card in cards:
+        preview = build_effect_preview(card, run_id=run_id, edition=edition, audience=audience)
+        if choice not in preview.allowed_choices or (choice == ApprovalChoice.APPROVE.value and not _allow_in_batch(card, preview)):
+            return changed
+        previews.append(preview)
+
+    _ensure_approval_coordinator(local)
+    installs = getattr(local, "pack_installs", None)
+    settled = 0
+    for preview in previews:
+        decision = ApprovalDecision(
+            decision_kind=preview.decision_kind,
+            run_id=run_id,
+            effect_id=preview.effect_id,
+            digest_sha256=preview.digest_sha256,
+            choice=choice,
+            scope=ApprovalScope.ONCE,
+            audience=audience,
+            edition=edition,
+            client_id="desktop",
+            reviewed_pages=(1,),
+        )
+        with nullcontext() if installs is None else installing_with(installs.approve):
+            result = local.approval_coordinator.settle(client, preview, decision)
+        if not result.recorded:
+            break
+        settled += 1
+    verb = "Approved" if choice == ApprovalChoice.APPROVE.value else "Denied"
+    complete = settled == len(requests)
+    status = f"{verb} {settled} requests" if complete else f"{verb} {settled} of {len(requests)} requests"
+    return {"ok": complete, "settled": settled, "status": status}
+
+
 def _desktop_approval(client, owner, decision=None, coordinator=None, closed=None, superseded=None,
                       revoked=None, installs=None):
     """The focused approval card, or settle DECISION on it. INSTALLS takes the pack that it switches on.
@@ -600,15 +1016,16 @@ def _desktop_approval(client, owner, decision=None, coordinator=None, closed=Non
     SUPERSEDED and REVOKED hold the effects the runtime settled (`effect.superseded`,
     `effect.invalidated`); those cards close themselves and a decision on one is refused as changed.
     """
-    from ..approvals import ApprovalQueue, ApprovalScope, installing_with
+    from ..approvals import OUTSIDE_WRITE_LABEL, SECURITY_LABEL, ApprovalQueue, ApprovalScope, installing_with
     from ..edition import BUILD_EDITION, Edition
-    from ..standing_approvals import button_label
+    from ..standing_approvals import button_label, standing_note
     from ..structured_approvals import (
         ApprovalAudience,
         ApprovalChoice,
         ApprovalContractError,
         ApprovalCoordinator,
         ApprovalDecision,
+        DecisionKind,
         build_effect_preview,
     )
 
@@ -640,6 +1057,12 @@ def _desktop_approval(client, owner, decision=None, coordinator=None, closed=Non
         exists = None if card.source_action else card.before is not None
         label = effect_label(card.source_action, card.path, exists=exists, context=_plugin_context(card))
         wire = preview.to_desktop_dict() | label.to_wire() | review_facts(card, len(queue.cards) - 1)
+        read_whole = preview.with_reviewed_pages(range(1, preview.total_pages + 1))
+        wire["offers_all"] = ApprovalChoice.GRANT_ALL.value in read_whole.allowed_choices
+        if note := standing_note(card.standing):
+            wire["access_label"] = f"{wire['access_label']} · {note}"
+        if card.advice is not None:
+            wire["access_label"] = f"{wire['access_label']} · {card.advice.line}"
         if ApprovalChoice.GRANT_TOOL.value in preview.allowed_choices:
             wire["standing_label"] = button_label(card.source_tool)
         if card.fault is None and (read := card.read_label) is not None:
@@ -647,12 +1070,39 @@ def _desktop_approval(client, owner, decision=None, coordinator=None, closed=Non
             wire |= {"action_label": "", "target_label": read}
         if (automation := card.automation) is not None:
             wire |= {"action_label": automation.title, "target_label": automation.label}
+        if (security := card.security) is not None:
+            wire |= {"action_label": f"{SECURITY_LABEL} ·", "target_label": security.title}
+        if (outside := card.outside) is not None:
+            wire |= {"action_label": f"{OUTSIDE_WRITE_LABEL} ·", "target_label": outside.title}
         if card.asked_by:
             wire["action_label"] = " · ".join(filter(None, (card.asked_by, wire["action_label"])))
+        pending_queue = []
+        for qcard in queue.cards:
+            qpreview = preview if qcard is card else build_effect_preview(qcard, run_id=run_id, edition=edition, audience=audience)
+            qexists = None if qcard.source_action else qcard.before is not None
+            qlabel = effect_label(qcard.source_action, qcard.path, exists=qexists, context=_plugin_context(qcard))
+            qdict = qpreview.to_desktop_dict() | qlabel.to_wire()
+            qtitle = str(
+                qdict.get("action_summary")
+                or " ".join(p for p in (qdict.get("action_label"), qdict.get("target_label") or qdict.get("target_path")) if p)
+                or qcard.path
+                or qcard.effect
+            ).strip()
+            pending_queue.append({
+                "effect": qcard.effect,
+                "digest": qcard.digest,
+                "title": qtitle[:240],
+                "action_label": str(qdict.get("action_label") or ""),
+                "target_label": str(qdict.get("target_label") or qdict.get("target_path") or ""),
+                "asked_by": str(qcard.asked_by or "Core"),
+                "can_allow": _allow_in_batch(qcard, qpreview),
+            })
+        wire["pending_queue"] = pending_queue
+        wire["queue_count"] = len(pending_queue)
         return wire
 
     required_keys = {"epoch", "effect", "digest", "choice"}
-    optional_keys = {"reviewed_pages", "scope", "client_id"}
+    optional_keys = {"reviewed_pages", "reviewed_charge", "scope", "client_id"}
     if not isinstance(decision, dict) or not required_keys.issubset(decision) or not set(decision).issubset(
         required_keys | optional_keys
     ):
@@ -670,6 +1120,13 @@ def _desktop_approval(client, owner, decision=None, coordinator=None, closed=Non
         raise ApprovalContractError("approval_invalid_decision", "a settled request closes itself")
 
     preview = build_effect_preview(card, run_id=run_id, edition=edition, audience=audience)
+    # Old quick-allow messages also claim page one. Only the review sheet returns the displayed charge.
+    if (
+        preview.decision_kind is DecisionKind.PAID_PROPOSAL
+        and choice == ApprovalChoice.APPROVE.value
+        and (not preview.spend_cap or decision.get("reviewed_charge") != preview.spend_cap)
+    ):
+        raise ApprovalContractError("approval_preview_incomplete", "review the current charge")
     raw_scope = decision.get("scope")
     if raw_scope is None:
         if choice == ApprovalChoice.GRANT_TOOL.value:
@@ -683,6 +1140,7 @@ def _desktop_approval(client, owner, decision=None, coordinator=None, closed=Non
             scope = ApprovalScope(raw_scope)
         except ValueError as error:
             raise ApprovalContractError("approval_invalid_decision", f"unknown scope: {raw_scope!r}") from error
+
 
     raw_reviewed = decision.get("reviewed_pages", ())
     if not isinstance(raw_reviewed, (list, tuple)) or not all(type(p) is int and p >= 1 for p in raw_reviewed):
@@ -817,7 +1275,7 @@ def _desktop_steering(events, active, reservations, saved):
 
     terminal = {
         OwnerSteerStatus.DELIVERED, OwnerSteerStatus.NOT_DELIVERED,
-        OwnerSteerStatus.WITHDRAWN, OwnerSteerStatus.UNKNOWN,
+        OwnerSteerStatus.REJECTED, OwnerSteerStatus.WITHDRAWN, OwnerSteerStatus.UNKNOWN,
     }
     records = {}
     stopping = set()
@@ -904,8 +1362,16 @@ def _direct_quiet(events, data):
     return False
 
 
-def _desktop_model_settings(targets):
-    """Project effective settings from the owner snapshot without querying providers."""
+def _answering_models(events, active):
+    """The model of each open turn. It stays for the whole turn, whatever is chosen meanwhile."""
+    return {active[event["turn"]]: event["payload"]["model"] for event in events
+            if event["kind"] == "turn.reserved" and event.get("turn") in active and event["payload"].get("model")}
+
+
+def _desktop_model_settings(targets, answering=None):
+    """Project effective settings from the owner snapshot without querying providers.
+
+    `answering` is the model of the open turn, where another one is chosen for the next."""
     from ..subscriptions import tier_label
 
     result = {}
@@ -920,6 +1386,8 @@ def _desktop_model_settings(targets):
         }
         if target.get("effort"):
             result[role]["effective_effort"] = target["effort"]
+        if (now := (answering or {}).get(role)) and now != target["model"]:
+            result[role]["answering"] = now
     return result
 
 
@@ -935,7 +1403,7 @@ def _picker_result(function, *args):
 def _verified_target(target):
     from .. import subscriptions
     provider, model = target.get("provider"), target.get("model")
-    if not model or provider not in subscriptions.BINDINGS.values():
+    if not model or provider not in subscriptions.ROUTE_BINDINGS.values():
         return False
     if model not in target.get("supported_model_ids", [provider]):
         return False
@@ -960,18 +1428,22 @@ def _agent_options(local, owner, targets, action, args):
         raise ValueError("desktop_settings_changed")
     choices, catalogs, reasons = [], {}, []
     tiers, providers = [], []
-    labels = {"chatgpt-subscription": "ChatGPT", subscriptions.INKLING: "Synth"}
     for provider, ids in targets["core"].get("supported_by_provider", {}).items():
         try:
-            if provider == "chatgpt-subscription" and subscriptions.codex().state != "Connected":
-                reasons.append("ChatGPT sign-in required")
+            if (found := by_provider(provider)) not in (None, SYNTH) and not subscriptions.signed_in(found.key):
+                reasons.append(f"{found.label} sign-in required")
+                continue
+            if provider == "reflection-subscription" and not subscriptions.reflection_signed_in():
+                reasons.append("Reflection API key not configured")
+                continue
+            if provider == "on-device" and not subscriptions.on_device_on():
                 continue
             kept = model_refresh.kept_models(client, provider)
             models = {name: row for name, row in kept.items() if name in ids and row["selectable"]}
             if models:
                 catalogs[provider] = models
             else:
-                reasons.append(f"{labels.get(provider, provider)} · No eligible models")
+                reasons.append(f"{format_provider_label(provider)} · No eligible models")
         except ValueError as error:
             reasons.append(str(error))
     for role, selected in targets.items():
@@ -995,14 +1467,14 @@ def _agent_options(local, owner, targets, action, args):
                               "active": subscriptions.tier_label(selected["service_tier"], details) == name})
         for provider, models in catalogs.items():
             if role == "side":
-                key = next((k for k, v in subscriptions.BINDINGS.items() if v == provider), None)
+                key = next((k for k, v in subscriptions.ROUTE_BINDINGS.items() if v == provider), None)
                 if key:
                     token = digest(canonical(["provider", role, provider]))
                     if apply and args["value"] == token:
                         status = subscriptions.assign(client, f"set {key} side", owner["profile"],
                                                       owner["profile_revision"])
                         return {"status": status}
-                    providers.append({"role": role, "title": labels[provider], "value": token,
+                    providers.append({"role": role, "title": format_provider_label(provider), "value": token,
                                       "active": provider == current_provider})
                 if current_provider != provider:
                     continue
@@ -1018,7 +1490,7 @@ def _agent_options(local, owner, targets, action, args):
                     active = (selected["provider"] == provider and selected["model"] == model
                               and (selected.get("effort") or details.get("default")) == effort)
                     choices.append({"role": role, "model": details.get("label", model),
-                                    "provider": labels.get(provider, provider),
+                                    "provider": format_provider_label(provider),
                                     "effort": (effort or "standard").title(), "value": token,
                                     "active": active})
     if apply:
@@ -1027,41 +1499,145 @@ def _agent_options(local, owner, targets, action, args):
             "roles": [role for role in targets if role != "core"], "unavailable": reasons}
 
 
+def _standing_rows(owner):
+    """The approvals that stand for later requests of one tool, as the message bar and its menu show them."""
+    from ..standing_approvals import GrantRule, grant_line, read_grants
+
+    return [{"seq": grant.seq, "tool": grant.tool, "line": grant_line(grant)}
+            for grant in read_grants(owner) if grant.rule is GrantRule.TOOL]
+
+
 def _desktop_picker(local, owner, target, action, args):
     """Use the terminal's owner-only Core pickers. Keep side bindings independent."""
-    from .. import model_picker, permission_mode, slash, subscriptions
-    from . import picker_bridge
-    from .storage import canonical, digest
+    from .. import model_picker, model_refresh, permission_mode, slash, standing_approvals, subscriptions
+    from ..core_accounts import signed_out_providers
+    from . import approvals_off, picker_bridge
 
     client = local.client
     picker_bridge.validate_picker_args(action, args)
     field = args["field"]
     apply = action == "desktop-setting"
-    revision = digest(canonical([client.run, args["epoch"], owner["profile_revision"], target]))
+    revision = picker_bridge.settings_revision(client.run, args["epoch"], owner, target)
     value = args.get("value")
     if apply and revision != args["revision"]:
         raise ValueError("desktop_settings_changed")
-    if apply and field in ("permissions", "provider") and not isinstance(value, str):
+    if apply and field in ("permissions", "standing", "provider") and not isinstance(value, str):
         raise ValueError("desktop_settings_changed")
+    if field == "standing":
+        if not apply or not value.isdecimal():
+            raise ValueError("invalid_arguments")
+        return {"status": standing_approvals.stop_one(client.send, int(value))}
     if field == "permissions":
+        from ..edition import auto_approve_available
+
         modes = permission_mode.available(client.edition)
+        perm_options = {mode.value: mode.label for mode in modes}
+        if auto_approve_available(client.edition):
+            perm_options["auto_allow"] = "Auto-allow · Auto-approve all requests (testing)"
         if not apply:
-            return {"revision": revision, "current": permission_mode.current(owner["profile"]).value,
-                    "permissions": {mode.value: mode.label for mode in modes}}
-        if value not in {mode.value for mode in modes}:
+            current = (
+                "auto_allow" if getattr(local, "auto_allow", False) else
+                "manual" if getattr(local, "pending_manual", False) else
+                "yolo" if getattr(local, "pending_yolo", False) else
+                approvals_off.mode(owner).value
+            )
+            return {"revision": revision, "current": current,
+                    "permissions": perm_options, "standing": _standing_rows(owner)}
+        if value not in perm_options:
             raise ValueError("permission_mode_unavailable")
-        status = slash.permissions(client, owner["profile"], owner["profile_revision"], value)
-        return {"status": status}
+        if value == "auto_allow":
+            local.auto_allow = True
+            local.pending_manual = False
+            try:
+                slash.permissions(client, owner["profile"], owner["profile_revision"], "yolo")
+                local.pending_yolo = False
+            except (RuntimeError, ValueError, OSError) as err:
+                if "profile_boundary_busy" in str(err):
+                    local.pending_yolo = True
+                else:
+                    logging.getLogger(__name__).debug("auto_allow yolo profile update skipped: %s", err)
+            _drain_auto_allow_approvals(local, client, owner)
+            return {"status": "Permissions · Auto-allow"}
+        was_auto = getattr(local, "auto_allow", False)
+        local.auto_allow = False
+        if was_auto:
+            from ..standing_approvals import stop as stop_grants
+
+            try:
+                stop_grants(client.send, None)
+            except (RuntimeError, ValueError, OSError) as err:
+                raise ValueError("standing_grants_not_cleared") from err
+        if value == permission_mode.PermissionMode.MANUAL.value:
+            local.pending_yolo = False
+            try:
+                status = approvals_off.ask_again(client, owner)
+                local.pending_manual = False
+                return {"status": status}
+            except Exception as err:
+                if "profile_boundary_busy" in str(err):
+                    local.pending_manual = True
+                    local.pending_yolo = False
+                    return {"status": "Permissions · Manual (after turn)"}
+                raise
+        local.pending_manual = False
+        try:
+            status = slash.permissions(client, owner["profile"], owner["profile_revision"], value)
+            if value == "yolo":
+                local.pending_yolo = False
+            return {"status": status}
+        except Exception as err:
+            if value == "yolo" and "profile_boundary_busy" in str(err):
+                local.pending_yolo = True
+                local.pending_manual = False
+                return {"status": "Permissions · YOLO (after turn)"}
+            raise
     if not target or target.get("role") != "core" or not target.get("model"):
         raise ValueError("desktop_model_unavailable")
-    provider = next((key for key, name in subscriptions.BINDINGS.items() if name == target.get("provider")), None)
+    if apply and owner["profile"].get("core") != target.get("provider"):
+        raise ValueError("desktop_settings_changed")
+    provider = next((key for key, name in subscriptions.ROUTE_BINDINGS.items() if name == target.get("provider")), None)
     if field == "provider":
-        if not apply or not provider or value not in subscriptions.BINDINGS:
+        if not apply or not provider or value not in subscriptions.ROUTE_BINDINGS:
             raise ValueError("provider_unavailable")
-        if value == "codex" and subscriptions.codex().state != "Connected":
-            raise ValueError("chatgpt_sign_in_required")
-        status = subscriptions.assign(client, f"set {value} {subscriptions.core_scope(owner['profile'], value)}", owner["profile"], owner["profile_revision"])
-        return {"status": status}
+        dest_provider = subscriptions.ROUTE_BINDINGS[value]
+        if not owner.get("profile_revision"):
+            raise ValueError("No active profile")
+        supported = target.get("supported_by_provider")
+        if isinstance(supported, Mapping) and dest_provider not in supported:
+            raise ValueError("provider_unavailable")
+        subscriptions.require_signed_in(dest_provider)
+        if value != provider:
+            dest_rows = model_refresh.kept_models(client, dest_provider)
+            if not any(isinstance(row, Mapping) and row.get("selectable", True) for row in dest_rows.values()):
+                dest_rows = model_refresh.selectable_models(client, dest_provider)
+            allowed_ids = supported.get(dest_provider) if isinstance(supported, Mapping) else None
+            selectable_ids = [
+                model_id
+                for model_id, row in dest_rows.items()
+                if isinstance(row, Mapping)
+                and row.get("selectable", True)
+                and (not allowed_ids or model_id in allowed_ids)
+            ]
+            if not selectable_ids:
+                raise ValueError("model_unavailable")
+            compacted = slash.compact_before_model_switch(client)
+            subscriptions.require_signed_in(dest_provider)
+        else:
+            compacted = None
+        status = subscriptions.assign(
+            client,
+            f"set {value} {subscriptions.core_scope(owner['profile'], value)}",
+            owner["profile"],
+            owner["profile_revision"],
+        )
+        return {"status": f"{status} · Compacted" if compacted else status, "compacted": compacted is not None}
+    if apply and field in ("speed", "effort"):
+        if (args.get("provider_id", target["provider"]) != target["provider"]
+                or args.get("model_id", target["model"]) != target["model"]):
+            raise ValueError("desktop_settings_changed")
+        subscriptions.require_signed_in(target["provider"])
+    if apply and field == "model" and args.get("provider_id", target["provider"]) == target["provider"]:
+        subscriptions.require_signed_in(target["provider"])
     if field == "speed":
         picker = model_picker.ServiceTierPicker(client, _picker_result, "", local.workspace)
     else:
@@ -1083,15 +1659,302 @@ def _desktop_picker(local, owner, target, action, args):
             raise ValueError("desktop_setting_unconfirmed")
         return {"status": receipt["outcome"]}
     if not apply:
-        connected = bool(provider and subscriptions.codex().state == "Connected")
+        signed_out = signed_out_providers()
         return picker_bridge.build_picker_snapshot(
             local, owner, target, revision, picker.details, picker.models,
             provider_key=provider,
-            chatgpt_connected=connected,
+            signed_out=signed_out,
             role=args.get("role", "core"),
-            others=picker_bridge.other_providers(client, target, chatgpt_connected=connected, synth_connected=subscriptions.synth_signed_in()),
+            others=picker_bridge.other_providers(client, target, signed_out, picker_bridge.offered_models),
         )
     return picker_bridge.apply_picker_mutation(local, owner, target, picker, args)
+
+
+def _desktop_slash(local, owner, targets, args):
+    """Execute one desktop composer slash command against the live run."""
+    from .. import account_models, subscriptions
+
+    name = str(args.get("name") or "").strip().lower()
+    rest = str(args.get("rest") or "").strip()
+    client = local.client
+    core_target = targets.get("core") or {}
+    core_provider = core_target.get("provider") or (owner.get("profile") or {}).get("core") or subscriptions.INKLING
+    core_model = core_target.get("model") or ""
+    core_effort = core_target.get("effort") or ""
+
+    if name in {"plan", "goal"}:
+        current = run_plan.command(client, name, rest)
+        plan = current["plan"]
+        return {"status": run_plan.summary(plan) if plan else "No current plan", "run_plan": current}
+
+    if name in {"yolo", "manual", "auto_allow", "auto-allow", "autoallow", "permissions"}:
+        from . import picker_bridge
+
+        raw_val = name if name != "permissions" else rest
+        val = raw_val.strip().lower().replace("-", "_")
+        if val == "autoallow":
+            val = "auto_allow"
+        if val not in {"yolo", "manual", "auto_allow"}:
+            return {"status": f"Permissions · {_permission_words(owner, local)}"}
+        epoch = owner.get("epoch", 0)
+        revision = picker_bridge.settings_revision(client.run, epoch, owner, core_target)
+        return _desktop_picker(
+            local, owner, core_target, "desktop-setting",
+            {"field": "permissions", "value": val, "epoch": epoch, "revision": revision},
+        )
+
+    if name in {"effort", "model"} and rest and owner["profile"].get("core") != core_provider:
+        raise ValueError("desktop_settings_changed")
+
+    if name == "effort":
+        from ..effort_state import EffortState
+        val = rest.lower()
+        if val == "cancel":
+            current_eff = core_target.get("effort")
+            if not current_eff or core_target.get("pending_effort") is None:
+                raise ValueError("no_pending_effort")
+            account_models.checked_offer(client, core_provider, core_model, current_eff)
+            client.send("set_model", role="core", provider=core_provider, model=core_model or None, effort=current_eff)
+            return {"status": "Pending effort canceled", "apply_timing": "immediate"}
+        valid_efforts = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+        if val not in valid_efforts:
+            raise ValueError("effort must be one of: none, minimal, low, medium, high, xhigh, max")
+        account_models.checked_offer(client, core_provider, core_model, val)
+        receipt = client.send("set_model", role="core", provider=core_provider, model=core_model or None, effort=val)
+        state = EffortState.of(receipt) if isinstance(receipt, dict) else None
+        word = _effort_word(val)
+        if state and state.pending is not None:
+            when = "next compaction" if state.pending.applies.value == "after_compaction" else "next turn"
+            return {"status": f"Queued · Effort → {word} ({when})", "apply_timing": state.pending.applies.value}
+        return {"status": f"Effort · {word}", "apply_timing": "immediate"}
+
+    if name == "model":
+        if not rest:
+            return {"status": f"{core_model or core_provider} ({core_effort or 'default'})"}
+        parts = rest.split()
+        if len(parts) > 2:
+            raise ValueError("invalid_arguments")
+        chosen_provider, chosen_model = account_models.slash_model(client, parts[0])
+        effort = parts[1].lower() if len(parts) == 2 else None
+        row = account_models.checked_offer(client, chosen_provider, chosen_model, effort)
+        if effort is None:
+            if chosen_provider == core_provider and core_effort in row.get("efforts", ()):
+                effort = core_effort
+            else:
+                effort = row.get("default")
+                account_models.validate_choice(row, effort)
+        if chosen_provider != core_provider and not owner.get("profile_revision"):
+            raise ValueError("No active profile")
+        from .. import slash as _slash
+
+        compacted = (
+            _slash.compact_before_model_switch(client)
+            if (chosen_provider, chosen_model) != (core_provider, core_model)
+            else None
+        )
+        if chosen_provider != core_provider:
+            profile = dict(owner["profile"])
+            profile["core"] = chosen_provider
+            subscriptions.require_signed_in(chosen_provider)
+            activation = client.send("configure", profile=profile, expected_revision=owner["profile_revision"])
+            if not activation or activation.get("active") is not True:
+                raise ValueError("Provider profile was not activated")
+        client.send("set_model", role="core", provider=chosen_provider, model=chosen_model, effort=effort)
+        return {"status": f"Model · {chosen_model}" + (" · Compacted" if compacted else ""), "compacted": compacted is not None}
+
+    if name == "login" and rest in ("local", "local off"):
+        return {"status": subscriptions.synth_login(rest)}
+
+    if name == "compact":
+        from uuid import uuid4
+
+        from .. import slash as _slash
+
+        note = _slash.compact(client, f"compact-{uuid4().hex[:12]}")
+        return {"status": note}
+
+    if name == "status":
+        perms = _permission_words(owner, local).capitalize()
+        open_subs = sum(1 for n in owner.get("nodes", ()) if n.get("class") == "subagent" and n.get("state") == "open")
+        parts = [core_model or core_provider, core_effort.capitalize() if core_effort else "", perms]
+        if open_subs:
+            parts.append(f"{open_subs} open subagents")
+        return {"status": " · ".join(p for p in parts if p)}
+
+    if name == "grant":
+        from .. import notebook_grants
+
+        if not rest:
+            raise ValueError("Usage: /grant [--write] <path> (or /grant rw|ro|remove <alias>)")
+        parts = rest.split(None, 1)
+        head_tok = parts[0].lower()
+        if head_tok in {"remove", "revoke", "rm"} and len(parts) == 2:
+            res = notebook_grants.revoke_grant(local.workspace, parts[1].strip())
+            return {"status": res["status"], "workspace_grants": notebook_grants.list_grants(local.workspace)}
+        if head_tok in {"rw", "write", "--write", "--rw"} and len(parts) == 2:
+            target = parts[1].strip()
+            existing = {g["alias"]: g for g in notebook_grants.list_grants(local.workspace)["grants"]}
+            if target in existing and not target.startswith(("/", "~", ".")):
+                res = notebook_grants.set_grant_mode(local.workspace, target, writable=True)
+            else:
+                res = notebook_grants.grant_folder(local.workspace, target, writable=True)
+            return {"status": res["status"], "grant": res, "workspace_grants": notebook_grants.list_grants(local.workspace)}
+        if head_tok in {"ro", "readonly", "--ro"} and len(parts) == 2:
+            target = parts[1].strip()
+            existing = {g["alias"]: g for g in notebook_grants.list_grants(local.workspace)["grants"]}
+            if target in existing and not target.startswith(("/", "~", ".")):
+                res = notebook_grants.set_grant_mode(local.workspace, target, writable=False)
+            else:
+                res = notebook_grants.grant_folder(local.workspace, target, writable=False)
+            return {"status": res["status"], "grant": res, "workspace_grants": notebook_grants.list_grants(local.workspace)}
+        res = notebook_grants.grant_folder(local.workspace, rest, writable=False)
+        return {"status": res["status"], "grant": res, "workspace_grants": notebook_grants.list_grants(local.workspace)}
+
+    if name == "grants":
+        from .. import notebook_grants
+
+        payload = notebook_grants.list_grants(local.workspace)
+        grants = payload["grants"]
+        if not grants:
+            return {"status": "No granted folders", "workspace_grants": payload}
+        names = ", ".join(f"{g['alias']} ({g['mode'].upper()})" for g in grants[:5])
+        extra = f" +{len(grants) - 5}" if len(grants) > 5 else ""
+        return {"status": f"Granted: {names}{extra}", "grants": grants, "workspace_grants": payload}
+
+    if name in {"subagent", "subagents"}:
+        from uuid import uuid4
+
+        from ..live_turns import submit_core_turn
+        from .desktop_subagents import handle_subagent_slash
+
+        return handle_subagent_slash(
+            client,
+            owner,
+            rest,
+            submit_core_fn=lambda text: submit_core_turn(client, text, uuid4().hex),
+            active_agents=_desktop_agents(client, owner, []),
+        )
+
+    if name in {"swarm", "temper", "jesterky"}:
+        if not SWARMS_OFFERED:
+            raise ValueError("swarms_not_offered")
+        from pathlib import Path
+
+        from ..jesterky_swarms import cancel_swarm, discover_harnesses, launch_swarm, list_swarms
+        from .desktop_watch import parse_swarm_slash
+
+        state_dir = Path(client.state) if getattr(client, "state", None) else None
+        parsed = parse_swarm_slash(name, rest)
+        action_kind = parsed["action"]
+        if action_kind == "status":
+            harnesses = discover_harnesses().get("harnesses", {})
+            ready = [k for k, info in harnesses.items() if info.get("available") and k != "command"]
+            runs = list_swarms(workspace=local.workspace, run=client.run)
+            active_n = sum(1 for r in runs if r.get("state") == "running")
+            summary = f"{len(runs)} swarms ({active_n} running) · harnesses: {', '.join(ready) or 'none'}"
+            return {"ok": True, "status": summary, "swarms": runs[:10], "harnesses": ready}
+
+        if action_kind == "cancel":
+            res = cancel_swarm(parsed["swarm_id"])
+            return {"ok": True, "status": f"Cancelled {res['swarm_id']}", "swarm": res}
+
+        if action_kind == "refuse":
+            return parsed["response"]
+
+        kind, harness, model_arg, goal = parsed["kind"], parsed["harness"], parsed["model"], parsed["goal"]
+        snap = launch_swarm(
+            goal,
+            kind=kind,
+            template="proof_quorum" if kind == "temper" else "parallel_map",
+            harness=harness,
+            model=model_arg,
+            workspace=local.workspace,
+            run=client.run,
+            state_dir=state_dir,
+            background=True,
+        )
+        swarm_name = {"temper": "Temper", "jesterky": "Jesterky"}.get(kind, "Agent")
+        return {
+            "ok": True,
+            "status": f"Launched {swarm_name} swarm {snap['swarm_id']} ({harness}{f':{model_arg}' if model_arg else ''})",
+            "swarm": snap,
+        }
+
+    if name == "context":
+        from .. import context_panel, session_status
+
+        core_label = core_model or core_provider
+        model = context_panel.gather(client.run, owner, local.workspace, core_label, state=getattr(client, "state", None))
+        fill = session_status.fill_of(owner, core_label)
+        fill_part = f"{fill.percent}%" if fill is not None else "n/a"
+        sources_n = len(getattr(model, "sources", ()) or ())
+        return {
+            "status": f"Context · {fill_part} fill · {sources_n} sources",
+            "context_json": context_panel.to_json(model),
+        }
+
+    if name == "skills":
+        skills = owner.get("skills") or []
+        names = [str(s.get("name") or s.get("id") or s) if isinstance(s, dict) else str(s) for s in skills]
+        if not names:
+            return {"status": "Skills · None loaded", "skills": []}
+        shown = ", ".join(names[:5])
+        extra = f" +{len(names) - 5}" if len(names) > 5 else ""
+        return {"status": f"Skills ({len(names)}): {shown}{extra}", "skills": names}
+
+    if name == "mcp":
+        from ..edition import Feature, require_feature
+
+        require_feature(Feature.MCP)
+        from .. import terminal_mcp
+
+        grants = terminal_mcp.WorkspaceGrants(local.workspace)
+        host = terminal_mcp.ModuleHost()
+        if not rest:
+            rows = terminal_mcp.rows(host, grants)
+            if not rows:
+                return {"status": "MCP · No servers configured", "servers": []}
+            summary = ", ".join(f"{r.id} ({r.auth} · {terminal_mcp.server_access(r)})" for r in rows[:4])
+            extra = f" +{len(rows) - 4}" if len(rows) > 4 else ""
+            detail = "\n".join(terminal_mcp.server_line(row) for row in rows[:4])
+            return {"status": f"MCP · {summary}{extra}", "detail": detail}
+        parts = rest.split()
+        if len(parts) != 2:
+            raise ValueError("Usage: /mcp [login|tools|enable|disable|logout ID]")
+        _is_overlay, text = terminal_mcp.run(parts[0], parts[1], host, grants)
+        first_line = text.splitlines()[0] if text else f"MCP · {parts[0]} {parts[1]}"
+        return {"status": first_line, "detail": text}
+
+    if name == "throttle":
+        from pathlib import Path
+
+        from ..bandwidth_governor import handle_throttle_command
+
+        state_dir = Path(client.state) if getattr(client, "state", None) else Path(local.workspace) / ".synth-code"
+        return handle_throttle_command(rest, state_dir=state_dir).to_dict()
+
+    if name == "thread":
+        from pathlib import Path
+
+        from ..thread_links import handle_thread_command
+
+        state_dir = Path(client.state) if getattr(client, "state", None) else Path(local.workspace) / ".synth-code"
+        runs = [{"run": r} for r in (owner.get("runs") or ())]
+        result = handle_thread_command(
+            rest,
+            state_dir=state_dir,
+            current_run=client.run,
+            workspace=Path(local.workspace),
+            known_runs=runs,
+            is_viewer=client.viewer is not None,
+        )
+        first_line = str(result.get("text") or "Thread links").splitlines()[0]
+        return {"status": first_line, "detail": result.get("text", ""), **result}
+
+    if name == "help":
+        return {"status": "Commands: /goal /plan /model /effort /yolo /auto-allow /manual /throttle /thread /context /skills /mcp /copy /grant /grants /security /off-limits /box /leak /auto-approve /inspector /cancel /steer /subagents /manager /status /new /compact"}
+
+    raise ValueError(f"Unknown slash command: /{name}")
 
 
 def _desktop_roster_events(local, epoch, owner, events):
@@ -1105,7 +1968,11 @@ def _desktop_roster_events(local, epoch, owner, events):
         return events
     key = (local.client.run, epoch)
     first, last = events[0]["seq"], events[-1]["seq"]
-    previous, cursor, facts = getattr(local, "desktop_roster", (None, 0, ()))
+    with _local_lock(local):
+        previous, cursor, facts = getattr(local, "desktop_roster", (None, 0, ()))
+        facts = tuple(facts)
+        capacity_key, cached_capacity = getattr(local, "desktop_delegation_facts", (None, {}))
+        cached_capacity = dict(cached_capacity)
     if previous != key or cursor < first - 1 or cursor > last:
         cursor, facts = 0, ()
     roles = {node["id"] for node in owner["nodes"] if node["class"] == "subagent"}
@@ -1114,9 +1981,8 @@ def _desktop_roster_events(local, epoch, owner, events):
     if profile.get("side"):
         sides.update(("side", "advisor"))
     kept = deque(maxlen=512)
-    capacity_key, capacity = getattr(local, "desktop_delegation_facts", (None, {}))
     capacity = (
-        {scope: event for scope, event in capacity.items() if event["seq"] <= last} if capacity_key == key else {}
+        {scope: event for scope, event in cached_capacity.items() if event["seq"] <= last} if capacity_key == key else {}
     )
 
     def retain(event):
@@ -1174,8 +2040,9 @@ def _desktop_roster_events(local, epoch, owner, events):
     for event in events:
         if event["seq"] > cursor:
             retain(event)
-    local.desktop_roster = (key, last, kept)
-    local.desktop_delegation_facts = (key, capacity)
+    with _local_lock(local):
+        local.desktop_roster = (key, last, tuple(kept))
+        local.desktop_delegation_facts = (key, dict(capacity))
     prefix = sorted(
         [event for event in (*kept, *capacity.values()) if event["seq"] < first],
         key=lambda event: event["seq"],
@@ -1193,13 +2060,14 @@ def _last_replies(agents, items):
 
 def _desktop_opening(local, epoch, events, recipients=SHIPPED_RECIPIENTS):
     """Keep the thread identity independent of the sliding chat and tool history."""
-    from ..history_wire import shown_input
+    from .opening import OPENING_KIND, opening_text, opens
 
     if not events:
         return None
     first = events[0]["seq"]
     key = (local.client.run, epoch)
-    cached = getattr(local, "desktop_opening", None)
+    with _local_lock(local):
+        cached = getattr(local, "desktop_opening", None)
     if cached and cached[0] == key and cached[1]["seq"] <= events[-1]["seq"]:
         return cached[1]
 
@@ -1214,12 +2082,17 @@ def _desktop_opening(local, epoch, events, recipients=SHIPPED_RECIPIENTS):
             if event["seq"] > events[-1]["seq"]:
                 return None
             data = event["payload"]
-            if (event["kind"] == "input.received" and data.get("from") == "owner"
-                    and data.get("target") in recipients):
+            if title := desktop_branch.opening(event["kind"], data):
+                opening = {"seq": event["seq"], "recipient": "core", "text": title}
+                with _local_lock(local):
+                    local.desktop_opening = (key, opening)
+                return opening
+            if event["kind"] == OPENING_KIND and opens(data, recipients):
                 projected = (event.get("history_change") or {}).get("upsert") or data
                 opening = {"seq": event["seq"], "recipient": data["target"],
-                           "text": shown_input({**data, **projected})[:256]}
-                local.desktop_opening = (key, opening)
+                           "text": opening_text({**data, **projected})}
+                with _local_lock(local):
+                    local.desktop_opening = (key, opening)
                 return opening
         after = page[-1]["seq"]
         if after >= events[-1]["seq"]:
@@ -1256,11 +2129,208 @@ def _desktop_handoffs(event, recipients=SHIPPED_RECIPIENTS):
                "text": said[:8000] + ("…" if len(said) > 8000 else "")}
 
 
+def _effort_word(value) -> str:
+    s = str(value or "").strip().lower()
+    if s == "xhigh":
+        return "XHigh"
+    return s.capitalize() if s else ""
+
+
+def _checkpoint_message_seqs(events) -> set[int]:
+    """Identify internal compaction checkpoint `message.completed` events that must not leak into chat."""
+    # Today the runtime maps older checkpoint messages by receipt. Detached
+    # journals can predate that mapping. A heading, length or another turn's
+    # checkpoint must never hide a regular answer.
+    suppressed: set[int] = set()
+    writing: set[str | None] = set()
+    for event in events:
+        kind, turn, data = event["kind"], event.get("turn"), event["payload"]
+        if kind == "step.checkpoint_requested":
+            writing.add(turn)
+        elif kind in ("step.checkpoint_applied", "step.closed", "turn.finished"):
+            writing.discard(turn)
+        elif (kind == "message.completed" and turn in writing
+              and _desktop_role(data.get("role") or event.get("actor")) == "core"):
+            suppressed.add(event["seq"])
+    return suppressed
+
+
+def _read_active_turn_steps(client, active_turn: str, before: int, limit: int = 120):
+    """Recover recent Core steps just before the live desktop window."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    from ..limits import LIMITS
+
+    state = getattr(client, "state", None)
+    if state is None or getattr(client, "viewer", None) is not None or not active_turn or before <= 1:
+        return []
+    if not 1 <= limit <= 120:
+        raise ValueError("invalid active step window")
+    # The input caused the reservation, the reservation caused each request and
+    # the request caused its answer. Only the recorded turn covers all three.
+    sql = """
+        SELECT e.seq,e.kind,e.payload,t.at,m.actor,e.cause
+        FROM fact_metadata m
+        JOIN events e USING (run,seq)
+        LEFT JOIN event_time t USING (run,seq)
+        JOIN turns r ON r.run=m.run AND r.id=m.turn AND r.role='core'
+        WHERE m.run=? AND m.turn=? AND m.seq<?
+          AND e.kind IN ('step.requested','step.answered','tool.started','tool.finished')
+        ORDER BY m.seq DESC LIMIT ?
+    """
+    events = []
+    remaining = LIMITS.transport_response_bytes_max
+    try:
+        journal = Path(state).resolve() / "journal.sqlite"
+        if not journal.is_file() or journal.is_symlink():
+            return []
+        with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+            for seq, kind, raw, at, actor, cause in db.execute(sql, (client.run, active_turn, before, limit)):
+                if not isinstance(raw, str) or not isinstance(actor, str):
+                    return []
+                remaining -= len(raw.encode()) + len(actor.encode())
+                if remaining < 0:
+                    break
+                payload, ref = json.loads(raw), json.loads(actor)
+                if not isinstance(payload, dict) or not isinstance(ref, dict):
+                    return []
+                events.append({"seq": seq, "kind": kind, "actor": "core", "actor_ref": ref, "cause": cause,
+                               "turn": active_turn, "at": at, "payload": payload})
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+    events.reverse()
+    return events
+
+
+def _token_count(value) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _extract_step_usage(usage) -> tuple[int | None, int | None, int | None, int | None, int | None]:
+    """Return (input_tokens, output_tokens, cached_tokens, reasoning_tokens, ttft_ms) from a receipt usage dict."""
+    if not isinstance(usage, dict):
+        return None, None, None, None, None
+    inp = _token_count(usage.get("input_tokens"))
+    out = _token_count(usage.get("output_tokens"))
+    cached = None
+    in_det = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
+    if isinstance(in_det, dict) and type(in_det.get("cached_tokens")) is int:
+        cached = in_det["cached_tokens"]
+    elif type(usage.get("cached_tokens")) is int:
+        cached = usage["cached_tokens"]
+    elif type(usage.get("cache_read_input_tokens")) is int:
+        cached = usage["cache_read_input_tokens"]
+    reasoning = None
+    out_det = usage.get("output_tokens_details") or usage.get("completion_tokens_details")
+    if isinstance(out_det, dict) and type(out_det.get("reasoning_tokens")) is int:
+        reasoning = out_det["reasoning_tokens"]
+    elif type(usage.get("reasoning_tokens")) is int:
+        reasoning = usage["reasoning_tokens"]
+    ttft_ms = usage.get("ttft_ms") if type(usage.get("ttft_ms")) is int and usage.get("ttft_ms") >= 0 else None
+    return inp, out, _token_count(cached), _token_count(reasoning), ttft_ms
+
+
+def _turn_telemetry(events):
+    """Compute per-turn TPS, TTFT (ms), cache hit %, thinking tokens, and per-call thinking/duration."""
+    requested_ts = {}
+    tool_start_ts = {}
+    call_thinking = {}
+    call_duration_ms = {}
+    turn_stats = {}
+    turn_roles = {}
+    role_tps = {}
+    for event in events:
+        kind = event.get("kind")
+        data = event.get("payload") or {}
+        turn = event.get("turn")
+        if kind in {"turn.reserved", "turn.started", "turn.finished"} and turn and isinstance(data.get("role"), str):
+            turn_roles[turn] = data["role"]
+        ts = _parse_iso_ts(event.get("at"))
+        if not turn:
+            continue
+        if kind == "step.requested" and ts is not None:
+            step = data.get("step")
+            if isinstance(step, int):
+                requested_ts[(turn, step)] = ts
+        elif kind == "step.answered":
+            step = data.get("step")
+            receipt = data.get("receipt") or {}
+            usage = receipt.get("usage")
+            inp, out, cached, reasoning, ttft_ms = _extract_step_usage(usage)
+            st = turn_stats.setdefault(turn, {
+                "out": 0, "secs": 0.0, "inp": 0, "cached": 0, "cache_complete": True,
+                "ttft_sum": 0.0, "ttft_cnt": 0, "think": 0, "model": None,
+            })
+            if isinstance(receipt.get("model"), str) and receipt["model"]:
+                st["model"] = receipt["model"]
+            if inp is None or cached is None:
+                st["cache_complete"] = False
+            else:
+                st["inp"] += inp
+                st["cached"] += cached
+            if reasoning is None:
+                st["think"] = None
+            else:
+                if st["think"] is not None:
+                    st["think"] += reasoning
+                fcs = data.get("function_calls") or ()
+                for fc in fcs:
+                    if isinstance(fc, dict) and fc.get("call_id"):
+                        call_thinking[(turn, fc["call_id"])] = reasoning
+                        break
+            start = requested_ts.get((turn, step)) if isinstance(step, int) else None
+            if ts is not None and start is not None and ts > start:
+                dt = ts - start
+                if out is not None and out > 0:
+                    st["out"] += out
+                    st["secs"] += dt
+                    if st["secs"] >= 0.05:
+                        role = turn_roles.get(turn)
+                        if role:
+                            role_tps[role] = round(st["out"] / st["secs"], 1)
+            if ttft_ms is not None:
+                st["ttft_sum"] += ttft_ms
+                st["ttft_cnt"] += 1
+        elif kind == "tool.started" and ts is not None:
+            tid = data.get("tool_id")
+            if tid:
+                tool_start_ts[(turn, tid)] = ts
+        elif kind == "tool.finished" and ts is not None:
+            tid = data.get("tool_id")
+            s_ts = tool_start_ts.get((turn, tid)) if tid else None
+            if s_ts is not None and ts >= s_ts:
+                call_duration_ms[(turn, tid)] = round((ts - s_ts) * 1000.0)
+
+    per_turn = {}
+    for turn, st in turn_stats.items():
+        info = {}
+        if st["out"] > 0 and st["secs"] >= 0.05:
+            info["tps"] = round(st["out"] / st["secs"], 1)
+        if st["ttft_cnt"] > 0:
+            info["ttft_ms"] = round(st["ttft_sum"] / st["ttft_cnt"])
+        if st["cache_complete"] and st["inp"] > 0:
+            info["cache_hit_pct"] = round(min(100.0, 100.0 * st["cached"] / st["inp"]), 1)
+        if st["think"] is not None:
+            info["thinking_tokens"] = st["think"]
+        if st["model"]:
+            info["model"] = st["model"]
+        if info:
+            per_turn[turn] = info
+    return per_turn, role_tps, call_thinking, call_duration_ms
+
+
 def _desktop_message(client, event, recipient, recipients=SHIPPED_RECIPIENTS):
     from ..history_wire import message_text, shown_input
+    from .desktop_export import preview
 
     data = event["payload"]
     projected = (event.get("history_change") or {}).get("upsert") or data
+    if event["kind"] in desktop_branch.KINDS:
+        if "core" not in recipients or not (row := desktop_branch.message(client, event)):
+            return None
+        return preview(row)
     if event["kind"] == "input.received" and data.get("from") == "owner":
         recipient = data["target"]
         role = "user"
@@ -1273,64 +2343,102 @@ def _desktop_message(client, event, recipient, recipients=SHIPPED_RECIPIENTS):
         return None
     text = (shown_input({**data, **projected}) if role == "user"
             else without_handoff_markers(message_text(client, projected)))
-    return {"seq": event["seq"], "turn": event.get("turn"), "recipient": recipient,
-            "role": role, "text": text[:8000] + ("…" if len(text) > 8000 else "")}
+    row = {"seq": event["seq"], "turn": event.get("turn"), "recipient": recipient,
+           **({"input_id": data["id"]} if role == "user" and data.get("id") else {}),
+           "role": role, "text": text}
+    return preview(row)
+
+
+_EARLIER_TOOL_DETAIL_LIMIT = 300
 
 
 def _desktop_earlier_messages(local, epoch, cursor, before, recipients=SHIPPED_RECIPIENTS):
-    """Backfill only visible chat from bounded TUI history. Never replay old controls."""
-    local.desktop_earlier_inputs = ()
-    if before <= 1:
-        return []
-    key = (local.client.run, epoch, cursor, before)
-    cached = getattr(local, "desktop_messages", None)
-    if cached and cached[0] == key:
-        local.desktop_earlier_inputs = cached[2]
-        return cached[1]
-    from ..client import previous_display_page
+    """Backfill chat and inspectable work at this cursor. Never replay old controls."""
+    from . import desktop_history
 
-    rows = []
-    for _ in range(8):
-        history, state = local.client.history_page(at=cursor, before=before)
-        previous = previous_display_page(history, state)
-        if history["cursor"] != cursor or (previous is not None and previous >= before):
-            raise ValueError("desktop_history_changed")
-        rows[:0] = history["rows"]
-        if previous is None:
-            break
-        before = previous
-    hidden = _desktop_requeued(rows)
+    if before <= 1:
+        with _local_lock(local):
+            local.desktop_messages = None
+        return _EarlierMessagesView([])
+    key = (local.client.run, epoch, cursor, before)
+    with _local_lock(local):
+        cached = getattr(local, "desktop_messages", None)
+        if cached and cached.matches(local.client, epoch, cursor, before, recipients):
+            if cached.key != key:
+                local.desktop_messages = cached._replace(key=key)
+            return _EarlierMessagesView(
+                [row.copy() for row in cached.messages],
+                events=cached.events,
+                calls=cached.calls,
+                notes=cached.notes,
+                has_earlier=cached.has_earlier,
+            )
+    from ..context_checkpoint import saved_checkpoint
+
+    rows = desktop_history.display_rows(local.client, cursor, before)
+    has_earlier = rows.has_earlier
+    hidden = _desktop_requeued(rows) | _checkpoint_message_seqs(rows)
+    given = {row["payload"].get("id") for row in rows if row["kind"] in ("input.admitted", "input.steered")}
+    withdrawn = {row["payload"]["id"] for row in rows if row["kind"] == "input.withdrawn" and row["payload"].get("id")}
+    tool_items, earlier_calls, earlier_notes = desktop_history.steps(rows, _EARLIER_TOOL_DETAIL_LIMIT, client=local.client)
     messages = []
+    sources = desktop_history.comparison_sources(rows, client=local.client)
     for event in rows:
+        if event["seq"] in tool_items:
+            messages.append(tool_items[event["seq"]])
+            continue
+        if event["kind"] == "input.received" and event["payload"].get("id") in withdrawn - given:
+            continue
+        if marker := (saved_checkpoint(event) or run_plan.item(event)
+                      or research_comparison.item(event, source=sources.get(event["seq"]))):
+            messages.append(marker)
+            continue
         if event["kind"] == "agent.message":
             messages.extend(_desktop_handoffs(event, recipients))
             continue
         if event["kind"] in NOTICE_KINDS:
             messages.extend(notice_items(event))
             continue
-        if event["kind"] not in {"input.received", "message.completed"} or event["seq"] in hidden:
+        if event["kind"] not in ("input.received", "message.completed", *desktop_branch.KINDS) or event["seq"] in hidden:
             continue
         recipient = event["payload"].get("role") or event["actor"]
         message = _desktop_message(local.client, event, recipient, recipients)
         if message:
             messages.append(message)
-    local.desktop_earlier_inputs = tuple(event for event in rows if event["kind"].startswith("input."))
-    local.desktop_messages = (key, messages, local.desktop_earlier_inputs)
-    return messages
+    desktop_earlier = tuple(
+        event for event in rows
+        if event["kind"].startswith("input.") or event["kind"] in {"message.completed", "provider.paused"}
+    )
+    entry = desktop_history.EarlierMessages(
+        key, messages, desktop_earlier, earlier_calls, earlier_notes,
+        frozenset(recipients), has_earlier, local.client, getattr(local.client, "viewer", None),
+        getattr(local.client, "event_connection", None),
+    )
+    with _local_lock(local):
+        local.desktop_messages = entry
+    return _EarlierMessagesView(
+        [row.copy() for row in messages],
+        events=desktop_earlier,
+        calls=earlier_calls,
+        notes=earlier_notes,
+        has_earlier=has_earlier,
+    )
 
 
 def _unanswered(local) -> UnansweredJournal:
     """Core's unanswered question, read once per connection and then only as the journal grows."""
     client = local.client
-    held = getattr(local, "unanswered", None)
-    if held is None or held[0] is not client:
-        held = local.unanswered = (client, UnansweredJournal(client))
-    return held[1]
+    with _local_lock(local):
+        held = getattr(local, "unanswered", None)
+        if held is None or held[0] is not client:
+            held = local.unanswered = (client, UnansweredJournal(client))
+        return held[1]
 
 
 def _desktop_manager_target(client, owner, targets, epoch):
     """Single resolved Manager target for both the Pill and Desktop views."""
     from .. import subscriptions
+    from ..manager_drafts import account_scope
     from .storage import canonical, digest
 
     manager = targets.get("manager") or targets.get("side") or {}
@@ -1341,19 +2449,25 @@ def _desktop_manager_target(client, owner, targets, epoch):
     effort = manager.get("effort")
     service_tier = manager.get("service_tier")
     tier = subscriptions.tier_label(service_tier, {"tier": "standard"}) if model else None
+    try:
+        identity = account_scope(client.run)
+    except ValueError:
+        identity = None
     revision = digest(canonical([
-        client.run, epoch, owner.get("profile_revision"),
+        client.run, epoch, owner.get("profile_revision"), identity,
         {"provider": provider, "model": model, "effort": effort,
          "service_tier": service_tier, "enabled": has_agent},
     ]))
     if not has_agent:
         available, reason = False, "manager_unavailable"
+    elif identity is None or not has_account():
+        available, reason = False, SignInRequired.code
     elif not provider or not model:
         available, reason = False, "manager_provider_unavailable"
     elif not _verified_target(manager):
         available, reason = False, "manager_model_unverified"
-    elif provider == "chatgpt-subscription" and subscriptions.codex().state != "Connected":
-        available, reason = False, "chatgpt_sign_in_required"
+    elif (account := by_provider(provider)) not in (None, SYNTH) and not subscriptions.signed_in(account.key):
+        available, reason = False, account.sign_in_required
     else:
         available, reason = True, None
     return {
@@ -1392,6 +2506,7 @@ def _submit_native_manager(client, owner, targets, manager_target, args, *, dire
     ):
         raise ValueError("invalid_desktop_message")
     validate_message(text)
+    require_account()
     panels = ScreenPanels.decode(args["panels"]) if "panels" in args else None
     if revision is not None and revision != manager_target["revision"]:
         raise ValueError("manager_target_changed")
@@ -1404,8 +2519,7 @@ def _submit_native_manager(client, owner, targets, manager_target, args, *, dire
     selected = targets.get(target) or (targets.get("side") if target == "manager" else None) or {}
     if not _verified_target(selected):
         raise ValueError("manager_model_unverified")
-    if selected.get("provider") == "chatgpt-subscription" and subscriptions.codex().state != "Connected":
-        raise ValueError("chatgpt_sign_in_required")
+    subscriptions.require_signed_in(selected.get("provider"))
     if target in {"side", "visualizer"} and not any(
         row["id"] == target and row["group"] == "side" for row in _desktop_agents(client, owner, [])
     ):
@@ -1452,6 +2566,248 @@ def send_terminal_manager(local, arguments):
     return _submit_native_manager(local.client, owner, targets, target, arguments, direct=True)
 
 
+def _clip_inline(text, limit=92):
+    flat = " ".join(str(text).replace("`", "'").split())
+    if len(flat) <= limit:
+        return flat
+    return flat[: limit - 1].rstrip() + "…"
+
+
+def _short_path(path):
+    parts = [p for p in str(path).replace("\\", "/").split("/") if p]
+    if len(parts) <= 2:
+        return "/".join(parts)
+    return "/".join(parts[-2:])
+
+
+def _strip_cd_prefix(cmd: str) -> str:
+    import re
+
+    stripped = re.sub(r"""^cd\s+(?:"[^"]*"|'[^']*'|[^\s;&]+)\s*&&\s*""", "", cmd.strip())
+    return stripped or cmd.strip()
+
+
+def _summarize_synth_js(script: str) -> tuple[str, bool]:
+    """Extract a concise human-readable summary from a `synth-js` Code Mode script.
+
+    Returns `(summary, is_shell_cmd)` where `is_shell_cmd` is True when the script is a thin
+    `tools.run(['sh', '-c', ...])` wrapper.
+    """
+    import re
+
+    text = str(script or "").strip()
+    if not text:
+        return "script", False
+
+    # 1. Thin shell wrapper: tools.run(['sh', '-c', '<cmd>']) or bash -c
+    shell_match = re.search(
+        r"""tools\.run\(\s*\[\s*['"](?:sh|bash|/bin/sh|/bin/bash)['"]\s*,\s*['"]-c['"]\s*,\s*(['"`])(.*?)\1""",
+        text,
+        re.DOTALL,
+    )
+    if shell_match:
+        cmd = _strip_cd_prefix(shell_match.group(2))
+        # Keep the first clause when chained with separator echos.
+        first_clause = re.split(r";\s*echo\s+", cmd, maxsplit=1)[0].strip()
+        if first_clause:
+            return first_clause, True
+
+    # 2. Inline Python run (e.g. `const py = String.raw`...`; tools.run(['python3', '-c', py, ...])`)
+    if re.search(r"""tools\.run\(\s*\[\s*['"][^'"]*python""", text) or "String.raw`" in text:
+        # Look for an explicit file path argument in tools.run([...]) or open('...')
+        path_match = re.search(
+            r"""['"]([^'"]+\.(?:pdf|py|json|md|txt|csv|lean|ndjson|sh|log))['"]""",
+            text,
+        )
+        if "import fitz" in text:
+            if path_match:
+                return f"python3 (PDF) {_short_path(path_match.group(1))}", False
+            return "python3 (PDF search)", False
+        if path_match:
+            return f"python3 {_short_path(path_match.group(1))}", False
+        return "python3 script", False
+
+    # 3. Direct tools.run(['cmd', 'arg1', ...])
+    run_match = re.search(r"""tools\.run\(\s*\[([^\]]{1,200})\]""", text)
+    if run_match:
+        tokens = re.findall(r"""['"]([^'"]+)['"]""", run_match.group(1))
+        if tokens:
+            cmd0 = _short_path(tokens[0]) if "/" in tokens[0] else tokens[0]
+            rest = " ".join(tokens[1:4])
+            return (f"{cmd0} {rest}".strip()), True
+
+    # 4. File helper calls: tools.read / tools.write / tools.edit
+    file_match = re.search(r"""tools\.(read|write|edit|list)\(\s*['"]([^'"]+)['"]""", text)
+    if file_match:
+        return f"{file_match.group(1)} {_short_path(file_match.group(2))}", False
+
+    # 5. Fallback: first meaningful line without JS boilerplate
+    for line in text.splitlines():
+        clean = re.sub(r"^(?:const|let|var)\s+\w+\s*=\s*(?:await\s+)?", "", line.strip())
+        if clean:
+            return clean, False
+    return "script", False
+
+
+def _tool_call_preview(name, raw_args, fallback_kind="tool"):
+    """Format a Codex-style concise single-line preview + full detail tooltip for one tool call."""
+    args = {}
+    if isinstance(raw_args, dict):
+        args = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                args = parsed
+        except ValueError:
+            pass
+    tool = str(name or fallback_kind or "tool").strip().lower()
+    if tool in {"command_run", "run_command", "shell", "exec"}:
+        argv = args.get("argv") if isinstance(args.get("argv"), list) else None
+        if argv and len(argv) >= 2 and str(argv[0]).strip() == "synth-js":
+            script = str(argv[1]).strip()
+            detail = f"synth-js {script}"[:4000]
+            summary, is_shell = _summarize_synth_js(script)
+            if is_shell:
+                return f"Ran `{_clip_inline(summary, 76)}`", detail
+            return f"Ran code · `{_clip_inline(summary, 64)}`", detail
+        if argv and len(argv) >= 3 and str(argv[0]).strip() in {"sh", "bash", "/bin/sh", "/bin/bash"} and str(argv[1]).strip() == "-c":
+            clean = str(argv[2]).strip()
+            if clean:
+                return f"Ran `{_clip_inline(_strip_cd_prefix(clean), 88)}`", clean[:4000]
+        cmd = args.get("command")
+        if isinstance(cmd, str) and cmd.strip().lower() == "null":
+            cmd = None
+        if not cmd and argv is not None:
+            cmd = " ".join(str(a) for a in argv)
+        if isinstance(cmd, str) and cmd.strip():
+            clean = cmd.strip()
+            detail = clean[:4000]
+            return f"Ran `{_clip_inline(_strip_cd_prefix(clean), 88)}`", detail
+        return "Ran command", None
+    if tool == "command_result":
+        job = args.get("job")
+        if isinstance(job, str) and job:
+            short_job = job[:8] if len(job) >= 16 and all(c in "0123456789abcdefABCDEF-" for c in job) else _clip_inline(job, 28)
+            return f"Checked output `{short_job}`", job
+        return "Checked output", None
+    if tool in {"read_file", "file_read", "read", "view_file"}:
+        path = args.get("path") or args.get("file") or args.get("target")
+        if isinstance(path, str) and path.strip():
+            start, end = args.get("start_line") or args.get("offset"), args.get("end_line")
+            span = f":L{start}-{end}" if start and end else (f":L{start}" if start else "")
+            return f"Read `{_short_path(path)}{span}`", str(path)
+        return "Read file", None
+    if tool in {"write_file", "create_file", "edit_file", "patch_file", "apply_patch", "replace_file"}:
+        verb = "Created" if tool in {"write_file", "create_file"} else "Edited"
+        path = args.get("path") or args.get("file") or args.get("target")
+        if isinstance(path, str) and path.strip():
+            return f"{verb} `{_short_path(path)}`", str(path)
+        return f"{verb} file", None
+    if tool in {"grep", "search", "ripgrep", "search_files", "grep_search"}:
+        pat = args.get("pattern") or args.get("query")
+        path = args.get("path") or args.get("dir")
+        if isinstance(pat, str) and pat.strip():
+            where = f" in `{_short_path(path)}`" if isinstance(path, str) and path.strip() else ""
+            return f"Searched `{_clip_inline(pat, 44)}`{where}", f"{pat} ({path})" if path else pat
+        return "Searched workspace", None
+    if tool in {"list_dir", "list_files", "find_files"}:
+        path = args.get("path") or args.get("dir") or "."
+        return f"Listed `{_short_path(path)}`", str(path)
+    if tool == "read_journal":
+        since = args.get("since")
+        return (f"Read journal from #{since}" if since is not None else "Read journal"), None
+    if tool == "delegate_subagents":
+        items = args.get("assignments")
+        if isinstance(items, list) and items:
+            ids = [str(it.get("id") or "subagent") for it in items if isinstance(it, dict)]
+            noun = "subagent" if len(ids) == 1 else "subagents"
+            shown = ", ".join(f"`{_clip_inline(i, 24)}`" for i in ids[:4])
+            extra = f" +{len(ids) - 4}" if len(ids) > 4 else ""
+            detail_lines = [
+                f"{it.get('id') or 'Subagent'} · {it.get('goal') or ''}" for it in items if isinstance(it, dict)
+            ]
+            return f"Delegated {len(ids)} {noun}: {shown}{extra}", "\n".join(detail_lines)[:4000]
+        return "Delegated subagents", None
+    if tool == "temper_automation":
+        action = str(args.get("action") or "").strip().lower()
+        aid = args.get("automation_id") or args.get("label")
+        defn = args.get("definition") if isinstance(args.get("definition"), dict) else {}
+        verbs = {
+            "deploy": "Deployed", "validate": "Validated", "revise": "Revised",
+            "pause": "Paused", "resume": "Resumed", "remove": "Removed",
+            "list": "Listed", "inspect": "Inspected",
+        }
+        verb = verbs.get(action, "Automation")
+        if action == "list":
+            return "Listed automations", None
+        target = f"`{_clip_inline(str(aid), 36)}`" if isinstance(aid, str) and aid else "automation"
+        extra = ""
+        if defn.get("type") == "dag" and isinstance(defn.get("steps"), list):
+            count = len(defn["steps"])
+            extra = " (1 step)" if count == 1 else f" ({count} steps)"
+        detail = json.dumps(args, indent=2)[:4000] if args else None
+        return f"{verb} {target}{extra}", detail
+    if tool == "set_workflow_status":
+        st = args.get("status") if isinstance(args.get("status"), dict) else args
+        state = st.get("state") if isinstance(st, dict) else None
+        text = st.get("text") if isinstance(st, dict) else None
+        if isinstance(text, str) and text.strip():
+            prefix = f"Status `{state}`: " if isinstance(state, str) and state else "Status: "
+            return f"{prefix}{_clip_inline(text, 64)}", text[:4000]
+        return "Updated workflow status", None
+    if tool == "queue_to":
+        role = args.get("role") or args.get("to")
+        msg = args.get("message") or args.get("request") or ""
+        if isinstance(role, str) and role:
+            snippet = f": {_clip_inline(str(msg), 56)}" if isinstance(msg, str) and msg.strip() else ""
+            return f"Messaged `{role}`{snippet}", str(msg)[:4000] or None
+        return "Messaged agent", None
+    if tool in {"monitor_create", "monitor_update", "monitor_delete", "monitor_list"}:
+        verb = {"monitor_create": "Created monitor", "monitor_update": "Updated monitor",
+                "monitor_delete": "Removed monitor", "monitor_list": "Listed monitors"}[tool]
+        mid = args.get("monitor_id") or args.get("id")
+        return (f"{verb} `{_clip_inline(str(mid), 32)}`" if isinstance(mid, str) and mid else verb), None
+    if tool == "hillclimb_launch":
+        algo = args.get("algorithm") or "hillclimb"
+        req = args.get("request") or ""
+        return f"Launched `{algo}`{f' `{_clip_inline(str(req), 32)}`' if req else ''}", json.dumps(args)[:4000]
+    if tool == "expand_subagent_capacity":
+        mc = args.get("max_concurrent")
+        mpr = args.get("max_per_run")
+        explanation = args.get("reason")
+        cap = f"{mc} concurrent" if isinstance(mc, int) else "subagents"
+        if isinstance(mpr, int):
+            cap = f"{cap} · {mpr} per run"
+        detail = cap
+        if isinstance(explanation, str) and explanation.strip():
+            detail = f"{cap}\n{explanation.strip()}"[:4000]
+        return f"Requested capacity `{cap}`", detail
+    for key in ("path", "file", "command", "query", "pattern", "url", "notebook", "title", "job", "id"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            label = tool.replace("_", " ").capitalize()
+            return f"{label} `{_clip_inline(val, 72)}`", val[:4000]
+    return str(fallback_kind or tool).replace("_", " ").capitalize(), None
+
+
+def _parse_iso_ts(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        return None
+
+
+def _core_last_usage(owner):
+    """The last turn's own count: none for an answer that was cut off, and never the count of the one before it."""
+    usage = owner.get("context_usage") or {}
+    report = {} if usage.get("unreported") else usage.get("last_report") or {}
+    return {key: report[key] for key in ("input_tokens", "output_tokens") if key in report}
+
+
 def _manager_last_usage(events):
     """Token totals belong to a role. They are never a provider charge."""
     for event in reversed(events):
@@ -1471,39 +2827,127 @@ def _desktop_thread(local, action, args):
     from ..client import Rejected
     from ..core_eligibility import runtime_core_refusal
     from ..session import validate_message
-    from . import pairing
+    from . import desktop_history, pairing
+    from .manager_sessions import MANAGER_PREFIX
     from .state import Session
 
     client = local.client
-    if client.viewer is not None or not client.run.startswith("code-"):
+    if client.viewer is not None or client.run.startswith(MANAGER_PREFIX):
         raise ValueError("desktop_owner_required")
-    owner = pairing.attach(local)
+    local_only = {"desktop-comparison-pairs", "desktop-command-preview", "desktop-attachment"}
+    if action not in local_only and not getattr(local, "on_device_autostart_checked", False):
+        local.on_device_autostart_checked = True
+        from .. import on_device
+
+        on_device.ensure_engine_started()
+    # The app asks this while a view runs on its screen. The owner's view is the whole conversation and the views need
+    # nothing of it, so this read alone goes without. Runtime, session and binding are checked as for every action.
+    only_views = action == "desktop-inline" and set(args) == {"epoch"}
+    if only_views:
+        pairing.verify_runtime(local)
+    owner = {} if only_views else pairing.attach(local)
     session = Session(local)
     head, _ = session.snapshot()
     if (head.epoch != args.get("epoch") or client.companion("status").get("status") != "unbound"
-            or not owner.get("profile")):
+            or not (only_views or owner.get("profile"))):
         raise ValueError("desktop_session_changed")
+    if action == "desktop-attachment":
+        return local.desktop_attachments.stage(client.run, args)
     if action == "desktop-draft":
-        from ..manager_drafts import add_spoken, exchange, take_accepted
+        from ..manager_drafts import account_scope, add_spoken, exchange, take_accepted
 
-        if set(args) == {"epoch", "capture", "text"}:
+        if set(args) in ({"epoch", "capture", "text"}, {"epoch", "capture", "text", "target_revision"}):
+            scope = account_scope(client.run)
+            if scope or "target_revision" in args:
+                view = client.send("snapshot")
+                targets = {entry["role"]: entry for entry in view["model_targets"]}
+                target = _desktop_manager_target(client, owner, targets, head.epoch)
+                if view.get("run") != client.run or args.get("target_revision") != target["revision"]:
+                    raise ValueError("manager_target_changed")
             take_accepted(client)
-            return add_spoken(client.state, client.run, capture=args["capture"], text=args["text"])
+            return add_spoken(client.state, client.run, capture=args["capture"], text=args["text"], scope=scope)
         if set(args) not in ({"epoch"}, {"epoch", "revision", "text"}):
             raise ValueError("invalid_arguments")
         if "text" not in args:
             take_accepted(client)
         return exchange(client.state, client.run, revision=args.get("revision", ""), text=args.get("text"))
+    if action == "desktop-fork":
+        return desktop_branch.fork(local, args)
+    if action in {"desktop-move-preview", "desktop-move"}:
+        from . import desktop_move
+
+        return desktop_move.move(local, args, preview=action == "desktop-move-preview")
+    if action == "desktop-command-preview":
+        return desktop_history.command_preview(client, args)
+
+
+    if action == "desktop-comparison-pairs":
+        from ..research_comparison import read_pairs
+
+        return read_pairs(client, args)
+    if action == "desktop-set-goal":
+        if (set(args) != {"epoch", "goal", "revision"} or not isinstance(args["goal"], str)
+                or type(args["revision"]) is not int or args["revision"] < 0):
+            raise ValueError("invalid_arguments")
+        return client.send("set_goal", expected_revision=args["revision"], goal=args["goal"])
+    if action == "desktop-export-markdown":
+        from .desktop_export import export_part
+
+        return export_part(client, args, workspace=str(local.workspace), recipients=thread_recipients(owner))
+    research = {}
+    if "research_sample" in args and (action != "desktop-send" or "research_revision" not in args):
+        raise ValueError("invalid_arguments")
+    if action == "desktop-send" and "research_revision" in args:
+        revision = args["research_revision"]
+        text = args.get("text")
+        if (set(args) - {"research_sample"} != {"epoch", "operation", "text", "research_revision"}
+                or type(revision) is not int or not 0 <= revision < 2**63
+                or not isinstance(text, str) or not text.strip() or len(text) > 512
+                or len(text.splitlines()) != 1 or not text.isprintable()):
+            raise ValueError("invalid_run_goal")
+        research["research_revision"] = revision
+        if "research_sample" in args:
+            research["research_sample"] = research_comparison.sample_reference(args["research_sample"])
+        args = {k: v for k, v in args.items() if k not in research}
+    if action in _AGENT_WORK:
+        require_account()
+        # Only Core moves with its message. The Manager's target was checked before the person sent.
+        if action == "desktop-send" and use_connected_account(client, owner):
+            owner = pairing.attach(local)
+    if action in {"desktop-queue-withdraw", "desktop-queue-steer"}:
+        return queue_action(client, action, args)
     if action == "desktop-playbook":
         return _desktop_playbook(client, owner, args)
+    if action == "desktop-folder" and set(args) <= {"epoch", "path"}:
+        # PATH is the person's answer to the app's own question; without one the folder is taken back.
+        from .. import extra_folder
+
+        given = "path" in args
+        return {"status": extra_folder.add(client, str(args["path"])) if given else extra_folder.remove(client)}
+    if action == "desktop-off-limits" and set(args) == {"epoch", "words"}:
+        # The app asked the person before it sent a removal.
+        from .. import off_limits_edit
+
+        return {"status": off_limits_edit.command(str(args["words"]), local.workspace).replace("\n", " · ")}
     if action == "desktop-memory":
         from .desktop_memory import desktop_memory
 
         return desktop_memory(client, args)
+    if action == "desktop-decision-all":
+        return _desktop_batch(local, owner, args)
+    if action == "desktop-inline":
+        from .desktop_inline import show
+
+        return show(client, args)
+    if action == "desktop-result":
+        from .desktop_results import act
+
+        return act(client, args)
     if action == "desktop-options" and args.get("field") == "model":
-        from ..model_refresh import refresh as refresh_models
-        refresh_models(client, owner["profile"]["core"])
-    model_view = client.send("snapshot", **({"at": owner["cursor"]} if action in {"desktop-thread", "desktop-steer"} else {}))
+        from .picker_bridge import refresh_core_models
+
+        refresh_core_models(client, owner["profile"])
+    model_view = client.send("snapshot", **({"at": owner["cursor"]} if action in _AT_CURSOR else {}))
     bound_history = _desktop_bound_history(model_view, client.run, owner["cursor"])
     reservations = (
         bound_history["active_turns"]
@@ -1513,18 +2957,56 @@ def _desktop_thread(local, action, args):
     targets = {entry["role"]: entry for entry in model_view["model_targets"]}
     manager_target = _desktop_manager_target(client, owner, targets, head.epoch)
     enabled = manager_target["available"]
+    if action == "desktop-slash":
+        return _desktop_slash(local, owner, targets, args)
     if action in {"desktop-options", "desktop-setting"}:
         if args.get("field") == "agents":
             return _agent_options(local, owner, targets, action, args)
         return _desktop_picker(local, owner, targets.get("core"), action, args)
     if action == "desktop-decision":
-        from ..structured_approvals import ApprovalCoordinator
-
-        if not hasattr(local, "approval_coordinator"):
-            local.approval_coordinator = ApprovalCoordinator()
-        return _desktop_approval(client, owner, args, coordinator=local.approval_coordinator,
+        coordinator = _ensure_approval_coordinator(local)
+        return _desktop_approval(client, owner, args, coordinator=coordinator,
                                  closed=_closed_approvals(local), superseded=_superseded_approvals(local),
                                  revoked=_revoked_approvals(local), installs=getattr(local, "pack_installs", None))
+    if action == "desktop-model-access":
+        # The app shows the question, and sends back `shown` when the person says yes to exactly that one.
+        if set(args) not in ({"epoch"}, {"epoch", "allow"}, {"epoch", "remove"}) or args.get("remove", True) is not True:
+            raise ValueError("invalid_arguments")
+        return model_access.for_app(local.workspace, model_access.routes_of(targets.values()), args.get("allow"),
+                                    take_back="remove" in args)
+    if action == "desktop-sites":
+        if set(args) - {"allow", "words"} != {"epoch"} or "allow" in args and not args.get("words"):
+            raise ValueError("invalid_arguments")
+        return egress_sites_edit.for_app(str(args.get("words", "")), local.workspace, args.get("allow"))
+    if action == "desktop-security":
+        # As above: a change that lets more in is a question first, and `allow` answers exactly that one.
+        if set(args) - {"allow", "words"} != {"epoch"} or "allow" in args and not args.get("words"):
+            raise ValueError("invalid_arguments")
+        return security_command.for_app(args.get("words", ""), local.workspace,
+                                        model_access.routes_of(targets.values()), args.get("allow"))
+    if action == "desktop-box":
+        # As above: starting a box, downloading its image and copying its changes are questions first.
+        if set(args) - {"allow", "words"} != {"epoch"} or "allow" in args and not args.get("words"):
+            raise ValueError("invalid_arguments")
+        try:
+            return box_command.for_app(str(args.get("words", "")), client, args.get("allow"))
+        except box_command.BoxRefused as refused:
+            return {"text": str(refused)}  # a sentence with its cause; the app shows other errors by their code
+    if action == "desktop-auto-approve":
+        # As above: turning it on, or another reviewer, is a question first.
+        if set(args) - {"allow", "words"} != {"epoch"} or "allow" in args and not args.get("words"):
+            raise ValueError("invalid_arguments")
+        return auto_approve_command.for_app(str(args.get("words", "")), local.workspace, args.get("allow"), client.send)
+    if action == "desktop-leak":
+        # As above, for every project at once.
+        if set(args) - {"allow", "words"} != {"epoch"} or "allow" in args and not args.get("words"):
+            raise ValueError("invalid_arguments")
+        return leak_command.for_app(args.get("words", ""), args.get("allow"))
+    if action in {"desktop-send", "desktop-manager", "desktop-agent-send"} and "turn" not in args:
+        asked_of = {"desktop-send": "core", "desktop-manager": "manager"}.get(action) or args.get("role")
+        from .. import lab_session
+
+        lab_session.before_sending(local.workspace, owner, model_access.routes_of([targets.get(asked_of) or targets.get("side") or {}]))
     if action == "desktop-manager":
         return _submit_native_manager(client, owner, targets, manager_target, args)
     if action in {"desktop-send", "desktop-agent-send", "desktop-steer"}:
@@ -1537,11 +3019,17 @@ def _desktop_thread(local, action, args):
                 raise ValueError("invalid_turn")
             args = {k: v for k, v in args.items() if k != "turn"}
         text, operation = args["text"], args["operation"]
-        if (set(args) != {"text", "epoch", "operation"} or not isinstance(text, str)
+        attachment = action == "desktop-send" and "attachment_sha256" in args
+        expected = {"text", "epoch", "operation"}
+        if attachment:
+            expected.add("attachment_sha256")
+        if (set(args) != expected or not isinstance(text, str)
                 or not isinstance(operation, str) or len(operation) != 32
                 or any(c not in "0123456789abcdef" for c in operation)
                 or "\0" in text or len(text.encode()) > DESKTOP_MESSAGE_BYTES_MAX):
             raise ValueError("invalid_desktop_message")
+        if attachment:
+            text += local.desktop_attachments.consume(client.run, head.epoch, operation, args["attachment_sha256"])
         if turn is not None:  # A step boundary takes one short text.
             validate_message(text)
         if action == "desktop-agent-send" and turn is not None:
@@ -1556,8 +3044,10 @@ def _desktop_thread(local, action, args):
         if target == "core":
             from ..live_turns import submit_core_turn
             try:
-                receipt = submit_core_turn(client, text, operation, parts=parts)
+                receipt = submit_core_turn(client, text, operation, parts=parts, **research)
             except Rejected as error:
+                if isinstance(error.refusal, dict) and error.refusal.get("failed_check") == "current_measured_sample":
+                    raise ValueError("selected_sample_unavailable") from error
                 if (refusal := runtime_core_refusal(error.refusal)) is not None:
                     raise ValueError(refusal[0]) from error
                 raise
@@ -1574,23 +3064,109 @@ def _desktop_thread(local, action, args):
         side = {row["id"] for row in _desktop_agents(client, owner, []) if row["group"] == "side"}
         return recover(client, owner, side, _unanswered(local), action, args)
     if action == "desktop-job-stop" and set(args) == {"epoch", "job", "operation"}:
+        if args["operation"] == "box_workflow":
+            from .desktop_box_workflows import box_workflow_action
+
+            box_workflow_action(
+                client, local.workspace, "desktop-box-workflow-stop",
+                {"epoch": args["epoch"], "workflow": args["job"]},
+            )
+            return {"status": "", "state": "stopped", "job": args["job"]}
         from .desktop_jobs import stop_desktop_local_job
 
         return stop_desktop_local_job(client, local.workspace, args["job"], args["operation"])
     if action == "desktop-cancel" and set(args) == {"epoch", "turn"}:
         _desktop_control(client, owner, args["turn"])
         return {"status": "Stopping…"}
+    if action == "desktop-compact" and {"queued_seq", "context_seq", "turn"}.intersection(args):
+        return compact_queued_effort(client, owner, targets.get("core", {}), args)
+    if action == "desktop-compact" and set(args) == {"epoch", "operation"}:
+        from ..slash import compact
+
+        return {"status": compact(client, args["operation"])}
+    if action in _SWARMS:
+        from .desktop_swarms import swarm_action
+
+        return swarm_action(client, local.workspace, action, args)
+    if action in {"desktop-box-workflow-detail", "desktop-box-workflow-stop", "desktop-box-workflow-changes"}:
+        from .desktop_box_workflows import box_workflow_action
+
+        return box_workflow_action(client, local.workspace, action, args)
+    if action in {
+        "desktop-thread-links",
+        "desktop-thread-link-grant",
+        "desktop-thread-link-revoke",
+        "desktop-thread-send",
+        "desktop-thread-inbox",
+    }:
+        from .desktop_thread_links import thread_link_action
+
+        return thread_link_action(client, local.workspace, action, args)
+    if action == "desktop-grants":
+        from .. import notebook_grants
+
+        return notebook_grants.list_grants(local.workspace)
+    if action == "desktop-grant-folder":
+        from .. import notebook_grants
+
+        path_arg = str(args.get("path") or "").strip()
+        if not path_arg:
+            raise ValueError("path_required")
+        writable = bool(args.get("writable", False))
+        alias_arg = str(args.get("alias")).strip() if args.get("alias") else None
+        res = notebook_grants.grant_folder(local.workspace, path_arg, alias=alias_arg, writable=writable)
+        return {**res, "workspace_grants": notebook_grants.list_grants(local.workspace)}
+    if action == "desktop-grant-mode":
+        from .. import notebook_grants
+
+        alias_arg = str(args.get("alias") or "").strip()
+        if not alias_arg:
+            raise ValueError("alias_required")
+        res = notebook_grants.set_grant_mode(local.workspace, alias_arg, writable=bool(args.get("writable", False)))
+        return {**res, "workspace_grants": notebook_grants.list_grants(local.workspace)}
+    if action == "desktop-grant-revoke":
+        from .. import notebook_grants
+
+        alias_arg = str(args.get("alias") or "").strip()
+        if not alias_arg:
+            raise ValueError("alias_required")
+        res = notebook_grants.revoke_grant(local.workspace, alias_arg)
+        return {**res, "workspace_grants": notebook_grants.list_grants(local.workspace)}
+    if action == "desktop-wake-now":
+        from ..side_panel import profile_side_agents
+
+        role = args.get("role")
+        if role in (None, "core"):
+            return wake_now(client, args)
+        side_roles = {row["id"] for row in _desktop_agents(client, owner, []) if row["group"] == "side"}
+        runtime_roles = {key: name for name, key in profile_side_agents(owner.get("profile") or {}).items()}
+        return wake_now(client, args, allowed_roles=side_roles, runtime_roles=runtime_roles)
     if action != "desktop-thread" or set(args) != {"epoch"}:
         raise ValueError("invalid_desktop_action")
     cursor = owner["cursor"]
-    after = max(0, cursor - 180)
+    window_start = desktop_history.live_start(cursor)
     recipients = thread_recipients(owner)
-    items = list(_desktop_earlier_messages(local, head.epoch, cursor, after + 1, recipients))
+    earlier_view = _desktop_earlier_messages(local, head.epoch, cursor, window_start + 1, recipients)
+    items = list(earlier_view)
+    earlier_events = getattr(earlier_view, "events", ())
+    earlier_calls = getattr(earlier_view, "calls", {})
+    earlier_notes = getattr(earlier_view, "notes", set())
+    earlier_has_more = getattr(earlier_view, "has_earlier", False)
     from ..approvals import DeniedFilePreviews, decision
+    from ..context_checkpoint import CHECKPOINT_LABEL, CheckpointSizes, checkpoint_text, saved_checkpoint
     from ..job_tray import TERMINAL, job_notice
     from ..owner_activity import OwnerActivityProjection
     from ..plugin_read_status import PluginReadStatus
+    from ..renderer_events import EventKind
+    from ..turn_speed import TurnSpeeds
+    from .automation_rpc import automation_thread_payload
+    from .desktop_boxes import with_cards
     from .desktop_effects import EffectLabels, decision_row
+    from .desktop_inline import attach_views
+    from .desktop_panels import PanelItems
+    from .desktop_results import attach_results
+    from .desktop_steps import WORKING, group_steps, live_rows, response_wait, show_slot_waits
+    from .desktop_tools import CallState, ToolRows
 
     installs = getattr(local, "pack_installs", None)
     plugin_reads = PluginReadStatus()
@@ -1598,188 +3174,390 @@ def _desktop_thread(local, action, args):
     denied_file_previews = DeniedFilePreviews()
     owner_activity = OwnerActivityProjection()
     activity_items = {}
-    tool_items, tool_targets = {}, {}
+    tool_items, tool_targets, tool_rows, panel_items = {}, {}, ToolRows(), PanelItems(items)
+    speeds, step_notes, checkpoints, checkpoint_rows = TurnSpeeds(), set(), CheckpointSizes(), []
     events, turns, effect_targets, turn_models = [], {}, {}, {}
-    for _ in range(12):
-        if after >= cursor:
-            break
-        page = client.page(after)
-        if not page or page[0]["seq"] > cursor:
-            raise ValueError("desktop_history_changed")
-        for event in page:
-            if event["seq"] > cursor:
-                break
-            if event["seq"] <= after:
-                raise ValueError("event_cursor_stalled")
-            after = event["seq"]
-            events.append(event)
-            kind, data = event["kind"], event["payload"]
-            if kind == "turn.reserved":
-                turns[event.get("turn") or data.get("id")] = data.get("role")
-                if isinstance(data.get("model"), str) and data["model"]:
-                    turn_models[event.get("turn") or data.get("id")] = data["model"]
-            recipient = _desktop_role(data.get("role") or turns.get(event.get("turn")) or event["actor"])
-            if kind == "agent.message":
-                items.extend(_desktop_handoffs(event, recipients))
+    raw_page_events = desktop_history.live_events(local, head.epoch, cursor, recipients)
+    # Always backfill the active Core turn's recent steps/tools so they never vanish behind glyph noise.
+    early_active = _desktop_active(reservations if reservations is not None else raw_page_events, recipients)
+    active_core_turn_id = next((tid for tid, role in early_active.items() if role == "core"), None)
+    active_backfill = []
+    if active_core_turn_id and not any(
+        e["kind"] == "turn.reserved" and e.get("turn") == active_core_turn_id for e in raw_page_events
+    ):
+        page_first_seq = raw_page_events[0]["seq"] if raw_page_events else cursor + 1
+        active_backfill = _read_active_turn_steps(client, active_core_turn_id, page_first_seq, limit=120)
+        if active_backfill:
+            seen_seqs = {e["seq"] for e in raw_page_events}
+            raw_page_events = [e for e in active_backfill if e["seq"] not in seen_seqs] + raw_page_events
+    if active_backfill:
+        window_seqs = {e["seq"] for e in raw_page_events if e.get("seq") is not None}
+        if window_seqs:
+            items = [row for row in items if row.get("seq") not in window_seqs]
+    sources = desktop_history.comparison_sources(raw_page_events, client=client)
+    for event in raw_page_events:
+        events.append(event)
+        kind, data = event["kind"], event["payload"]
+        tool_rows.observe(event)
+        speeds.observe(event)
+        checkpoints.observe(event)
+        if kind == "turn.reserved":
+            turns[event.get("turn") or data.get("id")] = data.get("role")
+            if isinstance(data.get("model"), str) and data["model"]:
+                turn_models[event.get("turn") or data.get("id")] = data["model"]
+        recipient = _desktop_role(data.get("role") or turns.get(event.get("turn")) or event["actor"])
+        if kind == "agent.message":
+            items.extend(_desktop_handoffs(event, recipients))
+            continue
+        if kind in NOTICE_KINDS:
+            items.extend(notice_items(event))
+            continue
+        if marker := saved_checkpoint(event):
+            items.append(marker)
+            continue
+        if comparison := research_comparison.item(event, source=sources.get(event["seq"])):
+            items.append(comparison)
+            continue
+        if plan := run_plan.item(event):
+            items.append(plan)
+            if kind in run_plan.KINDS:
                 continue
-            if kind in NOTICE_KINDS:
-                items.extend(notice_items(event))
+        if kind == "agent.ui.changed":
+            panel_items.observe(event, core=recipient == "core")
+            continue
+        if kind in ("input.received", "message.completed", *desktop_branch.KINDS):
+            message = _desktop_message(client, event, recipient, recipients)
+            if message:
+                items.append(message)
+            continue
+        plugin_read = plugin_reads.observe(event)
+        effect_labels.observe(event)
+        denied_preview = denied_file_previews.observe(event)
+        source_job = job_notice(event) if kind == "source.fact" else None
+        activity = owner_activity.observe(event, source_job if source_job and source_job.state in TERMINAL else None)
+        item_detail = None
+        verdict = decision(event, effect_targets)
+        if activity is not None:
+            role, text, item_detail = "activity", f"{activity.header} · {activity.text}", activity.detail
+            recipient = "core"
+            prior = activity_items.pop(activity.replace_sequence, None)
+            if prior is not None and kind == "source.fact":
+                prior.update(text=text[:8000] + ("…" if len(text) > 8000 else ""), detail=item_detail)
+                activity_items[activity.sequence] = prior
                 continue
-            if kind in {"input.received", "message.completed"}:
-                message = _desktop_message(client, event, recipient, recipients)
-                if message:
-                    items.append(message)
-                continue
-            plugin_read = plugin_reads.observe(event)
-            effect_labels.observe(event)
-            denied_preview = denied_file_previews.observe(event)
-            source_job = job_notice(event) if kind == "source.fact" else None
-            activity = owner_activity.observe(event, source_job if source_job and source_job.state in TERMINAL else None)
-            item_detail = None
-            verdict = decision(event, effect_targets)
-            if activity is not None:
-                role, text, item_detail = "activity", f"{activity.header} · {activity.text}", activity.detail
-                recipient = "core"
-                prior = activity_items.pop(activity.replace_sequence, None)
-                if prior is not None and kind == "source.fact":
-                    prior.update(text=text[:8000] + ("…" if len(text) > 8000 else ""), detail=item_detail)
-                    activity_items[activity.sequence] = prior
-                    continue
-                if prior is not None:
-                    items.remove(prior)
-            elif plugin_read:
-                role = "activity"
-                item_detail = plugin_read.detail
-                text = " · ".join(filter(None, ("Extension read", plugin_read.subject, plugin_read.reason)))
-                if recipient not in recipients:
-                    recipient = "core"
-            elif verdict and not verdict.auto_approved and kind not in {"approval.requested", "approval.closed"}:
-                if recipient not in recipients:
-                    recipient = "core"
-                role = "activity"
-                text, item_detail = decision_row(kind, data, verdict, effect_labels,
-                                                 plugin_reads.context(verdict.effect))
-                if installs is not None and kind == "effect.approved" and (state := installs.words(verdict.effect)):
-                    text = f"{text} · {state}"
-                if denied_preview is not None:
-                    text = f"{text.split(' · ', 1)[0]} · {denied_preview.summary(verdict, verdict.path)}"
-                    item_detail = denied_preview.inspection(verdict, event)
-            elif kind == "side.outcome" and _direct_quiet(events, data):
-                role, text = "activity", "No reply"
-            elif kind == "tool.started":
-                role, text = "activity", str(data["kind"]).replace("_", " ").capitalize()
-                tool_targets[(event.get("turn"), data.get("tool_id"))] = data.get("target")
-            elif kind == "tool.finished" and isinstance(data.get("replaced_by"), str) and data["replaced_by"]:
-                # A newer proposal replaced this call's proposal: nobody denied it (runtime c66d76bd1).
-                key = (event.get("turn"), data.get("tool_id"))
-                text = _replaced_tool_row(tool_targets.get(key), data.get("path"))
-                if (started := tool_items.get(key)) is not None:
-                    started["text"] = text
-                    continue
-                role = "activity"
-            elif kind == "effect.approval.refused" and (
-                    text := _approval_refused_row(data, effect_labels)) is not None:
-                role = "activity"
-            elif kind == "effect.invalidated" and data.get("reason") == "grant_revoked" and isinstance(
-                    data.get("effect"), str):
-                role = "activity"
-                text = _revoked_read_row(data, plugin_reads.context(data["effect"]))
-            elif kind in {"turn.finished", "approval.requested", "input.not_delivered", "input.withdrawn",
-                          "input.quarantined", "file.changed", "turn.reserved"}:
-                ended = data.get("outcome", {})
-                outcome = ended.get("kind") if isinstance(ended, dict) else ended
-                revoked = ended.get("plugin") if isinstance(ended, dict) else None  # SUB-591: only with `plugin_revoked`
-                if kind == "turn.finished" and outcome in {"completed", "success"}:
-                    continue
-                role = "activity"
-                text = {"approval.requested": "Approval requested",
-                        "turn.reserved": "Working", "file.changed": "Edited a file",
-                        "input.not_delivered": "Message not delivered", "input.withdrawn": "Message withdrawn",
-                        "input.quarantined": "Message delivery not confirmed",
-                        "turn.finished": _desktop_turn_status(outcome, data.get("fault"), revoked)}[kind]
-            else:
-                continue
+            if prior is not None:
+                items.remove(prior)
+        elif plugin_read:
+            role = "activity"
+            item_detail = plugin_read.detail
+            text = " · ".join(filter(None, ("Extension read", plugin_read.subject, plugin_read.reason)))
             if recipient not in recipients:
+                recipient = "core"
+        elif verdict and not verdict.auto_approved and kind not in {"approval.requested", "approval.closed"}:
+            if recipient not in recipients:
+                recipient = "core"
+            role = "activity"
+            text, item_detail = decision_row(kind, data, verdict, effect_labels,
+                                             plugin_reads.context(verdict.effect))
+            if installs is not None and kind == "effect.approved" and (state := installs.words(verdict.effect)):
+                text = f"{text} · {state}"
+            if denied_preview is not None:
+                text = f"{text.split(' · ', 1)[0]} · {denied_preview.summary(verdict, verdict.path)}"
+                item_detail = denied_preview.inspection(verdict, event)
+        elif kind == "side.outcome" and _direct_quiet(events, data):
+            role, text = "activity", "No reply"
+        elif kind == EventKind.CHECKPOINT_WRITTEN:
+            role, text = "activity", CHECKPOINT_LABEL
+            checkpoint_rows.append(event["seq"])
+        elif kind == EventKind.WAKE_FIRED and (woke := woke_words(data)) is not None:
+            role, text = "activity", woke
+        elif kind == "tool.started":
+            tool_rows.record_start(event)
+            role, text = "activity", ""  # Render once after settlement, including late exits.
+            tool_targets[(event.get("turn"), data.get("tool_id"))] = data.get("target")
+        elif kind == "tool.finished" and isinstance(data.get("replaced_by"), str) and data["replaced_by"]:
+            # A newer proposal replaced this call's proposal: nobody denied it (runtime c66d76bd1).
+            key = (event.get("turn"), data.get("tool_id"))
+            if key in tool_items:
+                tool_rows.superseded(*key, data.get("path"))
                 continue
-            item = {"seq": event["seq"], "turn": event.get("turn"), "recipient": recipient,
-                    "role": role, "text": text[:8000] + ("…" if len(text) > 8000 else "")}
-            if item_detail:
-                item["detail"] = item_detail
-            if activity is not None:
-                activity_items[activity.sequence] = item
-            if kind == "tool.started":
-                tool_items[(event.get("turn"), data.get("tool_id"))] = item
-            items.append(item)
+            text = _replaced_tool_row(tool_targets.get(key), data.get("path"))
+            role = "activity"
+        elif kind == "tool.finished":
+            started = tool_items.get((event.get("turn"), data.get("tool_id")))
+            if started is not None:
+                tool_rows.record_finish(event)
+            continue
+        elif kind == "effect.approval.refused" and (
+                text := _approval_refused_row(data, effect_labels)) is not None:
+            role = "activity"
+        elif kind == "effect.invalidated" and data.get("reason") == "grant_revoked" and isinstance(
+                data.get("effect"), str):
+            role = "activity"
+            text = _revoked_read_row(data, plugin_reads.context(data["effect"]))
+        elif kind in {"turn.finished", "approval.requested", "input.not_delivered", "input.withdrawn",
+                      "input.quarantined", "file.changed", "turn.reserved"}:
+            ended = data.get("outcome", {})
+            outcome = ended.get("kind") if isinstance(ended, dict) else ended
+            revoked = ended.get("plugin") if isinstance(ended, dict) else None  # SUB-591: only with `plugin_revoked`
+            if kind == "turn.finished" and outcome in {"completed", "success"}:
+                continue
+            role = "activity"
+            text = {"approval.requested": "Approval requested",
+                    "turn.reserved": WORKING, "file.changed": "Edited a file",
+                    "input.not_delivered": "Message not delivered", "input.withdrawn": "Message withdrawn",
+                    "input.quarantined": "Message delivery not confirmed",
+                    "turn.finished": _desktop_turn_status(outcome, data.get("fault"), revoked)}[kind]
+            if kind == "turn.finished" and outcome == "failed" and isinstance(data.get("fault"), dict):
+                from ..turn_failure import turn_failure_detail, turn_failure_meta
+
+                turn_id = event.get("turn")
+                turn_model = turn_models.get(turn_id)
+                turn_provider = data["fault"].get("service") or targets.get(recipient, {}).get("provider")
+                item_detail = turn_failure_detail(data["fault"], model=turn_model, provider=turn_provider)
+                fault_meta = turn_failure_meta(data["fault"], model=turn_model, provider=turn_provider)
+            else:
+                fault_meta = None
+        else:
+            continue
+        if recipient not in recipients:
+            continue
+        turn_end = None
+        if kind in {"turn.finished", "input.not_delivered"}:
+            ended = data.get("outcome", {})
+            outcome = ended.get("kind") if isinstance(ended, dict) else ended
+            turn_end = _desktop_turn_end(kind, outcome, data.get("fault"))
+        item = {"seq": event["seq"], "turn": event.get("turn"), "recipient": recipient,
+                "role": role, "text": text[:8000] + ("…" if len(text) > 8000 else "")}
+        if turn_end is not None:
+            item["turn_end"] = turn_end
+        if item_detail:
+            item["detail"] = item_detail
+        if kind == "turn.finished" and fault_meta:
+            item["fault_meta"] = fault_meta
+        if activity is not None:
+            activity_items[activity.sequence] = item
+        if kind == "tool.started":
+            tool_items[(event.get("turn"), data.get("tool_id"))] = item
+        if kind == EventKind.CHECKPOINT_WRITTEN:
+            # A step that ended, whose text opens like what a call printed.
+            item.update(call=CallState.ENDED.value, output=checkpoint_text(data))
+        if verdict or kind in {"approval.requested", "file.changed", EventKind.CHECKPOINT_WRITTEN}:
+            step_notes.add(event["seq"])
+        items.append(item)
+    if active_backfill:
+        items.sort(key=lambda r: (r.get("seq") is None, r.get("seq") or 0))
+    for item in items:
+        if item["seq"] in checkpoint_rows:
+            item["text"] = checkpoints.label(item["seq"])
+    tool_calls = tool_rows.settled(client)
+    for key, item in tool_items.items():
+        item.update(tool_calls[key].row().to_wire())
     opening = _desktop_opening(local, head.epoch, events, recipients)
     roster_events = _desktop_roster_events(local, head.epoch, owner, events)
-    if after != cursor or session.snapshot()[0].epoch != head.epoch:
+    if session.snapshot()[0].epoch != head.epoch:
         raise ValueError("desktop_history_changed")
     active = _desktop_active(reservations if reservations is not None else events, recipients)
     owner_steering, steering = _desktop_steering(
         events, active, reservations, model_view.get("steering") if bound_history is not None else None,
     )
-    hidden = _desktop_requeued(events)
-    items = [row for row in items if row["seq"] not in hidden]
-    queue = OwnerQueue((*getattr(local, "desktop_earlier_inputs", ()), *events))
+    hidden = _desktop_requeued(events) | _checkpoint_message_seqs(events)
+    current_plan = run_plan.desktop_current(local, head.epoch, cursor, window_start, events)
+    items = run_plan.coalesce([row for row in items if row["seq"] not in hidden])
+    from .desktop_thread_links import thread_link_frame
+
+    links, items = thread_link_frame(client, local.workspace, items)
+    journal = (*earlier_events, *events)
+    queue = OwnerQueue(journal)
+    items, queued_messages = split_queue(items, queue)
     mark_paused(items, {event["turn"]: event["seq"] for event in events
                         if event["kind"] == "turn.finished" and event.get("turn")}, queue.put_back)
     queued = {_desktop_role(role): count for role, count in queue.counts().items()}
     # A message that no pause holds starts at once, or after the turn that runs.
-    waiting = ({role: count for role, count in queued.items() if role in recipients}
-               if owner.get("provider_pauses") else {})
+    pauses = owner.get("provider_pauses") or ()
+    stopped = held_back(recipients, targets, pauses)
+    waiting = {role: count for role, count in queued.items() if role in stopped}
     held = {role for target in queue.holding() if (role := _desktop_role(target)) in recipients}
-    items = [row for row in items if not (row["role"] == "activity" and row["text"] == "Working"
-                                         and row["turn"] not in active)]
-    live = _desktop_live(local, cursor, active)
-    streaming = {row["recipient"] for row in live}
-    items = [row for row in items if not (row["role"] == "activity" and row["text"] == "Working"
-                                         and row["recipient"] in streaming)]
+    live = _desktop_live(local, cursor, active, journal)
+    began = {row["turn"]: row["seq"] for row in items if row["role"] == "activity" and row["text"] == WORKING}
+    # A pause of the provider holds what waits, so nothing starts.
+    starting = {_desktop_role(role) for role in queue.starting()} - stopped
+    now = live_rows(active, starting, recipients, ((turn, call) for (turn, _), call in tool_calls.items()), began, cursor)
+    # What runs now is in the live row, so it has no row among the finished steps.
+    in_live_row = {row["turn"] for row in now}
+    items = [row for row in items if not (row["role"] == "activity" and (
+        row["text"] == WORKING or row.get("call") == CallState.RUNNING and row["turn"] in in_live_row))]
+    turn = core_turn(active)
+    activity = read_live_activity(client.state, client.run, turn)
+    thinking = read_live_thinking(client.state, turn) if activity is None else None
+    with _local_lock(local):
+        waits = dict(getattr(local, "desktop_admission", {}))
+        if activity or thinking:
+            waits.pop(turn, None)
+            admission = getattr(local, "desktop_admission", None)
+            if isinstance(admission, dict):
+                admission.pop(turn, None)
+    show_slot_waits(waits, live=now)
+    if activity is None and thinking is None:
+        activity = response_wait(speeds, turn, now)
+    for row in now:
+        if thinking is not None and row["recipient"] == "core":
+            row["thought"] = thinking
     items.extend(live)
+    # A successful plan update already has a row. Keep failed attempts inspectable.
+    reported = {row.get("turn") for row in items if row.get("plan")}
+    covered = {item["seq"] for key, item in tool_items.items()
+               if key[0] in reported and item.get("call") == CallState.ENDED
+               and tool_targets.get(key) in ("update_plan", "synth_agents/update_plan")}
+    items = _enforce_temporal_order([row for row in items if row.get("seq") not in covered])
+    items.extend(now)
+    attach_views(client, items, tool_items, now)
+    attach_results(client, items, tool_items, now)
     items.extend(waiting_rows(waiting, set(active.values())))
     _name_reply_models(items, turn_models, targets.get("core", {}).get("model", ""))
     add_briefs((row for row in items if row["role"] == "agent"), "text")
     bounded, size = [], 0
     for item in reversed(items):
-        size += len(item["text"].encode()) + len(item.get("detail", "").encode())
+        size += sum(len(item.get(part, "").encode()) for part in ("text", "whole", "detail", "output"))
+        size += sum(len(line.encode()) for line in item.get("changed", ()))
+        for field in ("plan", "comparison"):
+            if field in item:
+                size += len(json.dumps(item[field]).encode())
         if size > 120000:
             break
         bounded.append(item)
+    steps = dict(earlier_calls)
+    steps.update({tool_items[key]["seq"]: call for key, call in tool_calls.items() if key in tool_items})
+    step_notes.update(earlier_notes)
+    has_earlier = len(bounded) != len(items) or earlier_has_more
+    earlier = []
+    if has_earlier:
+        earlier = desktop_history.earlier_results(local, head.epoch, cursor, raw_page_events, bounded)
+    else:
+        with _local_lock(local):
+            local.desktop_measurements = None
+    items = group_steps(bounded[::-1], steps, step_notes, speeds, active)
+    if getattr(client, "viewer", None) is None:
+        research_comparison.bind_answers(items, journal, client.run)
+    automations = automation_thread_payload(local)
+    items = with_cards(items, events, automations.get("automations_projection"))
+    from .. import extra_folder
     from ..account_usage import last_turn_price
-    from .automation_rpc import automation_thread_payload
+    from .approvals_off import approvals_off
     from .desktop_jobs import desktop_local_jobs, desktop_pack_runs
-    from .picker_bridge import desktop_thread_picker_payload
+    from .picker_bridge import desktop_thread_picker_payload, settings_revision
+    from .thread_states import last_finish
 
-    report = (owner.get("context_usage") or {}).get("last_report") or {}
     delegation = {}
     progress = agent_progress(local, head.epoch, owner, events, reservations or ())
     agents = _desktop_agents(client, owner, roster_events, targets, delegation, progress) + _desktop_swarms(events)
+    show_slot_waits(waits, agents=agents)
+    if SWARMS_OFFERED:
+        from .desktop_swarms import swarm_rows
+
+        agents += swarm_rows(client, local.workspace)
+    from .desktop_box_workflows import box_workflow_rows
+
+    box_workflows = box_workflow_rows(client, local.workspace, events)
+    agents += box_workflows
+    held_threads = held_by(held, targets, pauses)
+    name_holds(agents, held_threads)
     _last_replies(agents, items)
     add_briefs(agents, "result")
-    local_jobs = desktop_local_jobs(client, local.workspace) + desktop_pack_runs(client, events)
+    box_local_jobs = [
+        {
+            "id": row["id"],
+            "operation": "box_workflow",
+            "title": row["name"],
+            "state": row["state"],
+            "can_stop": client.viewer is None and bool(row.get("running")),
+            **({"elapsed_ms": int(row["elapsed_s"] * 1000)} if isinstance(row.get("elapsed_s"), (int, float)) else {}),
+        }
+        for row in box_workflows
+        if row.get("running")
+    ]
+    local_jobs = desktop_local_jobs(client, local.workspace) + desktop_pack_runs(client, events) + box_local_jobs
     unanswered = _unanswered(local).current(cursor, events)
-    return {"cursor": cursor, "opening": opening, "model_settings": _desktop_model_settings(targets),
-            "core_provider": targets.get("core", {}).get("provider") or owner["profile"].get("core"),
+    if not active and owner.get("profile_revision"):
+        if getattr(local, "pending_manual", False):
+            from .. import slash
+            try:
+                slash.permissions(client, owner["profile"], owner["profile_revision"], "manual")
+                local.pending_manual = False
+            except (RuntimeError, ValueError, OSError) as err:
+                logging.getLogger(__name__).debug("deferred manual retry: %s", err)
+        elif getattr(local, "pending_yolo", False):
+            from .. import slash
+            try:
+                slash.permissions(client, owner["profile"], owner["profile_revision"], "yolo")
+                local.pending_yolo = False
+            except (RuntimeError, ValueError, OSError) as err:
+                logging.getLogger(__name__).debug("deferred yolo retry: %s", err)
+    core_target_row = targets.get("core") or {}
+    core_prov_now = core_target_row.get("provider") or owner["profile"].get("core")
+    core_model_now = core_target_row.get("model") or ""
+    core_effort_now = core_target_row.get("effort")
+    prefs_sig = (client.run, core_prov_now, core_model_now, core_effort_now)
+    previous = getattr(local, "last_saved_prefs_sig", None)
+    if previous != prefs_sig and core_model_now:
+        try:
+            from .session_save_state import remember_thread_prefs
+            remember_thread_prefs(
+                local.workspace, client.run,
+                model=core_model_now or None,
+                provider=core_prov_now or None,
+                effort=core_effort_now if isinstance(core_effort_now, str) else None,
+                # Opening an older thread must not change what a fresh thread will use.
+                update_workspace=previous is not None and previous[0] == client.run,
+            )
+            local.last_saved_prefs_sig = prefs_sig
+        except (AttributeError, RuntimeError, ValueError, TypeError, OSError, KeyError) as err:
+            logging.getLogger(__name__).debug("remember_thread_prefs skipped: %s", err)
+    if (
+        getattr(local, "auto_allow", False)
+        and owner.get("pending_effects")
+        and _drain_auto_allow_approvals(local, client, owner)
+    ):
+        owner = client.send("owner_view")
+    finish = last_finish(events)
+    return {"cursor": cursor, "finished": None if finish is None else finish.to_wire(), "opening": opening, "model_settings": _desktop_model_settings(
+                targets, _answering_models(reservations if reservations is not None else events, active)),
+            "core_provider": core_prov_now, "stream_activity": activity,
             "manager_last_usage": _manager_last_usage(events),
             "last_price": last_turn_price(events, "core"),
             "manager_last_price": last_turn_price(events, "manager"),
-            "last_usage": {key: report[key] for key in ("input_tokens", "output_tokens") if key in report},
+            "last_usage": _core_last_usage(owner),
             "side_models": {role: target.get("model", "") for role, target in targets.items()},
             "agents": agents, "agents_reading": totals_partial(local), "local_jobs": local_jobs, **delegation,
-            **automation_thread_payload(local),
+            **automations,
             **desktop_thread_picker_payload(local, owner, targets, head.epoch),
-            "items": bounded[::-1], "model": targets.get("core", {}).get("model", ""),
+            **({"has_earlier": True} if has_earlier else {}),
+            **({"earlier_results": earlier} if earlier else {}),
+            "items": items, "run_plan": current_plan.plan, "run_plan_revision": current_plan.revision,
+            "model": targets.get("core", {}).get("model", ""),
             "active": active, "active_since": _desktop_active_since(reservations if reservations is not None else events, active),
             "owner_steering": owner_steering, "steering": steering,
-            "queued": queued.get("core", 0), "waiting": waiting,
+            "queued": queued.get("core", 0), "waiting": waiting, "queued_messages": queued_messages,
+            "queued_changes": queued_changes(targets.get("core", {}), running_model(active, turn_models)),
+            "compaction": context_meter(owner, core_target_row, checkpoints=checkpoints),
+            **desktop_timers(client.state, client.run),
+            "workspace_grants": _read_workspace_grants(local.workspace),
             "unanswered": None if unanswered is None else unanswered.question,
-            "resume": resumable(held, targets, owner.get("provider_pauses") or ()), "approval": _desktop_approval(
+            "resume": resumable(held, targets, pauses), "held": held_threads,
+            "approval": _desktop_approval(
                 client, owner, None, None, _closed_approvals(local), _superseded_approvals(local, events),
                 _revoked_approvals(local, events)),
             "manager_enabled": enabled, "manager_target": manager_target,
-            "permissions": owner["profile"].get("permissions", "manual")}
+            "permissions": owner["profile"].get("permissions", "manual"),
+            "approvals_off": approvals_off(owner, settings_revision(client.run, head.epoch, owner, targets.get("core"))),
+            "standing_approvals": _standing_rows(owner),
+            "extra_folder": extra_folder.shown(owner), "agent_box": agent_box.shown(owner),
+            "box_workflows": box_workflows,
+            "thread_links": links}
 
 
 def _dispatch_app_action(local, action, arguments):
+    from ..auth_session.service import AuthSessionService
     from ..plugins_ui.rpc import PLUGINS_RPC_ACTIONS, dispatch_plugins_rpc
     from .automation_rpc import (
         AUTOMATION_RPC_ACTIONS,
@@ -1789,9 +3567,15 @@ def _dispatch_app_action(local, action, arguments):
     )
     from .portals_bridge import PORTALS_RPC_ACTIONS, dispatch_portals_rpc
 
+    is_offline = bool(getattr(local, "offline", False)) or _env_offline()
+    strict_offline = bool(getattr(local, "strict_offline", False)) or _env_offline()
+    if is_offline and action in _OFFLINE_REFUSED_ACTIONS:
+        raise ValueError("offline")
     if action == "auth-session":
         from ..auth_session.pipe import dispatch_companion_auth_session
 
+        if getattr(local, "auth_session_service", None) is None:
+            local.auth_session_service = AuthSessionService(offline=strict_offline)
         return dispatch_companion_auth_session(local, arguments)
     if action in PLUGINS_RPC_ACTIONS:
         return dispatch_plugins_rpc(local, action, arguments)
@@ -1814,12 +3598,53 @@ def _dispatch_app_action(local, action, arguments):
 
         return dispatch_companion_rpc(local, action, arguments)
     from .owner import execute
+    if action == "desktop-opening-snapshot":
+        # Read the normal floating snapshot with all its owner and session checks. Only
+        # the separate panel projection can wait until the conversation is on screen.
+        if local.client.viewer is not None:
+            raise ValueError("desktop_owner_required")
+        if arguments:
+            raise ValueError("invalid_arguments")
+        result = execute(local, "snapshot", {"surface": "floating"})
+        if result.get("epoch") and result["binding"].get("status") == "unbound" and not result.get("views"):
+            result["panel_state"] = "deferred"
+        else:
+            _floating_panels(local.client, result)
+        return result
     if action == "desktop-resume":
         # Explicit local owner action only. Snapshot polling and attachment stay passive.
         if arguments:
             raise ValueError("invalid_arguments")
-        _reopen_saved_thread(local, project=True)
+        _reopen_saved_thread(local)
         result = {"resumed": True}
+    elif action == "desktop-thread-states":
+        from .thread_states import thread_states
+
+        if local.client.viewer is not None:
+            raise ValueError("desktop_owner_required")
+        return thread_states(arguments)
+    elif action == "desktop-recorded-threads":
+        from .recorded_threads import recorded_threads
+
+        if local.client.viewer is not None:
+            raise ValueError("desktop_owner_required")
+        return recorded_threads(arguments)
+    elif action == "desktop-offers":
+        from .composer_offers import composer_offers
+
+        if local.client.viewer is not None:
+            raise ValueError("desktop_owner_required")
+        return composer_offers(local, arguments)
+    elif action == "desktop-new-thread-model":
+        from .new_thread_model import new_thread_model
+
+        if local.client.viewer is not None:
+            raise ValueError("desktop_owner_required")
+        return new_thread_model(arguments, local.workspace, local.client.state)
+    elif action == "desktop-key-account":
+        from . import key_accounts
+
+        return key_accounts.act(local.client, arguments)
     elif action in _DESKTOP:
         result = _desktop_thread(local, action, arguments)
     else:
@@ -1873,11 +3698,25 @@ def serve_app(local, reader, writer, installer):
         _serve_app(local, reader, writer)
     finally:
         local.pack_installs.close()
+        auth_service = getattr(local, "auth_session_service", None)
+        if auth_service is not None and callable(getattr(auth_service, "cancel_all", None)):
+            try:
+                auth_service.cancel_all()
+            except Exception as err:  # noqa: BLE001 - best-effort cancellation during pipe shutdown
+                logging.getLogger(__name__).debug("auth_session_service.cancel_all skipped: %s", err)
+        with _local_lock(local):
+            sub = getattr(local, "desktop_subscription", None)
+            if sub is not None:
+                local.desktop_subscription = None
+        if sub is not None and callable(getattr(sub, "close", None)):
+            try:
+                sub.close()
+            except Exception as err:  # noqa: BLE001 - best-effort subscription close during pipe shutdown
+                logging.getLogger(__name__).debug("desktop_subscription.close skipped: %s", err)
 
 
 def _serve_app(local, reader, writer):
     """Negotiates `push.v1` at startup or keeps legacy request/response."""
-    from ..structured_approvals import ApprovalCoordinator
     from .bridge_stream import (
         BRIDGE_PROTOCOL_LEGACY,
         BRIDGE_PROTOCOL_PUSH_V1,
@@ -1889,8 +3728,7 @@ def _serve_app(local, reader, writer):
     )
     from .storage import canonical, decode
 
-    if not hasattr(local, "approval_coordinator"):
-        local.approval_coordinator = ApprovalCoordinator()
+    _ensure_approval_coordinator(local)
 
     first_raw = reader.readline(65537)
     if not first_raw or len(first_raw) > 65536 or not first_raw.endswith(b"\n"):

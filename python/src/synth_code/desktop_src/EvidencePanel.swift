@@ -42,57 +42,122 @@ final class EvidenceReportHost: NSHostingView<EvidenceReport> {
 
 private struct MeasuredReport: SwiftUI.View {
   let found: EvidenceDocument
+  @Environment(\.colorScheme) private var scheme
 
   var body: some SwiftUI.View {
     ScrollView {
       VStack(alignment: .leading, spacing: 12) {
         Text(verbatim: found.summary)
-        if let failure = found.failure { note(failure, .err) }
-        if let dropped = found.dropped { note("\(dropped.count) dropped: \(dropped.reason)", .warn) }
+          .font(.system(size: 13.5, weight: .medium))
+          .lineSpacing(2.5)
+        if let failure = found.failure { callout(failure, .err) }
+        if let dropped = found.dropped { callout("\(dropped.count) dropped: \(dropped.reason)", .warn) }
         if !found.rows.isEmpty {
           ViewThatFits(in: .horizontal) {
             EvidenceTable(found: found)
             ScrollView(.horizontal) { EvidenceTable(found: found) }
           }
+          .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+              .fill(Color(nsColor: .textBackgroundColor))
+              .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                  .strokeBorder(
+                    Color(white: scheme == .dark ? 0.27 : 0.87),
+                    lineWidth: 0.85)
+              )
+          )
+          .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
-        note([found.origin, found.measuredAt.map(Moment.exact)].compactMap { $0 }.joined(separator: " · "), .muted)
+        let provenance = [found.origin, found.measuredAt.map(Moment.exact)].compactMap { $0 }.joined(separator: " · ")
+        if !provenance.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            Divider().opacity(0.6)
+            note(provenance, .muted)
+          }
+          .padding(.top, 2)
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(16)
     }
   }
 
+  private func callout(_ text: String, _ tone: StateTone) -> some SwiftUI.View {
+    let tint = Color(nsColor: tone.color)
+    return HStack(spacing: 0) {
+      Rectangle()
+        .fill(tint)
+        .frame(width: 2.5)
+      Text(verbatim: text)
+        .font(.system(size: 12, weight: .medium))
+        .monospacedDigit()
+        .foregroundStyle(tint)
+        .textSelection(.enabled)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .background(tint.opacity(scheme == .dark ? 0.13 : 0.08))
+    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+  }
+
   private func note(_ text: String, _ tone: StateTone) -> some SwiftUI.View {
-    Text(verbatim: text).font(.system(size: 12)).foregroundStyle(Color(nsColor: tone.color)).textSelection(.enabled)
+    Text(verbatim: text)
+      .font(.system(size: 11.5))
+      .monospacedDigit()
+      .foregroundStyle(Color(nsColor: tone.color))
+      .textSelection(.enabled)
   }
 }
 
 private struct EvidenceTable: SwiftUI.View {
   let found: EvidenceDocument
+  @Environment(\.colorScheme) private var scheme
+
+  private var headerSurface: Color {
+    Color(white: scheme == .dark ? 0.16 : 0.968)
+  }
 
   var body: some SwiftUI.View {
+    let lastColumnKey = found.columns.last?.key
     Grid(horizontalSpacing: 0, verticalSpacing: 0) {
       GridRow {
         Text(verbatim: EvidenceDocument.rowHeading(view: found.view))
-          .foregroundStyle(.secondary).fontWeight(.medium)
+          .foregroundStyle(.secondary)
+          .fontWeight(.semibold)
+          .padding(.leading, 10)
           .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+          .background(headerSurface)
         ForEach(found.columns, id: \.key) { column in
-          cell("\(column.label) (\(column.unit))").foregroundStyle(.secondary).fontWeight(.medium)
+          cell("\(column.label) (\(column.unit))", trailingEdge: column.key == lastColumnKey)
+            .foregroundStyle(.secondary)
+            .fontWeight(.semibold)
+            .background(headerSurface)
         }
       }
       .accessibilityHidden(true)
       ForEach(found.rows) { row in
-        Divider()
+        Divider().opacity(0.6)
         GridRow {
           Text(verbatim: row.label)
+            .fontWeight(row.id == found.selected ? .semibold : .regular)
             .lineLimit(1)
+            .padding(.leading, 10)
             .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
             .background(ground(row))
+            .overlay(alignment: .leading) {
+              if row.id == found.selected {
+                Rectangle()
+                  .fill(Color(nsColor: StateTone.accent.color))
+                  .frame(width: 2.5)
+              }
+            }
             .help(row.label)
             .accessibilityLabel(row.spoken)
             .accessibilityAddTraits(row.id == found.selected ? .isSelected : [])
-          ForEach(Array(zip(found.columns, row.readings)), id: \.0.key) { _, reading in
-            cell(reading.text)
+          ForEach(Array(zip(found.columns, row.readings)), id: \.0.key) { column, reading in
+            cell(reading.text, trailingEdge: column.key == lastColumnKey)
               .foregroundStyle(reading.isMissing ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
               .background(ground(row))
               .help(reading.spoken)
@@ -104,16 +169,17 @@ private struct EvidenceTable: SwiftUI.View {
     .font(.system(size: 12).monospacedDigit())
   }
 
-  private func cell(_ text: String) -> some SwiftUI.View {
+  private func cell(_ text: String, trailingEdge: Bool) -> some SwiftUI.View {
     Text(verbatim: text)
       .lineLimit(1)
       .fixedSize()
       .padding(.leading, 20)
+      .padding(.trailing, trailingEdge ? 10 : 0)
       .frame(maxWidth: .infinity, minHeight: 28, alignment: .trailing)
   }
 
   private func ground(_ row: EvidenceDocument.Row) -> Color {
-    row.id == found.selected ? Color(nsColor: StateTone.accent.color).opacity(0.12) : .clear
+    row.id == found.selected ? Color(nsColor: StateTone.accent.color).opacity(0.13) : .clear
   }
 }
 
@@ -172,14 +238,17 @@ struct PillEvidence: SwiftUI.View {
       TimelineView(.periodic(from: .now, by: 30)) { context in
         let face = found.pillFace(now: context.date)
         HStack(spacing: 6) {
+          Circle()
+            .fill(Color(nsColor: face.tone.color))
+            .frame(width: 5.5, height: 5.5)
           Text(verbatim: face.text)
-            .fontWeight(.medium)
+            .fontWeight(.semibold)
             .foregroundStyle(Color(nsColor: face.tone.color))
           Text(verbatim: found.pill.text).truncationMode(.tail)
           Spacer(minLength: 0)
         }
         .lineLimit(1)
-        .font(.system(size: 12))
+        .font(.system(size: 12).monospacedDigit())
       }
     }
   }

@@ -37,11 +37,11 @@ struct CodeScreen {
   private var pendingWrap = false
   private var style = Style()
   private var sequence: [UInt8] = []
+  private var stringLength = 0
+  private static let maxStringLength = 4096
   private var utf8: [UInt8] = []
   private var expected = 0
   private var last = " "
-  // A GUI process can start in the C locale even when its child uses UTF-8.
-  private static let locale = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", nil)
 
   init(columns: Int, rows: Int) {
     resize(columns: columns, rows: rows)
@@ -123,8 +123,13 @@ struct CodeScreen {
   }
 
   mutating func consume(_ data: Data) {
-    let prior = uselocale(Self.locale)
-    defer { uselocale(prior) }
+    // A GUI process can start in the C locale even when its child uses UTF-8.
+    let locale = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", nil)
+    let prior = uselocale(locale)
+    defer {
+      uselocale(prior)
+      if let locale { freelocale(locale) }
+    }
     for byte in data {
       switch state {
       case .text:
@@ -158,7 +163,7 @@ struct CodeScreen {
         state = .text
         switch byte {
         case 91: sequence.removeAll(keepingCapacity: true); state = .control
-        case 80, 88, 93...95: state = .string
+        case 80, 88, 93...95: stringLength = 0; state = .string
         case 35, 37, 40...47: state = .charset
         case 55: saved = (x, y)
         case 56: move(saved.0, saved.1)
@@ -180,9 +185,40 @@ struct CodeScreen {
       case .overflow: if (64...126).contains(byte) { state = .text }
       case .charset: state = .text
       case .string:
-        if byte == 7 { state = .text }
-        if byte == 27 { state = .endString }
-      case .endString: state = byte == 92 ? .text : .string
+        if byte == 7 || byte == 24 || byte == 26 {
+          state = .text
+          stringLength = 0
+        } else if byte == 27 {
+          state = .endString
+        } else {
+          stringLength += 1
+          if stringLength >= Self.maxStringLength {
+            state = .text
+            stringLength = 0
+          }
+        }
+      case .endString:
+        if byte == 92 {
+          state = .text
+          stringLength = 0
+        } else if byte == 27 {
+          stringLength += 1
+          if stringLength >= Self.maxStringLength {
+            state = .text
+            stringLength = 0
+          }
+        } else if byte == 7 || byte == 24 || byte == 26 {
+          state = .text
+          stringLength = 0
+        } else {
+          stringLength += 2
+          if stringLength >= Self.maxStringLength {
+            state = .text
+            stringLength = 0
+          } else {
+            state = .string
+          }
+        }
       }
     }
   }

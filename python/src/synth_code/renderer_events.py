@@ -50,11 +50,26 @@ class EventKind(StrEnum):
     APPROVAL_CLOSED = "approval.closed"
     APPROVAL_GRANT_CLEARED = "approval.grant.cleared"
     APPROVAL_GRANT_SET = "approval.grant.set"
+    BOX_STARTED = "box.started"
+    BOX_COPIED_BACK = "box.copied_back"
+    BOX_AGENT_STARTED = "box.agent_started"
+    BOX_AGENT_FINISHED = "box.agent_finished"
+    BOX_AGENT_COPIED_BACK = "box.agent_copied_back"
+    SESSION_LABEL_RAISED = "session.label_raised"
+    FOLDER_GRANTED = "folder.granted"
+    FOLDER_REMOVED = "folder.removed"
     APPROVAL_REFUSED = "approval.refused"
     APPROVAL_REQUESTED = "approval.requested"
     APPROVAL_RESOLVED = "approval.resolved"
+    # The summary a long turn wrote for itself: one quiet row, never a reply (context_checkpoint.py).
+    CHECKPOINT_WRITTEN = "step.checkpoint_written"
+    GOAL_CHANGED = "goal.changed"
+    PLAN_UPDATED = "plan.updated"
+    RESEARCH_COMPARISON = "research.comparison"
+    RESEARCH_COMPARISON_REJECTED = "research.comparison.rejected"
     CONFIG_CHANGED = "config.changed"
     CONTEXT_COMPACTED = "context.compacted"
+    CONTEXT_CHECKPOINT = "context.checkpoint"
     # A file of the opened folder that was not read: one lasting row per file (owner_activity.py).
     PROJECT_FILE_REFUSED = "project_file.refused"
     CORE_MODEL_CHANGED = "core.model.changed"
@@ -101,6 +116,8 @@ class EventKind(StrEnum):
     REASONING_SUMMARY = "reasoning.summary"
     ROW_SET_ASIDE = "row.set_aside"
     RUN_FINISHED = "run.finished"
+    RUN_FORKED = "run.forked"
+    HISTORY_CARRIED = "history.carried"
     SIDE_INTERVENTION_UNRESOLVED = "side.intervention.unresolved"
     SIDE_RECOMMENDATION = "side.recommendation"
     SOURCE_FACT = "source.fact"
@@ -157,7 +174,11 @@ def _ignored(reason: str, *kinds: str) -> dict[str, str]:
 IGNORED_KINDS: Mapping[str, str] = {
     "automation.changed": "The automation's row and history show it.",
     "automation.transitioned": "The automation's row and history show it.",
+    "monitor.created": "The check's card and row show it.",
+    "capacity.expanded": "The card that the person answered names the new limit.",
+    "step.checkpoint_forced": "The person's own press; the compaction and the new settings that follow have their rows.",
     "automation.job.settled": "The automation's step or state shows how its command ended.",
+    "swarm.completed": "The row of the swarm shows how it ended.",
     "portal.changed": "Mounted readers project these revisions directly.",
     "manager.opened": "The private Manager session appears in the owner session list.",
     "manager.assigned": "The owner sees the assigned agent in Manager sessions.",
@@ -200,8 +221,6 @@ IGNORED_KINDS: Mapping[str, str] = {
                "core.profile.restored"),
     **_ignored("settings echo; config.changed carries the visible change",
                "settings.queued", "settings.applied"),
-    **_ignored("compaction bookkeeping; context.compacted is the visible divider",
-               "context.checkpoint"),
     **_ignored("MCP bridge bookkeeping (digests and sizes only); the kind:mcp tool row is visible",
                "mcp.catalog.pinned", "mcp.call.settled"),
     **_ignored("MCP server line for the system prompt (outcome and digest only)", "mcp.servers.line"),  # lane:mcpinteg
@@ -235,7 +254,7 @@ IGNORED_KINDS: Mapping[str, str] = {
     **_ignored("adapter step protocol; tool.* and approval.* carry the visible rows",
                "step.requested", "step.answered", "step.closed", "tool.settled"),
     **_ignored("long-turn context plan (owner 2026-12-11); the model's context only, the journal "
-               "keeps every output and the checkpoint step's own text renders as its message",
+               "keeps every output, and step.checkpoint_written is the visible row",
                "step.outputs_hidden", "step.checkpoint_requested", "step.checkpoint_applied",
                "step.completed_empty", "step.output_limit"),
     **_ignored("the owner's refused monitor control; the footer already shows it, the journal keeps the code",
@@ -276,6 +295,12 @@ IGNORED_KINDS: Mapping[str, str] = {
                "source.registered"),
     **_ignored("memory provenance (SYN-6247): which MEMORY.md revision a session read; not conversation content",
                "memory.read.recorded"),
+    **_ignored("the other projects whose shared notes a run was shown (SUB-1520); each model request names them",
+               "memory.projects.read"),
+    **_ignored("what a run has read (SUB-1528); the card of an outside action in an unattended turn says it",
+               "run.marked"),
+    **_ignored("the reviewer's advice on a waiting action (SUB-1539); the card says it",
+               "auto_approve.reviewed"),
     **_ignored("per-monitor mutations are part of the same owner transaction as the monitor.control row",
                "monitor.paused", "monitor.resumed"),
     **_ignored("launcher custody binding; the settlement or Jobs source supplies the visible state",
@@ -385,6 +410,11 @@ class ReasoningSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class CheckpointWritten:
+    step: int
+
+
+@dataclass(frozen=True, slots=True)
 class ToolFinished:
     tool_id: str
     outcome: ToolOutcome
@@ -394,6 +424,7 @@ class ToolFinished:
     omitted_lines: int
     retained: bool
     projected: bool
+    folder: str = ""
 
     @classmethod
     def decode(
@@ -408,6 +439,7 @@ class ToolFinished:
             fields["omitted_lines"],
             bool(fields.get("pin") or fields.get("touched")),
             projected,
+            fields.get("folder") or "",
         )
 
 
@@ -501,6 +533,7 @@ class TurnFinished:
 TranscriptPayload = (
     MessageCompleted
     | ReasoningSummary
+    | CheckpointWritten
     | ToolStarted
     | ToolFinished
     | FileChanged
@@ -581,6 +614,8 @@ def _transcript(event: Mapping[str, Any], kind: EventKind) -> TranscriptPayload 
             return MessageCompleted.decode(display)
         case EventKind.REASONING_SUMMARY:
             return ReasoningSummary(data["item"], display["text"])
+        case EventKind.CHECKPOINT_WRITTEN:
+            return CheckpointWritten(data["step"])
         case EventKind.TOOL_STARTED:
             tool_id = display["tool_id"]
             finish = display["finish"] if row is not None else None

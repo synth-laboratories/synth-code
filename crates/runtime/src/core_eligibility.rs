@@ -17,6 +17,7 @@ use tokio::{
 
 use crate::{
     domain_refusal::DomainRefusalCode,
+    edition::{EDITION, Edition},
     fault::Refusal,
     protocol,
     step_loop::StepJournal,
@@ -202,7 +203,7 @@ pub(crate) async fn recheck(provider: &str, model: &str) -> Option<CheckedDenial
 
 /// The current denial, rechecked, when `request` would send to the Core route it covers.
 pub(crate) async fn checked_denial(journal: &crate::journal_actor::Journal, request: &protocol::Request) -> Result<Option<CheckedDenial>> {
-    let protocol::Command::SubmitInput(submission) = &request.command else {
+    let protocol::Command::SubmitInput(protocol::OwnerInput { submission, .. }) = &request.command else {
         return Ok(None);
     };
     if submission.target.0 != "core" || !has_denial() {
@@ -244,6 +245,9 @@ pub(crate) async fn watch() {
     let mut next_observe = Instant::now();
     loop {
         interval.tick().await;
+        if is_offline() {
+            continue;
+        }
         let now = Instant::now();
         let (interest, prior) = match STATE.lock() {
             Ok(state) => (state.interested(now), state.current(now).cloned()),
@@ -277,21 +281,47 @@ pub(crate) async fn watch() {
     }
 }
 
-fn native_program() -> Option<OsString> {
-    // Explicit routes cannot inherit the managed account's denial.
-    if [
-        "SYNTH_CODE_INFERENCE_GRANT_FILE",
-        "SYNTH_CODE_INFERENCE_SESSION",
-        "SYNTH_CODE_SHOAL_ORIGIN",
-        "SYNTH_CODE_CUSTOMER_KEY",
-        "SYNTH_CODE_FIXTURE",
-        "SYNTH_API_KEY",
-        "SYNTH_QUALIFY_SHOAL_ORIGIN",
-        "SYNTH_QUALIFY_TWIN",
-    ].into_iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())) {
+const BETA_ROUTES: [&str; 5] = [
+    "SYNTH_CODE_INFERENCE_GRANT_FILE",
+    "SYNTH_CODE_INFERENCE_SESSION",
+    "SYNTH_CODE_SHOAL_ORIGIN",
+    "SYNTH_CODE_CUSTOMER_KEY",
+    "SYNTH_CODE_FIXTURE",
+];
+
+pub(crate) fn offline_value(value: Option<&OsStr>) -> bool {
+    let Some(text) = value.and_then(OsStr::to_str) else {
+        return false;
+    };
+    matches!(text.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+pub(crate) fn is_offline() -> bool {
+    offline_value(std::env::var_os("SYNTH_CODE_OFFLINE").as_deref())
+}
+
+fn explicit_route(edition: Edition, read: impl Fn(&str) -> Option<OsString>) -> bool {
+    // Python ignores a marker without an origin. Any supplied origin is either
+    // a validated loopback route or a refusal, never a managed account route.
+    if read("SYNTH_QUALIFY_SHOAL_ORIGIN").is_some() {
+        return true;
+    }
+    let present = |name: &str| read(name).is_some_and(|value| !value.is_empty());
+    present("SYNTH_API_KEY") || (edition == Edition::Beta && BETA_ROUTES.into_iter().any(present))
+}
+
+fn native_program_with(edition: Edition, read: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+    if offline_value(read("SYNTH_CODE_OFFLINE").as_deref()) {
         return None;
     }
-    std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").filter(|program| !program.is_empty())
+    if explicit_route(edition, &read) {
+        return None;
+    }
+    read("SYNTH_CODE_PROVIDER_PYTHON").filter(|program| !program.is_empty())
+}
+
+fn native_program() -> Option<OsString> {
+    native_program_with(EDITION, |name| std::env::var_os(name))
 }
 
 async fn scope(program: &OsStr) -> Option<Scope> {
@@ -357,6 +387,35 @@ async fn query(program: &OsStr, operation: Operation, deadline: Duration) -> Res
 mod tests {
     use super::*;
 
+    #[test]
+    fn public_route_ignores_internal_overrides() {
+        for key in BETA_ROUTES {
+            let read = |name: &str| (name == key).then(|| OsString::from("value"));
+            assert!(explicit_route(Edition::Beta, read));
+            assert!(!explicit_route(Edition::Public, read));
+        }
+        for edition in [Edition::Beta, Edition::Public] {
+            assert!(explicit_route(edition, |name| (name == "SYNTH_API_KEY").then(|| "key".into())));
+            assert!(!explicit_route(edition, |_| None));
+        }
+    }
+
+    #[test]
+    fn qualification_marker_alone_does_not_suppress_account_observation() {
+        for edition in [Edition::Beta, Edition::Public] {
+            for marker in [None, Some(""), Some("wrong"), Some("loopback-shoal-v1")] {
+                for origin in [None, Some(""), Some("invalid"), Some("http://127.0.0.1:8123")] {
+                    let route = explicit_route(edition, |name| match name {
+                        "SYNTH_QUALIFY_TWIN" => marker.map(OsString::from),
+                        "SYNTH_QUALIFY_SHOAL_ORIGIN" => origin.map(OsString::from),
+                        _ => None,
+                    });
+                    assert_eq!(route, origin.is_some());
+                }
+            }
+        }
+    }
+
     fn managed_scope() -> Scope {
         Scope {
             profile_name: "production".to_owned(),
@@ -408,5 +467,29 @@ mod tests {
         assert_eq!(state.current(now), Some(&latest));
         state.invalidate(&latest);
         assert!(state.current(now).is_none());
+    }
+
+    #[test]
+    fn offline_mode_suppresses_native_program_and_poll_loop() {
+        for truthy in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(offline_value(Some(OsStr::new(truthy))), "{truthy}");
+            for edition in [Edition::Beta, Edition::Public] {
+                let program = native_program_with(edition, |name| match name {
+                    "SYNTH_CODE_OFFLINE" => Some(OsString::from(truthy)),
+                    "SYNTH_CODE_PROVIDER_PYTHON" => Some(OsString::from("/usr/bin/python3")),
+                    _ => None,
+                });
+                assert_eq!(program, None, "offline={truthy} must disable core_eligibility::watch");
+            }
+        }
+        for falsy in [None, Some(""), Some("0"), Some("false"), Some("no"), Some("off")] {
+            assert!(!offline_value(falsy.map(OsStr::new)), "{falsy:?}");
+            let program = native_program_with(Edition::Public, |name| match name {
+                "SYNTH_CODE_OFFLINE" => falsy.map(OsString::from),
+                "SYNTH_CODE_PROVIDER_PYTHON" => Some(OsString::from("/usr/bin/python3")),
+                _ => None,
+            });
+            assert_eq!(program, Some(OsString::from("/usr/bin/python3")));
+        }
     }
 }

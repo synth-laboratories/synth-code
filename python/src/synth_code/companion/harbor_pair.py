@@ -9,16 +9,16 @@ from __future__ import annotations
 
 import os
 from pathlib import PurePosixPath
-from typing import Annotated, TypeVar
+from typing import TYPE_CHECKING, Annotated, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-
-from synth_code_plugins.hillclimb.comparison import Case, Measurement, Pair
-from synth_code_plugins.hillclimb.local_index import snapshot
 
 from . import evidence
 from .pairing import Id, Sha
 from .storage import Closed, Local, canonical, decode, digest, key, read, replace
+
+if TYPE_CHECKING:
+    from synth_code_plugins.hillclimb.comparison import Measurement, Pair
 
 __all__ = ["Jobs", "document", "register"]
 
@@ -70,6 +70,8 @@ R = TypeVar("R", bound=_Receipt)
 
 
 def _receipt(local: Local, path: PurePosixPath, kind: type[R]) -> R:
+    from synth_code_plugins.hillclimb.local_index import snapshot
+
     data, _ = snapshot(local.workspace, str(path))
     try:
         return kind.model_validate(decode(data))
@@ -79,6 +81,8 @@ def _receipt(local: Local, path: PurePosixPath, kind: type[R]) -> R:
 
 def _measured(local: Local, folder: str) -> tuple[Measurement, str]:
     """One job's scores by task, and the digest of the receipts they come from."""
+    from synth_code_plugins.hillclimb.comparison import Case, Measurement
+
     place = PurePosixPath(folder)
     job = _receipt(local, place / "result.json", _Job)
     if job.finished_at is None:
@@ -105,6 +109,8 @@ def _measured(local: Local, folder: str) -> tuple[Measurement, str]:
 
 
 def document(local: Local, jobs: Jobs) -> Pair:
+    from synth_code_plugins.hillclimb.comparison import Pair
+
     (baseline, before), (candidate, after) = _measured(local, jobs.baseline), _measured(local, jobs.candidate)
     return Pair(producer=candidate.candidate, request_sha256=digest(f"{before}{after}".encode()), baseline=baseline,
                 candidate=candidate, protected=jobs.protected or [row.case for row in baseline.rows])

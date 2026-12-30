@@ -9,12 +9,10 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from .account_http import SERVICE_HTTP, AdapterCode
-from .synth_authority import AuthorityRefusal
+from .account_http import CREDENTIAL_UNAVAILABLE, SERVICE_HTTP, AdapterCode, AdapterError
+from .sign_in_token import AuthorityRefusal
 
-__all__ = ["AccountCheck", "signed_in_unchecked_line"]
-
-_CREDENTIAL_UNAVAILABLE = "customer_credential_unavailable"
+__all__ = ["AccountCheck", "sign_in_undecided", "signed_in_unchecked_line", "still_signed_in", "synth_unreachable"]
 
 
 class AccountCheck(StrEnum):
@@ -34,7 +32,7 @@ class AccountCheck(StrEnum):
             return cls.NO_ANSWER
         if code.base == AuthorityRefusal.CREDENTIAL_STORE_BUSY:
             return cls.STORE_BUSY
-        if code.base == _CREDENTIAL_UNAVAILABLE:
+        if code.base == CREDENTIAL_UNAVAILABLE:
             return _CREDENTIAL_CAUSES.get(code.detail or "", cls.UNREADABLE)
         if code.base == SERVICE_HTTP and code.status is not None:
             if code.status >= 500:
@@ -84,6 +82,25 @@ _PASSING = frozenset(
         AccountCheck.STORE_BUSY,
     }
 )
+
+
+def sign_in_undecided(code: AdapterCode) -> bool:
+    """Whether no token could be had just now, while the saved sign-in still holds."""
+    undecided = (CREDENTIAL_UNAVAILABLE, AuthorityRefusal.CREDENTIAL_STORE_BUSY)
+    return code.base in undecided and AccountCheck.of(code).passes
+
+
+def synth_unreachable(error: AdapterError) -> bool:
+    """Whether an account call failed because Synth did not serve it, or another program held the sign-in."""
+    check = AccountCheck.of(error.kind)
+    return check.passes and check is not AccountCheck.RATE_LIMITED
+
+
+def still_signed_in(code: AdapterCode) -> str:
+    """What to say of a sign-in for which ``sign_in_undecided`` holds."""
+    check = AccountCheck.of(code)
+    said = "Synth cannot be reached" if check is AccountCheck.NO_ANSWER else check.cause
+    return f"{said}. You are still signed in."
 
 
 def signed_in_unchecked_line(code: AdapterCode, *, login: str) -> str:

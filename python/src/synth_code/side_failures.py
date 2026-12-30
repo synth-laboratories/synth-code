@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from .provider_fault import Code
 from .renderer_events import TurnOutcome
 
 __all__ = ["SideFailures"]
@@ -27,6 +28,9 @@ class SideFailures:
         if outcome not in _UNSUCCESSFUL:
             if outcome is TurnOutcome.COMPLETED and (finished.get("usage") or finished.get("message_ids")):
                 self._told.pop(role, None)
+            return False
+        fault = finished.get("fault")
+        if isinstance(fault, Mapping) and fault.get("code") in (Code.SIGNED_OUT, Code.ACCESS_DENIED):
             return False
         if self._told.get(role) == cause:
             return False

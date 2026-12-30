@@ -119,30 +119,40 @@ fn rejects_unknown_fields_and_incompatible_schema() {
 }
 
 #[test]
-fn bundled_entries_cover_all_ten_models_and_paginate_deterministically() -> Result<()> {
+fn bundled_entries_cover_every_model_and_paginate_deterministically() -> Result<()> {
     let entries = bundled_documented_entries();
-    assert_eq!(entries.len(), 10);
+    assert_eq!(entries.len(), 20);
+    let draft = entries
+        .iter()
+        .find(|entry| entry.identity.model_id == "Inkling-2-Mini-DFlash2")
+        .ok_or_else(|| anyhow::anyhow!("missing retirement record for draft weights"))?;
+    assert!(draft.visibility.hidden);
+    assert_eq!(draft.visibility.lifecycle, ModelLifecycle::ShutDown);
+    assert!(!draft.visibility.default);
     for entry in &entries {
         entry.validate()?;
         assert!(!entry.authorization.authorized);
         assert_eq!(entry.authorization.authority_source, AuthoritySource::ProviderAdvisory);
     }
 
-    let (page1, cursor1, total) =
-        paginate_entries(entries.clone(), "rev-1", None, true, true, None, 4)?;
-    assert_eq!(total, 10);
-    assert_eq!(page1.len(), 4);
-    assert!(cursor1.is_some());
-
-    let (page2, cursor2, _) =
-        paginate_entries(entries.clone(), "rev-1", None, true, true, cursor1.as_deref(), 4)?;
-    assert_eq!(page2.len(), 4);
-    assert!(cursor2.is_some());
-
-    let (page3, cursor3, _) =
-        paginate_entries(entries, "rev-1", None, true, true, cursor2.as_deref(), 4)?;
-    assert_eq!(page3.len(), 2);
-    assert!(cursor3.is_none());
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut cursor1: Option<String> = None;
+    loop {
+        let (page, next, total) =
+            paginate_entries(entries.clone(), "rev-1", None, true, true, cursor.as_deref(), 4)?;
+        assert_eq!(total, entries.len());
+        assert!(!page.is_empty() && page.len() <= 4);
+        seen.extend(page.into_iter().map(|e| e.identity.model_id));
+        if cursor1.is_none() {
+            cursor1 = next.clone();
+        }
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), entries.len());
 
     assert!(matches!(
         decode_cursor(cursor1.as_deref().unwrap_or(""), "rev-other"),

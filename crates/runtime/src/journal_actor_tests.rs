@@ -47,8 +47,9 @@ struct TestDirectory(PathBuf);
 impl TestDirectory {
     fn create() -> Result<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::current_dir()?.join(format!(
-            ".journal-test-{}-{}",
+        // Another test can be moving this process between folders that it then deletes.
+        let path = std::env::temp_dir().join(format!(
+            "journal-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -499,6 +500,7 @@ fn approvals_pending_effects_carry_shape_in_journal_order() -> Result<()> {
     assert_eq!(pending[0]["bytes"], 1);
     assert_eq!(pending[0]["phase"], "proposed");
     assert_eq!(pending[0]["tool"], "owner_edit");
+    assert_eq!(pending[0]["persons_alone"], false);
     assert!(pending[0]["step"].is_null());
     assert!(pending[0]["call_id"].is_null());
     assert_eq!(pending[0]["run"], RUN);
@@ -674,6 +676,27 @@ fn owner_view_context_usage_preserves_report_source_and_unknown_counts() -> Resu
     assert_eq!(report["cached_tokens"], 0);
     assert_eq!(report["output_tokens"], 9);
     assert!(report["reasoning_tokens"].is_null());
+
+    // A later answer that was cut off has no count, and the older count is not its own.
+    let finish = |offset: i64, payload: &str| -> Result<_> {
+        db.execute(
+            "INSERT INTO events(run,seq,kind,cause,payload) VALUES(?1,?2,'turn.finished',0,?3)",
+            rusqlite::params![RUN, seq + offset, payload],
+        )?;
+        Ok(view()?["context_usage"].clone())
+    };
+    assert!(stepped["context_usage"]["unreported"].is_null(), "the last answer has its count");
+    let refused = finish(5, r#"{"role":"core","outcome":{"kind":"refused"}}"#)?;
+    assert!(refused["unreported"].is_null(), "a refused turn asked nothing");
+    let cut = finish(6, r#"{"role":"core","outcome":{"kind":"cancelled"},
+        "completed_step_usage":{"failed_attempt_usage":"unavailable"}}"#)?;
+    assert_eq!(cut["last_report"]["seq"], seq + 4);
+    assert_eq!((&cut["unreported"]["seq"], &cut["unreported"]["outcome"]), (&(seq + 6).into(), &"cancelled".into()));
+    let kept = finish(7, r#"{"role":"core","outcome":{"kind":"failed"},
+        "completed_step_usage":{"failed_attempt_usage":"retained_in_completed_steps"}}"#)?;
+    assert!(kept["unreported"].is_null(), "the failed request itself was counted");
+    let counted = finish(8, r#"{"role":"core","outcome":{"kind":"completed"},"usage":{"input_tokens":80}}"#)?;
+    assert!(counted["unreported"].is_null() && counted["last_report"]["input_tokens"] == 80);
     Ok(())
 }
 
@@ -826,4 +849,72 @@ fn owner_view_context_lists_latest_turn_docs_per_role_and_turn_documents() -> Re
     assert!(glyph["guides"].as_array().is_some_and(|guides| guides.iter().any(|guide| guide == "glyph-views")));
     assert!(!plugins.iter().any(|plugin| plugin["name"] == "temper"), "the runtime is no plugin");
     Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_and_checkpoint_truncates_wal_and_preserves_events() -> Result<()> {
+    let directory = TestDirectory::create()?;
+    let db = journal::open(&directory.0)?;
+    let (actor, mut writer_task) = Journal::start(db, &directory.0, CommitHints::default())?;
+    ask(&actor, Command::Start).await?;
+    for index in 0..64 {
+        ask(&actor, record(&format!("fact-{index}"), 1)).await?;
+    }
+    let wal_path = directory.0.join("journal.sqlite-wal");
+    let before_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(before_len > 0, "expected non-empty WAL before clean shutdown");
+    actor.shutdown_and_checkpoint(&mut writer_task).await;
+    let after_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(after_len, 0, "expected WAL to be absent or truncated to 0 bytes");
+    assert!(!directory.0.join("journal.sqlite-shm").exists(), "expected -shm cleaned up on close");
+    let check_db = Connection::open_with_flags(
+        directory.0.join("journal.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let integrity: String = check_db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    assert_eq!(integrity, "ok");
+    let count: i64 = check_db.query_row("SELECT count(*) FROM events WHERE run=?1", [RUN], |row| row.get(0))?;
+    assert_eq!(count, 66);
+    Ok(())
+}
+
+#[test]
+fn final_checkpoint_sets_a_short_wait() -> Result<()> {
+    let directory = TestDirectory::create()?;
+    let db = journal::open(&directory.0)?;
+    db.execute_batch("CREATE TABLE sample(n INTEGER); INSERT INTO sample VALUES(1);")?;
+    let reader = Connection::open_with_flags(
+        directory.0.join("journal.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    reader.execute_batch("BEGIN")?;
+    let count = |conn: &Connection| conn.query_row("SELECT count(*) FROM sample", [], |row| row.get::<_, i64>(0));
+    assert_eq!(count(&reader)?, 1);
+    db.execute_batch("INSERT INTO sample VALUES(2)")?;
+
+    let (busy, frames, copied) = checkpoint_truncate(&db)?;
+    let wait: i64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    assert_eq!(wait, 500);
+    assert_eq!(busy, 1);
+    assert!(frames > copied && copied >= 0);
+    assert_eq!(count(&reader)?, 1);
+    reader.execute_batch("ROLLBACK")?;
+    assert_eq!(checkpoint_truncate(&db)?, (0, 0, 0));
+    assert_eq!(count(&reader)?, 2);
+    Ok(())
+}
+
+#[test]
+fn commands_that_wait_for_one_effect_are_bounded() {
+    let (sender, _) = mpsc::channel(1);
+    let mut lanes = EffectLanes::new(sender.downgrade());
+    lanes.busy.entry(RUN.into()).or_default();
+    let mut pending = Vec::new();
+    for _ in 0..=WRITER_MAILBOX {
+        let (reply, rx) = oneshot::channel();
+        assert!(lanes.admit(request(Command::Describe), reply).is_none());
+        pending.push(rx);
+    }
+    assert_eq!(lanes.busy[RUN].len(), WRITER_MAILBOX);
+    assert!(matches!(pending[WRITER_MAILBOX].try_recv(), Ok(Err(_))));
 }

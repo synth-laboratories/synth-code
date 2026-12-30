@@ -3,12 +3,13 @@ Studio.register('paper', async function render(ui) {
   const UNCHECKED = {tex_not_text: 'Not UTF-8 text', bib_not_text: 'Not UTF-8 text', bib_entries_left: 'Entries left out',
     input_unreadable: 'Input unreadable', run_store_unsafe: 'Run record not private', run_store_unreadable: 'Run record unreadable',
     run_malformed: 'Run damaged', lean_unreadable: 'Lean file unreadable', lean_malformed: 'Lean file not parsed',
-    lean_too_large: 'Lean file too large', lean_files_left: 'Lean files left out from'};
+    assumptions_not_recorded: 'Assumptions not recorded', lean_too_large: 'Lean file too large', lean_files_left: 'Lean files left out from'};
   const {root, state, selection, project, call, h, button, field, input, select, row,
     card, status, detail, ask, show, refresh, navigate, changed, uid, pdf, action} = ui;
   const run = (name, params = {}) => call('paper/' + name, params);
   const {author, loadAuthor, menu, part, elapsed} = NotebookParts;
-  const {insertBlock, insertInline, sourceDiff, askedWords} = NotebookPaperSource;
+  const {insertBlock, insertInline, sourceDiff, scopeMarks, askedWords, noticeCard} = NotebookPaperSource;
+  const prism = typeof NotebookPaperPrism !== 'undefined' ? NotebookPaperPrism : null;
   state.page = ui;  // The page as it is drawn now: a build outlives several.
   let manuscriptCard,buildCard;
   function invalidateManuscript() {
@@ -99,12 +100,9 @@ Studio.register('paper', async function render(ui) {
       if (value) return openFile(value,1);
       return refresh();
     });
-  const [buildList, evidenceListing, auditReport, bibInitial, enginesReport] = await Promise.all([
-    run('builds'),
-    call('evidence/list', {}),
-    run('audit', {}),
-    run('bib_search', {query: state.bibQuery || '', limit: 50}),
-    run('engines', {probe: false}),
+  const [buildList, evidenceListing, auditReport, bibInitial, enginesReport, prismStatus] = await Promise.all([
+    run('builds'), call('evidence/list', {}), run('audit', {}),
+    run('bib_search', {query: state.bibQuery || '', limit: 50}), run('engines', {probe: false}), run('prism_status', {}),
   ]);
   if (!ui.active()) return;
   const engineLabels = {pdflatex: 'pdfLaTeX', xelatex: 'XeLaTeX', lualatex: 'LuaLaTeX'};
@@ -122,7 +120,8 @@ Studio.register('paper', async function render(ui) {
     return refresh();
   });
   const engineHint=inventory.engine_hints?.[state.root];
-  const setup = [row(field('Document root', rootSelect), field('Engine', engineSelect)),
+  const setup = [row(field('Document root', rootSelect), field('Engine', engineSelect),
+      button('Import ZIP', () => { state.prismImportOpen = true; return refresh(); }, 'quiet')),
     state.root && engineHint && engineHint!==state.engine ? status(engineHint==="other" ?
       "Unsupported engine directive":"Source requests "+engineHint,"warn") : null,
     inventory.unsupported.length ? detail('Unsupported encoding',inventory.unsupported) : null,
@@ -163,36 +162,29 @@ Studio.register('paper', async function render(ui) {
   const displayed = currentBuild?.state==='succeeded' ? currentBuild : lastPDF;
   async function viewPDF(buildId, page = 1, point = null) {
     const result = await run('pdf', {build_id: buildId});
-    if (result.stale) {
-      ui.notice("Historical PDF · source changed","warn");
-      return pdf(result.base64,page);
-    }
-    return pdf(result.base64, page, async (pageNumber, x, y) => {
-      await action(async () => {
-        const mapped = await run('pdf_to_source', {
-          build_id: buildId, page: pageNumber, x, y
-        });
-        const target = mapped.results[0];
-        await openFile(target.Input, target.Line);
-      });
-    }, point);
+    if (result.stale && !prism) { ui.notice("Historical PDF · source changed", "warn"); return pdf(result.base64, page); }
+    if (result.stale) ui.notice("Stale PDF · source changed", "warn");
+    return pdf(result.base64, page, async (pageNumber, x, y) => action(async () => {
+      if (prism) return prism.inverseJump(ui, run, openFile, {buildId, page: pageNumber, x, y});
+      const mapped = await run('pdf_to_source', {build_id: buildId, page: pageNumber, x, y});
+      await openFile(mapped.results[0].Input, mapped.results[0].Line);
+    }), point);
   }
   // With two papers in a project, the PDF of one says nothing about a file of the other.
   const outside = item => item.state === 'succeeded' && !item.source_files.includes(file);
   const builtWord = item => ({succeeded: outside(item) ? 'Not in PDF' : item.stale ? 'PDF stale' : 'PDF current', failed: 'Build failed',
     cancelled: 'Build cancelled', in_doubt: 'Build in doubt'})[item.state] || item.state;
   let write = async () => true, caretLine = () => 1;
-  // Opens the PDF at the caret. A line that prints nothing, as in the preamble, has no place there.
   async function showInPDF(build) {
     if (build.stale || !file.toLowerCase().endsWith('.tex') || !build.source_files.includes(file)) return viewPDF(build.id);
-    let found;
-    try { found = await run('source_to_pdf', {build_id: build.id, path: file, line: caretLine()}); }
-    catch (error) {
-      if (error.code !== 'line_not_in_pdf') throw error;
-      return viewPDF(build.id);
+    if (prism) {
+      try { return await prism.forwardJump(ui, run, viewPDF, {buildId: build.id, file, line: caretLine()}); }
+      catch { return viewPDF(build.id); }
     }
-    const [place] = found.results;
-    return viewPDF(build.id, Number(place.Page), {x: Number(place.x), y: Number(place.y)});
+    try {
+      const [place] = (await run('source_to_pdf', {build_id: build.id, path: file, line: caretLine()})).results;
+      return viewPDF(build.id, Number(place.Page), {x: Number(place.x), y: Number(place.y)});
+    } catch (error) { if (error.code !== 'line_not_in_pdf') throw error; return viewPDF(build.id); }
   }
   async function compile(preview, params, drafts) {
     if (state.pendingBuild) return;
@@ -237,7 +229,7 @@ Studio.register('paper', async function render(ui) {
     () => showInPDF(displayed), 'quiet');
   if (inPDF) pdfButton.title = '⌥⌘J';
   const faults = currentBuild && currentBuild.state !== 'succeeded' ? currentBuild.locations || [] : [];
-  // The PDF as it stands. That no TeX is installed is said here and nowhere else.
+  const prismErrors = prism ? prism.normalizeErrors(prismStatus, faults) : faults;
   const pdfState = () => [
     state.pendingBuild ? elapsed(status, 'Compiling', state.buildSince, () => state.pendingBuild) : currentBuild ? status(builtWord(currentBuild) + (faults.length ? ' · ' + faults.length + (faults.length === 1 ? ' error' : ' errors') : ''),
       outside(currentBuild) ? '' : currentBuild.state !== 'succeeded' ? 'bad' : currentBuild.stale ? 'warn' : 'good') :
@@ -247,17 +239,14 @@ Studio.register('paper', async function render(ui) {
       await run('cancel', {build_id: state.pendingBuild});
       ui.notice('Cancellation requested');
     }, 'quiet') : null,
-    displayed && displayed!==currentBuild && displayed.stale ? status('PDF stale', 'warn') : null,
+    ...(prism ? prism.statusBadges(ui, prismStatus) : []),
+    displayed && displayed!==currentBuild && displayed.stale && !prismStatus?.pdf_stale ? status('Stale PDF', 'warn') : null,
     displayed ? pdfButton : null,
     enginesReport.available ? null : status('No TeX toolchain', 'warn'),
     enginesReport.available ? null : button('Local tools', () => show('tools'), 'quiet')];
-  const buildErrors = () => {
-    const [first, ...rest] = faults;
-    const here = first && (first.file || first.path) === file && !currentBuild.stale && state.text === state.loaded.text;
-    const source = here && state.text.split('\n')[first.line - 1]?.trim();
-    return !first ? [] : [h('div', {class: 'list'}, problem(first.message, '', first, 'bad'), source ? h('code', {class: 'code'}, source) : null),
-      rest.length ? h('details', {}, h('summary', {}, rest.length + ' more'), ...rest.map(item => problem(item.message, '', item, ''))) : ''];
-  };
+  const buildErrors = () => prism
+    ? prism.renderErrors(ui, prismErrors, openFile, {file, stale: currentBuild?.stale, saved: state.text === state.loaded?.text, text: state.text})
+    : (!faults.length ? [] : [h('div', {class: 'list'}, problem(faults[0].message, '', faults[0], 'bad'))]);
   function reviewBuild() {
     if (!state.buildReview) return null;
     const {preview, params, drafts} = state.buildReview;
@@ -425,6 +414,7 @@ Studio.register('paper', async function render(ui) {
     const finding={focus:()=>{finder.hidden=false;find.focus();},select:()=>find.select()};
     root.append(h("div",{class:"row page-head"},fileSelect,buildButton,menu(ui,"Paper actions",[
         {label:"Find in manuscript",run:()=>finding.focus()},
+        {label:"Import ZIP",run:()=>{state.prismImportOpen=!state.prismImportOpen;return refresh();}},
         {label:"Ask agent",run:askAgent},
         isTex ? {label:"Trace evidence",run:trace} : null,
         {label:"Refresh",run:ui.reload}])),
@@ -446,6 +436,8 @@ Studio.register('paper', async function render(ui) {
     if (state.review) {
       const reviewed=state.review;
       reviewCard=card('Review insertion',
+        reviewed.scope ? row(...scopeMarks(ui, reviewed.scope, blockChoices),
+          ...reviewed.review_reasons.map(reason => status(reason, 'warn'))) : null,
         ...sourceDiff(ui, reviewed.before_text, reviewed.after_text),
         row(button('Apply reviewed edit', async () => {
           if (reviewed!==state.review || reviewed.after_text!==state.text) return;
@@ -454,7 +446,9 @@ Studio.register('paper', async function render(ui) {
         }, 'primary'), button('Cancel review', () => {state.review=null;refresh();})));
       root.append(reviewCard);
     }
-    root.append(...[buildReview,audit,source].filter(Boolean));
+    const notices = noticeCard(ui, auditReport?.notices || [], blockChoices, place, openFile, 3);
+    root.append(...[prism?.renderImportForm(ui, run, openFile), buildReview, audit, notices, source,
+      prism?.renderEvidenceJumps(ui, openFile, openFigure)].filter(Boolean));
     if (isTex) {
       const traced = state.traceResult?.tex_path === file ? state.traceResult : null;
       if (traced) {
@@ -521,11 +515,8 @@ Studio.register('paper', async function render(ui) {
         }
         const preview = await run('edit_preview', {path: file, text: nextText, base_digest: base});
         if (!ui.active() || state.text !== nextText) return;
-        if (preview.before !== base) {
-          ui.notice('Source changed on disk', 'warn');
-          return refresh();
-        }
-        state.review = preview;
+        if (preview.before !== base) { ui.notice('Source changed on disk', 'warn'); return refresh(); }
+        state.review = {...preview, scope: snippet.scope, review_reasons: snippet.review_reasons};
         state.snippetPreview = null;
         return refresh();
       };
@@ -613,7 +604,7 @@ Studio.register('paper', async function render(ui) {
         snippet ? row(
           status(snippet.mode),
           status(snippet.status, snippet.status === 'current' ? 'good' : snippet.status === 'stale' ? 'warn' : 'bad'),
-          h('span', {class: 'pill mono'}, snippet.tag),
+          h('span', {class: 'pill mono'}, snippet.tag), ...scopeMarks(ui, snippet.scope, blockChoices),
           snippet.review_required ? status('Needs review', 'warn') : null) : null,
         snippet?.review_reasons?.length ? detail('Review flags', snippet.review_reasons) : null,
         snippet ? h('pre', {class: 'code', 'aria-label': 'LaTeX insertion preview'}, snippet.latex) : null,
@@ -741,7 +732,7 @@ Studio.register('paper', async function render(ui) {
         onchange: event => {
           state.blocks = event.target.checked ? [...state.blocks, block.id] : state.blocks.filter(id => id !== block.id);
           invalidateManuscript();
-        }}), h('span', {class: 'grow'}, block.text.slice(0, 160)),
+        }}), h('span', {class: 'grow'}, NotebookMath.brief(h, block.text, 160)),
         button(page.title, () => navigate(page.id, block.id), 'quiet'))))),
     button('Review manuscript', async () => {
       invalidateManuscript();
@@ -757,8 +748,8 @@ Studio.register('paper', async function render(ui) {
     const preview = state.manuscriptReview;
     manuscriptCard = card('Review manuscript',
       ...preview.claims.map(claim => h('div', {class:'item'},
-        row(status(claim.review_required ? 'Needs review' : 'Reviewed',
-          claim.review_required ? 'warn' : 'good'), claim.evidence.length + ' citations'),
+        row(status(claim.review_required ? 'Needs review' : 'Reviewed', claim.review_required ? 'warn' : 'good'),
+          ...scopeMarks(ui, claim.scope, blockChoices), claim.evidence.length + ' citations'),
         ...claim.qualifications.map(item => h('div', {}, h('strong', {}, item.label + '. '), item.text)))),
       detail('TeX draft', preview.text), detail('Claim evidence', preview.claims),
       row(button('Create manuscript', async () => {
@@ -784,7 +775,7 @@ Studio.register('paper', async function render(ui) {
         citation.claims.length + (citation.claims.length === 1 ? ' claim' : ' claims'), ...citation.claims.map(claim => {
         const anchor = blockChoices.find(item => item.block.id === claim.block_id);
         return h('div', {class: 'item'}, row(status(claim.review_required ? 'Needs review' : 'Reviewed',
-          claim.review_required ? 'warn' : 'good'),
+          claim.review_required ? 'warn' : 'good'), ...scopeMarks(ui, claim.scope, blockChoices),
           claim.line ? button('Line ' + claim.line, () => openFile(citation.path, claim.line), 'quiet') : null,
           anchor ? button('Open finding', () => navigate(anchor.page.id, claim.block_id), 'quiet') : null),
           ...claim.review_reasons.map(reason=>h('div',{class:'muted'},reason)),
@@ -794,7 +785,9 @@ Studio.register('paper', async function render(ui) {
       })));
     } catch (error) { parts.push(part(ui, 'trail', 'Claim trail', 'Unavailable', status('Unavailable · ' + error.message, 'warn'))); }
   }
-  if (!file) root.append(row(status('No manuscript'),
-    button('New manuscript', () => { state.reveal = 'findings'; return refresh(); }, 'primary')));
+  if (!file) root.append(...[row(status('No manuscript'),
+    button('New manuscript', () => { state.reveal = 'findings'; return refresh(); }, 'primary'),
+    button('Import ZIP', () => { state.prismImportOpen = !state.prismImportOpen; return refresh(); }, 'quiet')),
+    prism?.renderImportForm(ui, run, openFile)].filter(Boolean));
   root.append(...parts);
 });

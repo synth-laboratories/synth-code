@@ -36,9 +36,27 @@ class HistoryPagerRefused(ValueError):
         self.cursor = cursor
 
 
+def _cli_value_error(code: str, detail: str) -> ValueError:
+    """Raise a typed CliInputError (exit 2) that remains a ValueError for library callers."""
+    import sys
+
+    main_cls = getattr(sys.modules.get("__main__"), "CliInputError", None)
+    if isinstance(main_cls, type) and hasattr(main_cls, "payload"):
+        cli_error_cls = main_cls
+    else:
+        from .cli_refusal import CliInputError
+
+        cli_error_cls = CliInputError
+
+    class _HistoryCliError(cli_error_cls, ValueError):  # type: ignore[misc,valid-type]
+        pass
+
+    return _HistoryCliError(code, detail)
+
+
 def events(client, after=0, until=None, *, page_max: int = EVENT_PAGE_MAX):
     if after < 0 or (until is not None and until < after):
-        raise ValueError("Invalid cursor")
+        raise _cli_value_error("invalid_cursor", "Invalid cursor")
     for _ in range(page_max):
         page = client.page(after)
         if not page:

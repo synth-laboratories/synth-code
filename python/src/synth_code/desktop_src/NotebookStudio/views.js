@@ -32,8 +32,9 @@ const NotebookViews = (() => {
     ["lean","Lean declarations"],["lean_obligations","Lean obligations"]];
   const stateColumns = new Set(["outcome","check","review"]);
   const minus = text => text.replace("-","−");
+  const decimal = new Intl.NumberFormat(undefined,{maximumSignificantDigits:4});
   const number = value => minus(Number.isInteger(value) ? String(value)
-    : new Intl.NumberFormat(undefined,{maximumSignificantDigits:4}).format(value));
+    : decimal.format(value));
   // Scores and their change share one number of decimals, so a column lines up.
   // A value too small for it is written out, never shown as zero.
   const paired = ["baseline","candidate","delta"];
@@ -96,13 +97,22 @@ const NotebookViews = (() => {
       el("line",{x1:left,y1:top,x2:left,y2:bottom,stroke:"var(--line)"}),
       el("line",{x1:left,y1:bottom,x2:right,y2:bottom,stroke:"var(--line)"}),
       label(left-5,top+4,number(high)),label(left-5,bottom+3,number(low)));
-    if (low<0 && high>0) svg.append(
-      el("line",{x1:left,y1:toY(0),x2:right,y2:toY(0),stroke:"var(--muted)","stroke-width":1}),
-      label(left-5,toY(0)+3,"0"));
+    if (low<0 && high>0) {
+      const zero=toY(0);
+      svg.append(el("line",{x1:left,y1:zero,x2:right,y2:zero,stroke:"var(--muted)","stroke-width":1}));
+      // A small loss beside a large gain can leave only two pixels between zero and the minimum.
+      // Keep the baseline and both extremes. Only add a third label when it has a line to itself.
+      if (Math.min(zero-top,bottom-zero)>=15) svg.append(label(left-5,zero+3,"0"));
+    }
     const ends=numeric ? [number(first),number(last)] : [String(xs[0]),String(xs.at(-1))];
-    svg.append(label(left,166,ends[0],"start"));
-    if (rows.length>1) svg.append(label(right,166,ends[1]));
-    svg.append(label((left+right)/2,166,columns[block.x],"middle"));
+    const title=columns[block.x],half=(right-left)/2;
+    // The axis name also labels the chart. Reserve the endpoint names first in a narrow inspector.
+    const space=Math.max(...ends.map(end=>end.length))*7+6;
+    if (space<=half) {
+      svg.append(label(left,166,ends[0],"start"));
+      if (rows.length>1) svg.append(label(right,166,ends[1]));
+    }
+    if (space>half || space+title.length*4<=half) svg.append(label((left+right)/2,166,title,"middle"));
     rows.forEach((row,index)=>{
       const value=row.cells[block.y].value,x=toX(xs[index],index),y=toY(value);
       const color=block.y!=="delta" ? "var(--accent)"
@@ -162,9 +172,16 @@ const NotebookViews = (() => {
   const directions = [["regression","loss"],["incomplete","missing"],["tie","tie"],["improvement","gain"]];
   function comparison(ui,block) {
     const {h,row,status}=ui,{claim}=block;
-    const verdict=status(word(claim.state),tones[claim.state] || "");
+    const range=NotebookExperimentAnswer.intervalOf({...claim,denominator:claim.pairs,
+      complete_pairs:claim.complete,comparison_status:claim.paired_interval ? "paired":null});
+    const interval=range?.computed || range?.reported ? range : null;
+    const crosses=interval && interval.lower<=0 && interval.upper>=0 && interval.lower<interval.upper;
+    const verdict=!interval && claim.mean_delta!==null ? status("No interval") :
+      crosses ? status("Includes zero","warn") : status(word(claim.state),tones[claim.state] || "");
     return h("div",{class:"stack"},
       claim.mean_delta!==null ? NotebookExperimentAnswer.headline(h,claim,verdict) : row(status("No supported mean change"),verdict),
+      interval ? status((interval.reported ? "Reported " : "") + interval.name + " " +
+        number(interval.lower)+" to "+number(interval.upper)) : null,
       status(claim.complete+" of "+claim.pairs+" pairs · "+(block.split ?? "Split not reported")),
       row(directions.filter(([name])=>block.outcomes[name]>0)
         .map(([name,direction])=>status(NotebookExperimentAnswer.said(direction,block.outcomes[name]),tones[name] || ""))));
@@ -206,23 +223,51 @@ const NotebookViews = (() => {
 
   function controls(ui,result,choose) {
     const {h,field,select}=ui;
+    const fields=[];
+    let writing=false;
     return result.view.controls.map(control=>{
       const value=result.values[control.id];
-      if (control.kind==="toggle") return h("label",{class:"row"},h("input",{type:"checkbox",checked:value,
-        onchange:event=>choose(control.id,event.target.checked)}),h("span",{},control.label));
+      const progress=h("span",{role:"status",class:"status"});
+      const name=h("span",{},control.label,progress);
+      // The reader owns the filter and the rows together. Keep the current value beside the
+      // current rows until its replacement arrives, including when a write fails or times out.
+      const update=async(next,restore)=>{
+        restore();
+        if (writing || next===value) return;
+        writing=true;
+        progress.textContent=" · Updating…";
+        // Keep keyboard focus on the control for Studio's focus restoration during redraw.
+        for (const field of fields) field.setAttribute("aria-disabled","true");
+        try { await choose(control.id,next); }
+        finally {
+          for (const field of fields) field.removeAttribute("aria-disabled");
+          progress.textContent="";
+          writing=false;
+        }
+      };
+      if (control.kind==="toggle") {
+        const node=h("input",{type:"checkbox",checked:value,"aria-label":control.label,
+          onchange:()=>update(node.checked,()=>{node.checked=value;})});
+        fields.push(node);
+        return h("label",{class:"row"},node,name);
+      }
       if (control.kind==="range") {
         const shown=h("span",{class:"metric"},number(value));
-        return field(control.label,h("div",{class:"row"},h("input",{type:"range",min:control.min,max:control.max,
+        const node=h("input",{type:"range",min:control.min,max:control.max,
           step:control.step,value,"aria-label":control.label,
-          oninput:event=>{shown.textContent=number(Number(event.target.value));},
-          onchange:event=>choose(control.id,Number(event.target.value))}),shown));
+          oninput:()=>{if (writing) node.value=value;shown.textContent=number(Number(node.value));},
+          onchange:()=>update(Number(node.value),()=>{node.value=value;shown.textContent=number(value);})});
+        fields.push(node);
+        return field(name,h("div",{class:"row"},node,shown));
       }
       const options=control.options.map((option,index)=>[String(index),typeof option==="string" ? word(option):String(option)]);
       if (control.default===null) options.unshift(["all","All"]);
       const picked=value===null ? "all" : String(control.options.findIndex(option=>option===value));
-      const node=select(options,picked,index=>choose(control.id,index==="all" ? null:control.options[Number(index)]));
+      const node=select(options,picked,index=>update(index==="all" ? null:control.options[Number(index)],
+        ()=>{node.value=picked;}));
+      fields.push(node);
       node.setAttribute("aria-label",control.label);
-      return field(control.label,node);
+      return field(name,node);
     });
   }
 
@@ -342,11 +387,109 @@ Studio.register("views",async function render(ui) {
   const live=NotebookViews.session(ui,result,next=>{state.fresh=next;state.sending=null;return refresh();});
   const outdated=result.sources.some(source=>["stale","missing"].includes(source.state));
 
-  root.append(card(null,
-    row(h("h2",{class:"grow"},result.view.title),button("All views",()=>{state.viewID=null;state.plan=null;return refresh();},"quiet")),
-    row(NotebookViews.badges(ui,result),outdated ? button("Refresh",async()=>{
-      state.fresh=await call("views/refresh",{view_id:viewID,expected_revision});
+  const key=viewID+"/"+expected_revision;
+  if (state.review?.key!==key) state.review=null;
+  const review=state.review;
+  const cancel=()=>{state.review=null;return refresh();};
+  const begin=async(kind,extra={})=>{
+    if (state.viewID!==viewID || !ui.active()) return;
+    state.review={key,kind,...extra};
+    await refresh();
+  };
+  const save=async(action,params)=>{
+    if (state.review!==review || review.busy || !ui.active()) return;
+    review.busy=true;
+    try {
+      const saved=await call("views/"+action,{view_id:viewID,...params});
+      state.review=null;
+      state.sending=null;
+      state.plan=null;
+      if (action==="delete") {
+        state.viewID=null;
+        state.undo={view_id:viewID,restore_from:saved.restore_from};
+      } else state.fresh=saved;
       await changed();
+    } finally { review.busy=false; }
+  };
+  const back=()=>button("Cancel",cancel,"quiet");
+  if (review?.kind==="delete") {
+    root.append(card("Remove view?",h("strong",{},result.view.title),
+      row(button("Remove",()=>save("delete",{expected_revision}),"danger"),back())));
+    return;
+  }
+  if (review?.kind==="edit") {
+    const draft=review.view;
+    const plots=draft.blocks.filter(block=>block.kind==="plot");
+    const axes=(block,index)=>{
+      const fields=result.sources.find(source=>source.id===block.source)?.fields;
+      const choices=fields ? Object.keys(fields):[...new Set([block.x,block.y])];
+      const metrics=fields ? choices.filter(name=>fields[name]==="number"):[block.y];
+      const labels=names=>names.map(name=>[name,NotebookViews.column(name) || name]);
+      const option=(label,items,value,change)=>{
+        const menu=select(items,value,change);
+        menu.setAttribute("aria-label",plots.length===1 ? label : label+" "+(index+1));
+        return field(label,menu);
+      };
+      return h("section",{class:"stack"},
+        plots.length>1 ? h("strong",{},"Plot "+(index+1)):null,
+        option("Mark",[["point","Points"],["bar","Bars"]],block.mark,value=>{block.mark=value;}),
+        option("Metric",labels(metrics),block.y,value=>{block.y=value;}),
+        option("Group by",labels(choices),block.x,value=>{
+          if (block.x===value) return;
+          block.x=value;
+          // Keep every row and its evidence key. Grouping changes order, never the sample.
+          block.sort={column:value,direction:"asc"};
+        }));
+    };
+    root.append(card("Edit view",field("Title",input(draft.title,"Title",value=>{draft.title=value;})),
+      ...plots.map(axes),
+      row(button("Preview",async()=>{
+        if (state.review!==review || !ui.active() || review.busy) return;
+        const snapshot=JSON.stringify(draft);
+        review.busy=true;
+        try {
+          const preview=await call("views/preview",{view:JSON.parse(snapshot),view_id:viewID,
+            expected_revision,expected_state_revision:review.atState});
+          if (!ui.active() || state.review!==review || JSON.stringify(draft)!==snapshot) return;
+          await begin("update",{preview,atState:review.atState});
+        } finally { review.busy=false; }
+      },"primary"),back())));
+    return;
+  }
+  if (review?.kind==="history") {
+    root.append(card("View history",status("Page snapshots"),
+      ...review.versions.map(version=>button((version.made_at ? new Date(version.made_at).toLocaleString()+" · ":"")+
+        version.revision.slice(0,10),async()=>{
+          const preview=await call("views/version",{view_id:viewID,restore_from:version.revision});
+          await begin("restore",{preview,from:version.revision,project:review.project});
+        },"quiet")),back()));
+    return;
+  }
+  if (review?.preview) {
+    const preview=review.preview;
+    const actions={
+      refresh:["Apply refresh",{expected_revision,reviewed_revision:preview.view_revision}],
+      update:["Save changes",{expected_revision,expected_state_revision:review.atState,view:preview.view}],
+      restore:["Restore version",{restore_from:review.from,project_revision:review.project}]
+    };
+    const [label,params]=actions[review.kind];
+    root.append(card("Preview · "+preview.view.title,
+      ...preview.sources.map(source=>row(status(source.from),
+        status((result.sources.find(s=>s.id===source.id)?.digest || "").slice(7,17)+" → "+source.digest.slice(7,17)))),
+      ...NotebookViews.draw(ui,preview,NotebookViews.blank),
+      row(button(label,()=>save(review.kind,params),"primary"),back())));
+    return;
+  }
+  root.append(card(null,
+    row(h("h2",{class:"grow"},result.view.title),button("All views",()=>{state.viewID=null;state.plan=null;state.sending=null;return refresh();},"quiet")),
+    row(button("Edit",()=>begin("edit",{view:JSON.parse(JSON.stringify(result.view)),atState:result.state.revision}),"quiet"),
+      button("History",async()=>{
+        const history=await call("roam/history_list",{limit:50,page_id:result.page_id});
+        await begin("history",{versions:history.revisions,project:result.project_revision});
+      },"quiet")),
+    row(NotebookViews.badges(ui,result),outdated ? button("Refresh",async()=>{
+      const preview=await call("views/refresh_preview",{view_id:viewID,expected_revision});
+      await begin("refresh",{preview});
     },"primary"):null),
     result.state.reset.length ? status("Filters reset","warn"):null,
     NotebookViews.controls(ui,result,live.choose),
@@ -432,9 +575,5 @@ Studio.register("views",async function render(ui) {
   }
 
   root.append(row(button("Page",()=>ui.navigate(result.page_id,viewID),"quiet"),status(pageOf(result.page_id)),
-    button("Delete",async()=>{
-      const gone=await call("views/delete",{view_id:viewID,expected_revision});
-      Object.assign(state,{viewID:null,plan:null,undo:{view_id:viewID,restore_from:gone.restore_from}});
-      await changed();
-    },"danger")));
+    button("Delete",()=>begin("delete"),"danger")));
 });

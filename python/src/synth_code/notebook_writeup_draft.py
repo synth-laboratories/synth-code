@@ -49,8 +49,15 @@ _GAIN = re.compile(
     r"\b(?:improve[sd]?|better|beats?|beat|wins?|won|outperform(?:s|ed)?|exceed(?:s|ed)?|higher|gain(?:s|ed)?)\b",
     re.IGNORECASE,
 )
-_NOT = re.compile(r"\b(?:not?|never|neither|nor|without|cannot|fail(?:s|ed)?)\b|n't\b", re.IGNORECASE)
-_PROOF_CLAIM = re.compile(r"\b(?:prove[sdn]?|proofs?|theorem|lemma|holds)\b", re.IGNORECASE)
+# A negation speaks only for the claim word it stands next to: "without assuming convexity" does not take back "we prove".
+_NOT = re.compile(
+    r"(?:\b(?:not(?! only\b)|never|neither|nor|cannot|fail(?:s|ed)?|no longer)|n't)(?:\s+\S+){0,3}\s+$"
+    r"|\b(?:no|without)(?:\s+\S+)?\s+$",
+    re.IGNORECASE,
+)
+_PROVES = re.compile(r"\b(?:prove[sdn]?|proving|holds?)\b", re.IGNORECASE)
+_PROOF = re.compile(r"\b(?:proofs?|theorems?|lemmas?)\b", re.IGNORECASE)
+_NEXT_CLAUSE = re.compile(r"[,;:.()]|\b(?:and|but|or|so|while|because|although|though|when|if|that|which)\b", re.IGNORECASE)
 _STRENGTH: dict[EvidenceStatus | None, str] = {
     EvidenceStatus.ONE_RUN: "The result rests on one run and has not been repeated.",
     EvidenceStatus.PAIRED: "The result rests on a paired comparison and has not been replicated.",
@@ -301,7 +308,7 @@ class _Composer:
         lines = self.proof_lines(item)
 
         def check(text: str) -> str | None:
-            if not _PROOF_CLAIM.search(text) or _NOT.search(text):
+            if not _claims_proof(text):
                 return None
             return next((f"{line.name}: {line.state}" for line in lines if line.state != "no_hole"), None)
 
@@ -404,8 +411,19 @@ class _Composer:
                           f"No {label} was measured for {name} ({value.reason}).", ())
 
 
+def _denied(text: str, word: re.Match[str]) -> bool:
+    """Whether a negation stands within a few words before WORD, in the same clause."""
+    return _NOT.search(_NEXT_CLAUSE.split(text[:word.start()])[-1]) is not None
+
+
 def _claims_gain(text: str) -> bool:
-    return _GAIN.search(text) is not None and _NOT.search(text) is None
+    return any(not _denied(text, word) for word in _GAIN.finditer(text))
+
+
+def _claims_proof(text: str) -> bool:
+    """The verb decides where there is one. Without one, naming a proof or theorem is a claim unless it is denied."""
+    said = list(_PROVES.finditer(text)) or list(_PROOF.finditer(text))
+    return any(not _denied(text, word) for word in said)
 
 
 def _no_gain(metrics: Sequence[MetricComparison]) -> bool:

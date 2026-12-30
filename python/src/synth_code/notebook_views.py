@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .notebook_access_place import Elsewhere, elsewhere
 from .notebook_agent_names import agent_names
 from .notebook_outline import block_metadata
 from .notebook_project import NotebookProject, Page, ProjectError, ProjectSnapshot
@@ -23,6 +24,7 @@ from .notebook_views_codec import decode_view, encode_view, view_revision
 from .notebook_views_document import find_view, holds_view, read_view, write_view
 from .notebook_views_evaluate import Values, decode_values, evaluate
 from .notebook_views_schema import (
+    COLUMNS,
     RunCellAction,
     Source,
     SourceKind,
@@ -75,6 +77,7 @@ def _encode_source(resolved: Resolved) -> dict[str, object]:
         "id": source.id, "kind": str(source.kind), "from": source.locator, "state": str(resolved.state),
         "digest": source.digest, "live_digest": resolved.live, "split": resolved.split,
         "count": None if resolved.rows is None else len(resolved.rows),
+        "fields": {str(key): str(kind) for key, kind in COLUMNS[source.kind].items()},
     }
 
 
@@ -104,7 +107,7 @@ def _opened(desk: _Desk, view_id: str, page: Page, view: View, state: ViewState)
         "state": {"revision": state.revision, "reset": list(state.reset), **encode_state(state)},
         "markers": _named(desk, encode_markers(desk.store, view_id, sources)),
         "runs": runs,
-        "requests": _named(desk, pending_requests(desk.store, view_id)),
+        "requests": _named(desk, pending_requests(desk.store, elsewhere(desk.project, desk.owner), view_id)),
     }
 
 
@@ -113,10 +116,11 @@ def _named(desk: _Desk, rows: list[dict[str, object]]) -> list[dict[str, object]
     return [{**row, "agent_name": names.get(str(row["agent"]), row["agent"])} for row in rows]
 
 
-def pending_requests(store: ViewStore, view_id: str | None = None) -> list[dict[str, object]]:
+def pending_requests(store: ViewStore, away: Elsewhere, view_id: str | None = None) -> list[dict[str, object]]:
+    """What agents asked to start here. An agent with access to a copy only asked nothing of this notebook."""
     return [
         {"id": r.id, "view_id": r.view, "action_id": r.action, "agent": r.agent, "view_revision": r.view_revision}
-        for r in store.requests(view_id, RequestState.PENDING)
+        for r in store.requests(view_id, RequestState.PENDING) if r.agent not in away.agents
     ]
 
 
@@ -140,7 +144,25 @@ def _get(desk: _Desk, params: Mapping[str, object]) -> dict[str, object]:
     return _open(desk, _word(params, "view_id"))
 
 
+def _editing(desk: _Desk, params: Mapping[str, object], current: View, view: View) -> ViewState:
+    """Preview and save the same filtered rows and active runs as the reader."""
+    state = load_state(current, desk.store, _word(params, "view_id"))
+    expected = params["expected_state_revision"]
+    if type(expected) is not int or expected != state.revision:
+        raise ViewError(ViewErrorCode.STATE_CHANGED, ViewStage.STATE, "the view selection changed")
+    if (current.sources, current.controls, current.actions) != (view.sources, view.controls, view.actions):
+        raise ViewError(ViewErrorCode.CHANGED, ViewStage.STORE, "the underlying view changed")
+    return state
+
+
 def _preview(desk: _Desk, params: Mapping[str, object]) -> dict[str, object]:
+    if "view_id" in params:
+        _fields(params, {"view", "view_id", "expected_revision", "expected_state_revision"})
+        view = decode_view(params["view"])
+        _, _, current = find_view(desk.snapshot.pages, _word(params, "view_id"))
+        _expected(current, params)
+        state = _editing(desk, params, current, view)
+        return render(view, resolve_all(desk.project, desk.owner, desk.store, view, state.runs), state.values)
     _fields(params, {"view"}, frozenset({"values"}))
     view = decode_view(params["view"])
     return render(
@@ -204,16 +226,18 @@ def _replace(desk: _Desk, view_id: str, view: View) -> dict[str, object]:
 
 
 def _update(desk: _Desk, params: Mapping[str, object]) -> dict[str, object]:
-    _fields(params, {"view_id", "expected_revision", "view"})
+    _fields(params, {"view_id", "expected_revision", "view"}, frozenset({"expected_state_revision"}))
     view_id = _word(params, "view_id")
     _, _, current = find_view(desk.snapshot.pages, view_id)
     _expected(current, params)
-    return _replace(desk, view_id, decode_view(params["view"]))
+    view = decode_view(params["view"])
+    if "expected_state_revision" in params:
+        _editing(desk, params, current, view)
+    return _replace(desk, view_id, view)
 
 
-def _refresh(desk: _Desk, params: Mapping[str, object]) -> dict[str, object]:
-    """Pin the view to the live data. The earlier pin stays in project history."""
-    _fields(params, {"view_id", "expected_revision"})
+def _refresh_candidate(desk: _Desk, params: Mapping[str, object]) -> tuple[View, View]:
+    """Resolve live pins without replacing the view being read."""
     view_id = _word(params, "view_id")
     _, _, current = find_view(desk.snapshot.pages, view_id)
     _expected(current, params)
@@ -224,9 +248,34 @@ def _refresh(desk: _Desk, params: Mapping[str, object]) -> dict[str, object]:
             raise ViewError(ViewErrorCode.SOURCE_MISSING, ViewStage.RESOLVE, "source is unavailable")
         sources.append(Source(source.id, source.kind, source.locator, digest))
     refreshed = replace(current, sources=tuple(sources))
-    # A file that no longer reads as this kind of source must not replace a working pin.
+    return current, refreshed
+
+
+def _refresh_preview(desk: _Desk, params: Mapping[str, object]) -> dict[str, object]:
+    _fields(params, {"view_id", "expected_revision"})
+    _, candidate = _refresh_candidate(desk, params)
+    return _preview(desk, {"view": encode_view(candidate)})
+
+
+def _refresh(desk: _Desk, params: Mapping[str, object]) -> dict[str, object]:
+    """The desktop approves a particular candidate. A later file change needs another review."""
+    _fields(params, {"view_id", "expected_revision"}, frozenset({"reviewed_revision"}))
+    view_id = _word(params, "view_id")
+    current, refreshed = _refresh_candidate(desk, params)
+    if "reviewed_revision" in params and _word(params, "reviewed_revision") != view_revision(refreshed):
+        raise ViewError(ViewErrorCode.CHANGED, ViewStage.STORE, "source changed after review")
     resolve_all(desk.project, desk.owner, desk.store, refreshed, {})
     return _open(desk, view_id) if refreshed == current else _replace(desk, view_id, refreshed)
+
+
+def _version(desk: _Desk, params: Mapping[str, object]) -> dict[str, object]:
+    _fields(params, {"view_id", "restore_from"})
+    try:
+        snapshot = desk.project.revision(_word(params, "restore_from"))
+    except ProjectError as exc:
+        raise ViewError(ViewErrorCode.MISSING, ViewStage.STORE, "no such revision", cause=str(exc.code)) from exc
+    _, _, view = find_view(snapshot.pages, _word(params, "view_id"))
+    return _preview(desk, {"view": encode_view(view)})
 
 
 def _delete(desk: _Desk, params: Mapping[str, object]) -> dict[str, object]:
@@ -364,11 +413,12 @@ def _action_start(desk: _Desk, params: Mapping[str, object]) -> dict[str, object
 def _request_dismiss(desk: _Desk, params: Mapping[str, object]) -> dict[str, object]:
     _fields(params, {"request_id"})
     desk.store.close_request(_word(params, "request_id"), RequestState.DISMISSED)
-    return {"requests": pending_requests(desk.store)}
+    return {"requests": pending_requests(desk.store, elsewhere(desk.project, desk.owner))}
 
 
 _OPERATIONS: Mapping[str, Callable[[_Desk, Mapping[str, object]], dict[str, object]]] = {
     "list": _list, "get": _get, "preview": _preview, "starter": _starter, "create": _create,
+    "version": _version, "refresh_preview": _refresh_preview,
     "update": _update, "refresh": _refresh, "delete": _delete, "restore": _restore,
     "state_get": _state_get, "state_set": _state_set, "send": _send, "marker_clear": _marker_clear,
     "action_preview": _action_preview, "action_start": _action_start, "request_dismiss": _request_dismiss,

@@ -76,7 +76,7 @@ Studio.register('handoff', async function renderHandoff(ui) {
     return h('label', {class: 'row'},
       h('input', {type: 'checkbox', checked, disabled, 'aria-label': label,
         onchange: event => onChange(event.target.checked)}),
-      h('span', {class: 'grow'}, label));
+      h('span', {class: 'grow'}, NotebookMath.brief(h, label)));
   }
 
   function toggle(values, id, selected) {
@@ -161,7 +161,7 @@ Studio.register('handoff', async function renderHandoff(ui) {
           (manifest.artifacts || []).find(artifact => artifact.id === id)?.path || id);
         parts.push(h('div', {class: 'item stack'},
           status(claim.status==='checker_receipt'?'Recorded check':claim.status.replaceAll('_', ' ')),
-          h('span', {}, claim.statement),
+          h('span', {}, NotebookMath.inline(h, claim.statement)),
           result ? receiptView(result,claim,result.receipts?.[claim.id]) : null,
           evidence.length ? detail('Evidence files', evidence.join('\n')) : null,
           claim.omitted_evidence?.length
@@ -572,6 +572,7 @@ Studio.register('handoff', async function renderHandoff(ui) {
       status(formatBytes((preview.files || []).reduce((sum, file) => sum + file.bytes, 0)))),
     ...issues.map(issue => h('div', {class: 'item stack'},
       status(issue.code.replaceAll('_', ' '), 'bad'), h('span', {class: 'mono small'}, issue.path))),
+    ...(preview.index_notices || []).map(why => status('Index citation without its text: ' + why, 'warn')),
     ...claimSection(manifest),
     detail('Details', {'Export fingerprint': preview.revision,
       'File SHA-256': Object.fromEntries((preview.files || []).map(file => [file.path, file.sha256])), Manifest: manifest})

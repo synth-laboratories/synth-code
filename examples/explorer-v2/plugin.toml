@@ -1,0 +1,56 @@
+id = "research.experiments"
+version = "2.0.0"
+sdk_api = 2
+kind = "multi_client"
+resources = [
+  "contracts/experiment.schema.json",
+  "contracts/metric_point.schema.json",
+  "fixtures/example.json",
+  "fixtures/progress.ndjson",
+  "fixtures/cost_series.json"
+]
+
+[app]
+title = "Experiment Explorer"
+home = "app.explorer"
+aliases = { leaderboard = "component.leaderboard" }
+
+[[declarations]]
+id = "source.runs"
+path = "sources/runs.json"
+public = true
+
+[[declarations]]
+id = "source.metrics"
+path = "sources/metrics.json"
+public = true
+
+[[declarations]]
+id = "component.leaderboard"
+path = "components/leaderboard.glyph.json"
+public = true
+
+[[declarations]]
+id = "component.reward_chart"
+path = "components/reward_chart.glyph.json"
+public = true
+
+[[declarations]]
+id = "component.run_inspector"
+path = "components/run_inspector.glyph.json"
+public = true
+
+[[declarations]]
+id = "action.compare"
+path = "actions/compare.json"
+public = false
+
+[[declarations]]
+id = "app.explorer"
+path = "views/explorer.glyph.json"
+public = true
+
+[[declarations]]
+id = "panel.comparison"
+path = "views/comparison.glyph.json"
+public = true

@@ -8,13 +8,22 @@ extension Destination {
     guard let args = process.arguments, args.suffix(2) == ["side-angel", "app"] else {
       throw Refusal("invalid_client")
     }
-    process.arguments = Array(args.dropLast(2)) + [create ? "open" : "attach", "--view", "desktop"]
+    process.arguments = sessionArguments(args) + [create ? "open" : "attach", "--view", "desktop"]
     process.currentDirectoryURL = URL(fileURLWithPath: workspace, isDirectory: true)
     process.environment?["TERM"] = "xterm-256color"
     process.environment?["LANG"] = "en_US.UTF-8"
     process.environment?["LC_CTYPE"] = "en_US.UTF-8"
     process.environment?["PYTHONUTF8"] = "1"
     return process
+  }
+
+  /// The global arguments for a command that can start this session. `--offline` would start it without a network.
+  /// The app's own `--offline` only skips its account and update checks, so the environment alone passes that on.
+  func sessionArguments(
+    _ launch: [String], environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> [String] {
+    let offline = environment["SYNTH_CODE_OFFLINE"] == "1"
+    return launch.dropLast(2).map { $0 == "--offline" && !offline ? "--local-client" : $0 }
   }
 }
 
@@ -74,7 +83,10 @@ final class CodePane: NSView {
     }
     let tty = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
     defer { try? tty.close() }
-    guard fcntl(master, F_SETFD, FD_CLOEXEC) != -1, fcntl(master, F_SETFL, O_NONBLOCK) != -1 else {
+    guard fcntl(master, F_SETFD, FD_CLOEXEC) != -1,
+      fcntl(slave, F_SETFD, FD_CLOEXEC) != -1,
+      fcntl(master, F_SETFL, O_NONBLOCK) != -1
+    else {
       Darwin.close(master)
       throw Refusal("coding_terminal_unavailable")
     }
@@ -89,7 +101,7 @@ final class CodePane: NSView {
       self.readBytes()
     }
     process.terminationHandler = { [weak self] finished in
-      DispatchQueue.main.async {
+      DispatchQueue.main.async { [weak self] in
         guard let self, finished === self.child else { return }
         self.readBytes()
         self.releaseTerminal()
@@ -184,8 +196,8 @@ final class CodePane: NSView {
 
   private func updateGrid() {
     guard bounds.width > 50, bounds.height > 50 else { return }
-    let w = min(360, Int((bounds.width - 2 * inset) / max(1, advance)))
-    let h = min(160, Int((bounds.height - 2 * inset) / lineHeight))
+    let w = min(360, max(2, Int((bounds.width - 2 * inset) / max(1, advance))))
+    let h = min(160, max(2, Int((bounds.height - 2 * inset) / lineHeight)))
     guard screen.columns != w || screen.rows != h else { return }
     screen.resize(columns: w, rows: h)
     needsDisplay = true

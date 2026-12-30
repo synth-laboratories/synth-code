@@ -26,7 +26,7 @@ from ..model_catalog import (
     authorize_and_select,
 )
 from ..model_catalog import ReasoningEffort as CatalogEffort
-from ..model_list_view import Remedy, Unavailable, heading
+from ..model_list_view import Remedy, Unavailable, choosable, heading, unknown_model
 from ..model_runtime.reasoning_types import ReasoningEffort, format_effort_label
 from .picker_types import (
     CapabilityBadges,
@@ -361,7 +361,7 @@ class UnifiedModelPicker:
         if entry is None:
             raise PickerError(
                 PickerErrorCode.MODEL_DISAPPEARED,
-                f"model {provider_id}/{model_id} is no longer in catalog",
+                unknown_model(model_id, (known.identity.model_id for known in response.models if choosable(known))),
             )
         resolved = resolve_entry_for_route(route, response, entry)
         option = build_picker_option(route, entry, resolved, is_current=False)

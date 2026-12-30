@@ -13,7 +13,7 @@ use std::path::Path;
 
 #[path = "journal_read.rs"]
 mod read_dispatch;
-pub(crate) use read_dispatch::{is_read, read};
+pub(crate) use read_dispatch::{is_read, pinned_original, read};
 
 const MAX_IDENTIFIER_BYTES: usize = 96;
 
@@ -120,7 +120,7 @@ pub(crate) fn append_explicit(
     crate::composition::fire(tx, run, kind, seq, raw)?;
     Ok(seq)
 }
-fn validate_run_id(run: &str) -> Result<()> {
+pub(crate) fn validate_run_id(run: &str) -> Result<()> {
     let run_bytes = run.len();
     let code = DomainRefusalCode::InvalidRun;
     ensure!(
@@ -180,13 +180,20 @@ pub(crate) fn validate_run_policy(db: &Connection, request: &Request) -> Result<
             | Command::Events { .. }
             | Command::Acknowledge { .. }
             | Command::Start
+            | Command::Fork { .. }
+            | Command::ProjectHistory
             | Command::Snapshot { .. }
             | Command::OwnerView { .. }
+            | Command::Plan
+            | Command::ExtraFolder
             | Command::MonitorControlStatus { .. }
             | Command::MonitorControlIdentity { .. }
             | Command::AutomationList
             | Command::ApprovalsList { .. }
             | Command::PanelsStanding
+            | Command::AutoApproveReport
+            | Command::InlineViews
+            | Command::McpResults { .. }
             | Command::ActiveNodes
             | Command::HillclimbResults { .. }
             | Command::Trace { .. }
@@ -470,13 +477,15 @@ pub(crate) fn apply_writer_with_checked_denial(
         )?));
     }
     match request.command {
-        Command::SubmitInput(submission) => {
+        Command::SubmitInput(crate::protocol::OwnerInput { submission, sender, research_revision, research_sample }) => {
             if submission.target.0 != "core" { crate::edition::require_for_run(db, run, crate::edition::EditionFeature::Subagents)?; } // lane:pubedition: side targets need the subagents pack in public
-            let receipt = match observed {
-                Some(denial) => crate::input_queue::submit_checked(db, run, submission, Some(denial))?,
-                None => crate::input_queue::submit(db, run, submission)?,
-            };
+            let receipt = crate::input_queue::submit_checked(
+                db, run, submission, sender, observed, research_revision, research_sample,
+            )?;
             return Ok(CommandReply::from(receipt));
+        }
+        Command::GiveInput { id } => {
+            return Ok(CommandReply::from(crate::input_queue::give(db, run, &id)?));
         }
         Command::WithdrawInput { id } => {
             return Ok(CommandReply::from(crate::input_queue::withdraw(
@@ -495,6 +504,24 @@ pub(crate) fn apply_writer_with_checked_denial(
     if let Command::AutomationLink(link) = &request.command {
         use crate::wakes::ticker::{Observe, SystemObserver};
         return crate::automations::control::link(db, &request, link, SystemObserver.observed_ms());
+    }
+    if let Command::WakeFireNow { role, key } = &request.command {
+        validate_run_policy(db, &request)?;
+        use crate::wakes::ticker::{Observe, SystemObserver};
+        let target_role = role
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("core");
+        let target_key = key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let tx = db.transaction()?;
+        let receipt =
+            crate::wakes::fire_now(&tx, run, target_role, target_key, SystemObserver.observed_ms())?;
+        tx.commit()?;
+        return Ok(CommandReply::from(receipt));
     }
     if let Command::JobLaunchBind(bind) = &request.command {
         return crate::job_launch_custody::bind(db, &request, bind);
@@ -540,7 +567,8 @@ pub(crate) fn apply_writer_with_checked_denial(
             id,
             operation,
             message,
-        } => return crate::turn_settlement::steer(db, run, &id, &operation, &message),
+            sender,
+        } => return crate::turn_settlement::steer(db, run, &id, &operation, &message, sender),
         Command::Cancel { id } => return crate::turn_settlement::cancel(db, run, &id),
         Command::PutInputBlob { text } => {
             return Ok(CommandReply::from(crate::input_queue::put_blob(
@@ -562,6 +590,17 @@ pub(crate) fn apply_writer_with_checked_denial(
         Command::Viewer { id, digest, revoke } => {
             return crate::stream::viewer(db, run, &id, &digest, revoke);
         }
+        Command::Fork { into } => {
+            return CommandReply::encoded(&crate::turn_conversation::forked::fork(db, run, &into)?);
+        }
+        Command::ProjectHistory => {
+            ensure!(request.viewer.is_none(), "owner_required");
+            return crate::turn_conversation::forked::project::history(db, run);
+        }
+        Command::ProjectContinue { sha256, pages } => {
+            ensure!(request.viewer.is_none(), "owner_required");
+            return CommandReply::encoded(&crate::turn_conversation::forked::project::receive(db, run, sha256, pages)?);
+        }
         Command::Resume => return Ok(CommandReply::from(crate::advice::resume(db, run)?)),
         Command::Acknowledge { notice } => {
             return Ok(CommandReply::from(crate::advice::acknowledge(
@@ -572,7 +611,11 @@ pub(crate) fn apply_writer_with_checked_denial(
             id,
             through,
             summary,
-        } => return crate::stream::checkpoint(db, run, &id, through, &summary),
+            apply_effort,
+        } => {
+            ensure!(request.viewer.is_none(), "owner_required");
+            return crate::stream::checkpoint(db, run, &id, through, &summary, apply_effort.as_ref());
+        }
 
         Command::Spawn {
             id,
@@ -602,12 +645,17 @@ pub(crate) fn apply_writer_with_checked_denial(
             profile,
             expected_revision,
             initial_side_models,
+            initial_core_model,
         } => {
-            let receipt = if initial_side_models.is_empty() {
+            let receipt = if initial_side_models.is_empty() && initial_core_model.is_none() {
                 crate::profiles::configure(db, run, profile, expected_revision.as_deref())?
             } else {
                 crate::profiles::configure_with_initial_models(
-                    db, run, profile, expected_revision.as_deref(), &initial_side_models,
+                    db, run, profile, expected_revision.as_deref(),
+                    crate::profiles::InitialModels {
+                        core: initial_core_model.as_ref(),
+                        side: &initial_side_models,
+                    },
                 )?
             };
             return Ok(CommandReply::from(receipt));
@@ -631,7 +679,13 @@ pub(crate) fn apply_writer_with_checked_denial(
                 bind_provider,
             )?);
         }
-        Command::SetSettingsApply { role } => {
+        Command::SetSettingsApply { role, compact } => {
+            ensure!(request.viewer.is_none(), "owner_required");
+            if let Some(target) = compact {
+                ensure!(role == "core", "owner_core_required");
+                let seq = target.request(db, run)?;
+                return CommandReply::encoded(&serde_json::json!({"role":role, "requested_seq":seq}));
+            }
             return CommandReply::encoded(&crate::settings_boundary::apply_now(db, run, &role)?);
         }
         Command::SetServiceTier {
@@ -663,6 +717,10 @@ pub(crate) fn apply_writer_with_checked_denial(
     let mut cleared = None;
     let mut granted = None;
     let result = match request.command {
+        Command::Plan => CommandReply::encoded(&crate::agent_tools::plan::latest(&tx, run)?)?,
+        Command::SetGoal { goal, expected_revision } => CommandReply::encoded(
+            &crate::agent_tools::plan::set_goal(&tx, run, &goal, expected_revision)?,
+        )?,
         Command::ReviewDecisionOpen(binding) => {
             let cause = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events WHERE run=?", [run], |row| row.get(0))?;
             let binding_seq = crate::handoff_decision::bind(&tx, run, cause, &binding)?;
@@ -677,6 +735,9 @@ pub(crate) fn apply_writer_with_checked_denial(
         Command::Watch { .. }
         | Command::Viewer { .. }
         | Command::Resume
+        | Command::Fork { .. }
+        | Command::ProjectHistory
+        | Command::ProjectContinue { .. }
         | Command::Acknowledge { .. }
         | Command::Events { .. }
         | Command::Checkpoint { .. }
@@ -702,6 +763,7 @@ pub(crate) fn apply_writer_with_checked_denial(
         | Command::GetInput { .. }
         | Command::GetInputResult { .. }
         | Command::WithdrawInput { .. }
+        | Command::GiveInput { .. }
         | Command::PutInputBlob { .. }
         | Command::Revise { .. }
         | Command::Documents { .. }
@@ -739,8 +801,12 @@ pub(crate) fn apply_writer_with_checked_denial(
             | Command::AgentUiOwner(_)
         | Command::Snapshot { .. }
         | Command::OwnerView { .. }
+        | Command::ExtraFolder
         | Command::ApprovalsList { .. }
         | Command::PanelsStanding
+            | Command::AutoApproveReport
+        | Command::InlineViews
+        | Command::McpResults { .. }
         | Command::BuildWakeAuthority { .. }
         | Command::MonitorControl(_)
         | Command::MonitorControlStatus { .. }
@@ -748,9 +814,17 @@ pub(crate) fn apply_writer_with_checked_denial(
         | Command::AutomationList
         | Command::AutomationControl(_)
         | Command::AutomationLink(_)
+        | Command::WakeFireNow { .. }
         | Command::ActiveNodes
         | Command::HillclimbResults { .. }
         | Command::ResumeProvider { .. }
+        | Command::BoxPlan { .. }
+        | Command::BoxStart { .. }
+        | Command::BoxChanges
+        | Command::BoxChange { .. }
+        | Command::BoxCheck { .. }
+        | Command::BoxCopyBack { .. }
+        | Command::BoxAgent(_)
         | Command::Describe => {
             bail!("unexpected_dispatch")
         }
@@ -792,6 +866,7 @@ pub(crate) fn apply_writer_with_checked_denial(
                 },
             )?)?
         }
+        Command::McpFollow(follow) => CommandReply::encoded(&crate::mcp_bridge::follow::propose(&tx, run, follow)?)?,
         Command::EditRequest {
             id,
             name,
@@ -878,6 +953,8 @@ pub(crate) fn apply_writer_with_checked_denial(
             cleared = Some(ended);
             reply
         }
+        Command::FolderAdd { path } => CommandReply::encoded(&crate::extra_folder::grant(&tx, run, &path)?)?,
+        Command::FolderRemove => CommandReply::encoded(&crate::extra_folder::remove(&tx, run)?)?,
         Command::Execute { .. } => bail!("unexpected_effect_dispatch"),
     };
     tx.commit()?;

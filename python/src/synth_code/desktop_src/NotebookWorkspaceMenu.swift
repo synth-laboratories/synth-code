@@ -3,8 +3,8 @@ import AppKit
 
 enum NotebookCommand: Equatable {
   case zoom, fold, indent, outdent, merge, moveBelow(blockID: String), copyMarkdown, delete
-  case question, analyst, reviewer, followLinks, backlinks, complete, paste
-  case rename, search, reload, recover(String), drop(String), undo, redo
+  case question, analyst, reviewer, authors, followLinks, backlinks, claims, complete, paste
+  case rename, history, deletePage, restorePage(String), search, reload, recover(String), drop(String), undo, redo
 
   /// The command works on the project, so the open text is saved before it.
   var needsSavedText: Bool {
@@ -79,21 +79,28 @@ extension NotebookWorkspace {
       }
       first = [
         .init(title: zoomID != nil && zoomID == block?.id ? "Zoom out" : "Zoom in", action: .run(.zoom), isEnabled: single),
-        .init(title: block?.collapsed == true ? "Unfold" : "Fold", action: .run(.fold),
+        .init(title: block.flatMap(foldBadgeText) != nil ? "Unfold" : "Fold", action: .run(.fold),
           isEnabled: single && block.map { branchIDs.contains($0.id) } == true),
         indent, outdent,
         .init(title: "Merge with next", action: .run(.merge), isEnabled: single && place.map { $0 + 1 < siblings.count } == true),
         .init(title: "Move below", action: .choose(others), isEnabled: single && !others.isEmpty),
+        .init(title: "Authors", action: .run(.authors), isEnabled: single && block?.text.isEmpty == false),
         .init(title: "Delete block", action: .run(.delete), isEnabled: single),
       ]
     }
     var last: [NotebookMenuEntry] = [
       .init(title: "Rename page", action: .run(.rename), isEnabled: page),
+      .init(title: "Version history", action: .run(.history), isEnabled: page),
+      .init(title: "Delete page", action: .run(.deletePage), isEnabled: page),
       .init(title: "Search notes", action: .run(.search), key: "f"),
       .init(title: "Reload page", action: .run(.reload), isEnabled: settled),
       .init(title: "Undo edit", action: .run(.undo), isEnabled: settled && steps.last(.undo, on: state.pageID) != nil, key: "z"),
       .init(title: "Redo edit", action: .run(.redo), isEnabled: settled && steps.last(.redo, on: state.pageID) != nil, key: "z", modifiers: [.command, .shift]),
     ]
+    let deleted = restorablePages.map {
+      NotebookMenuEntry(title: NotebookDay.shown($0.title, .short), action: .run(.restorePage($0.id)), isEnabled: settled)
+    }
+    if !deleted.isEmpty { last.append(.init(title: "Restore page", action: .choose(deleted))) }
     let kept = state.putAside.map { text in
       NotebookMenuEntry(title: text.shown, action: .choose([
         .init(title: "Put back", action: .run(.recover(text.text)), isEnabled: settled, key: ""),
@@ -109,6 +116,7 @@ extension NotebookWorkspace {
         .init(title: "Ask new reviewer", action: .run(.reviewer), isEnabled: single),
         .init(title: "Follow links", action: .run(.followLinks), isEnabled: single && block?.links?.isEmpty == false),
         .init(title: "Linked references", action: .run(.backlinks), isEnabled: settled && (block != nil || state.pageID != nil)),
+        .init(title: "Open claims", action: .run(.claims), isEnabled: settled && response != nil),
         .init(title: "Complete reference", action: .run(.complete), isEnabled: editor.isEditable, key: " ", modifiers: [.control]),
         .init(title: "Paste outline", action: .run(.paste), isEnabled: matches == nil, key: "v", modifiers: [.command, .shift]),
       ],
@@ -160,7 +168,7 @@ extension NotebookWorkspace {
     case .zoom: openBlock()
     case .fold:
       guard let block else { return }
-      request(block.collapsed == true ? "expand" : "collapse", pageID: state.pageID, blockID: block.id)
+      fold(block.id, foldBadgeText(for: block) == nil)
     case .merge:
       guard let block else { return }
       request("merge", pageID: state.pageID, blockID: block.id)
@@ -178,11 +186,19 @@ extension NotebookWorkspace {
     case .question: startQuestion()
     case .analyst: askNew("analyst")
     case .reviewer: askNew("reviewer")
+    case .authors:
+      if let block { showAuthors(of: block.id) }
     case .followLinks: showLinks("links")
     case .backlinks: showLinks("backlinks")
+    case .claims: showClaims()
     case .complete: completeReference()
     case .paste: _ = pasteOutlineFromPasteboard(NSPasteboard.general, forceOutline: true)
     case .rename: renamePage()
+    case .history:
+      takeInHand()
+      onResearchAction?("history", ownSelection)
+    case .deletePage: confirmDeletePage()
+    case .restorePage(let page): restorePage(page)
     case .search: promptSearch()
     case .reload: reloadIfClean()
     case .recover(let text): recoverDraft(text)

@@ -4,6 +4,6 @@ The CLI reaches this package only through `edition.require_feature(Feature.MCP)`
 `run_cli` import no `mcp` SDK module at import time.
 """
 
-from .cli import parsers, run_cli
+from .cli import chq_parsers, parsers, run_chq_cli, run_cli
 
-__all__ = ["parsers", "run_cli"]
+__all__ = ["chq_parsers", "parsers", "run_chq_cli", "run_cli"]

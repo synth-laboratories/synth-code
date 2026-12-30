@@ -5,6 +5,7 @@ import Foundation
 struct AgentRoster {
   private(set) var sides = [Desktop.Agent]()
   private(set) var tasks = [Desktop.Agent]()
+  private(set) var taskNeedsApproval = false
   private(set) var children = [String: [Desktop.Agent]]()
 
   init(_ agents: [Desktop.Agent]) {
@@ -22,6 +23,7 @@ struct AgentRoster {
     }
     children = children.mapValues(ordered)
     tasks = ordered(tasks)
+    taskNeedsApproval = tasks.contains { Self.waits($0, family) }
     sides = ordered(sides)
   }
 

@@ -82,6 +82,7 @@ def compute_allowed_choices(
     question_choices: tuple[str, ...] = (),
     standing: Standing = Standing.UNREPORTED,
     offers_later: bool = False,
+    persons_own: bool = False,
 ) -> tuple[str, ...]:
     """Compute permitted actions strictly from authority, edition, phase, and review proof."""
     if audience is not ApprovalAudience.OWNER or phase in UNCERTAIN_PHASES:
@@ -96,7 +97,7 @@ def compute_allowed_choices(
         return (*choices, *later)
     choices.insert(0, ApprovalChoice.APPROVE.value)
     # Paid proposals and already-approved awaiting-apply effects never permit a wider approval.
-    if decision_kind is DecisionKind.EFFECT and phase == "proposed":
+    if not persons_own and decision_kind is DecisionKind.EFFECT and phase == "proposed":
         if standing is Standing.ALLOWED:
             choices.append(ApprovalChoice.GRANT_TOOL.value)
         if auto_approve_available(edition):

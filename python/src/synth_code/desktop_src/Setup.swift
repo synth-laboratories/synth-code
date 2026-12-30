@@ -35,13 +35,24 @@ enum Setup {
     }
   }
 
+  /// The threads that the person put away, by thread key. The search still finds them.
+  static var archived: Set<String> {
+    get { allowsPins ? Set(UserDefaults.standard.stringArray(forKey: "archivedThreads") ?? []) : [] }
+    set { if allowsPins { UserDefaults.standard.set(newValue.sorted(), forKey: "archivedThreads") } }
+  }
+
   static func savedConnections(in defaults: UserDefaults) -> [Destination] {
     // A temporary launch may name its own sessions without restoring the owner's history.
     let bytes: Data?
     if defaults.bool(forKey: "noHistory") {
       bytes = defaults.volatileDomain(forName: UserDefaults.argumentDomain)["connections"] as? Data
-    } else {
+    } else if defaults.object(forKey: "connections") != nil {
       bytes = defaults.data(forKey: "connections")
+    } else {
+      // A launcher's starting projects are a fallback. Supplying them through
+      // -connections would shadow every later write to the same defaults key.
+      let arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+      bytes = defaults.object(forKey: "noHistory") == nil ? arguments["initialConnections"] as? Data : nil
     }
     guard let bytes, let value = try? JSONDecoder().decode([Destination].self, from: bytes) else { return [] }
     return value.map { followingApp($0) }
@@ -88,9 +99,7 @@ enum Setup {
     }
     let run = "code-" + UUID().uuidString.lowercased()
     let files = FileManager.default
-    let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                appropriateFor: nil, create: true)
-    let root = support.appendingPathComponent("Synth Code/Threads", isDirectory: true)
+    guard let root = Destination.conversations else { throw Refusal("application_support_unavailable") }
     let workspace = root.appendingPathComponent(run, isDirectory: true)
     let mode: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
     try files.createDirectory(at: root, withIntermediateDirectories: true, attributes: mode)
@@ -168,7 +177,7 @@ enum Setup {
     if manager {
       return Destination(
         workspace: root.resolvingSymlinksInPath().path,
-        state: nil, run: "manager-entry", executable: locator.path,
+        state: nil, run: Destination.managerEntry, executable: locator.path,
         digest: digest, port: nil)
     }
     let dialog = Dialog()
@@ -269,7 +278,7 @@ final class ClientSetup {
   var onChange: () -> Void = {}
 
   init(client: URL, defaults: UserDefaults = .standard,
-    check: @escaping Check = { try ClientCheck.start($0, environment: ClientEnvironment.child(of: ProcessInfo.processInfo.environment), done: $1) },
+    check: @escaping Check = { try ClientCheck.start($0, environment: ClientEnvironment.forLaunch(), done: $1) },
     raise: @escaping @MainActor (NSWindow) -> Void = { if !$0.isVisible { $0.center() }; $0.makeKeyAndOrderFront(nil) },
     begin: @escaping () -> Void) throws {
     (self.client, self.defaults, self.check, self.raise, self.begin) = (client, defaults, check, raise, begin)

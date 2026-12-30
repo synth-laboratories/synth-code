@@ -98,8 +98,32 @@ pub(crate) fn window_tokens(provider: DispatchProvider, model: &str) -> u64 {
         DispatchProvider::Inkling
         | DispatchProvider::Retired
         | DispatchProvider::ChatGptSubscription
+        | DispatchProvider::MorphSubscription
+        | DispatchProvider::ReflectionSubscription
+        | DispatchProvider::OnDevice
         | DispatchProvider::Swarms => limits::DEFAULT_CONTEXT_WINDOW_TOKENS,
     }
+}
+
+/// The planning window of a model whose own window the account's list reports. A small one leaves
+/// room for a whole answer beside an input at the checkpoint mark; a large one adds nothing.
+pub(crate) fn listed_window_tokens(planned: u64, listed: Option<u64>) -> u64 {
+    let Some(listed) = listed else { return planned };
+    let input = listed.saturating_sub(u64::from(limits::STEP_OUTPUT_TOKENS));
+    planned.min(input.saturating_mul(100) / limits::TURN_CONTEXT_CHECKPOINT_AT_PERCENT)
+}
+
+/// One source of truth for the sender and the owner's context display.
+pub(crate) fn planning_window(
+    db: &rusqlite::Connection, run: &str, provider: DispatchProvider, model: &str,
+) -> Result<(u64, Option<u64>)> {
+    let planned = window_tokens(provider, model);
+    let listed = if matches!(provider, DispatchProvider::MorphSubscription | DispatchProvider::OnDevice) {
+        crate::model_lists::listed_context(db, run, provider.id(), model)?
+    } else {
+        None
+    };
+    Ok((listed_window_tokens(planned, listed), listed))
 }
 
 /// Request fields that contribute to the hosted Ember admission estimate.
@@ -247,7 +271,7 @@ pub(crate) fn checkpoint_text(tx: &Transaction, run: &str, turn: &str, step: u32
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
-fn journaled(tx: &Transaction, run: &str, turn: &str, step: u32) -> Result<Option<ContextPlan>> {
+fn journaled(tx: &rusqlite::Connection, run: &str, turn: &str, step: u32) -> Result<Option<ContextPlan>> {
     Ok(tx
         .query_row(
             "SELECT base,checkpoint,hidden_through,checkpoint_request FROM turn_step_context
@@ -273,7 +297,7 @@ struct Measured {
     output_bytes: u64,
 }
 
-fn measured(tx: &Transaction, run: &str, turn: &str, step: u32) -> Result<Option<Measured>> {
+fn measured(tx: &rusqlite::Connection, run: &str, turn: &str, step: u32) -> Result<Option<Measured>> {
     let usage: Option<(Option<u64>, Option<u64>, Option<u64>)> = tx
         .query_row(
             "SELECT json_extract(receipt,'$.usage.input_tokens'),json_extract(receipt,'$.usage.output_tokens'),
@@ -300,7 +324,7 @@ fn measured(tx: &Transaction, run: &str, turn: &str, step: u32) -> Result<Option
 }
 
 /// The count and bytes of outputs larger than the stub floor from steps in `[from, to)`.
-fn large_outputs(tx: &Transaction, run: &str, turn: &str, from: u32, to: u32) -> Result<(u64, u64)> {
+fn large_outputs(tx: &rusqlite::Connection, run: &str, turn: &str, from: u32, to: u32) -> Result<(u64, u64)> {
     let floor = u64::try_from(limits::TURN_CONTEXT_HIDE_OUTPUT_BYTES_MIN)?;
     Ok(tx.query_row(
         "SELECT COUNT(*),COALESCE(SUM(length(CAST(output AS BLOB))),0) FROM turn_step_calls
@@ -311,7 +335,7 @@ fn large_outputs(tx: &Transaction, run: &str, turn: &str, from: u32, to: u32) ->
 }
 
 /// Whether a step at or after `from` was sent as a checkpoint request.
-fn requested_since(tx: &Transaction, run: &str, turn: &str, from: u32) -> Result<bool> {
+fn requested_since(tx: &rusqlite::Connection, run: &str, turn: &str, from: u32) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM turn_step_context WHERE run=? AND turn=? AND step>=? AND checkpoint_request=1)",
         params![run, turn, from],
@@ -320,7 +344,7 @@ fn requested_since(tx: &Transaction, run: &str, turn: &str, from: u32) -> Result
 }
 
 /// Whether any step in `[from, to)` reported an input of at least `tokens`.
-fn reached(tx: &Transaction, run: &str, turn: &str, from: u32, to: u32, tokens: u64) -> Result<bool> {
+fn reached(tx: &rusqlite::Connection, run: &str, turn: &str, from: u32, to: u32, tokens: u64) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM turn_steps WHERE run=? AND turn=? AND step>=? AND step<?
          AND CAST(json_extract(receipt,'$.usage.input_tokens') AS INTEGER)>=?)",
@@ -364,6 +388,19 @@ struct CheckpointAppliedFact {
     step: u32,
     checkpoint_step: u32,
     checkpoint_bytes: usize,
+}
+
+fn hidden_limit(
+    db: &rusqlite::Connection, key: &StepKey<'_>, previous: &ContextPlan, window: u64, byte_limit_reached: bool,
+) -> Result<u32> {
+    let (step, base) = (key.step, previous.base);
+    let threshold = window * limits::TURN_CONTEXT_HIDE_FROM_PERCENT / 100;
+    let active = byte_limit_reached || reached(db, key.run, key.turn, base, step, threshold)?;
+    let block = match (step - base).checked_sub(limits::TURN_CONTEXT_KEEP_WHOLE_STEPS) {
+        Some(older) if active => base + older / limits::TURN_CONTEXT_HIDE_BLOCK_STEPS * limits::TURN_CONTEXT_HIDE_BLOCK_STEPS,
+        _ => base,
+    };
+    Ok(block.max(previous.hidden_through.min(step)).max(base))
 }
 
 /// A new plan for `key.step`, from the previous step's plan and the journaled measurements.
@@ -414,14 +451,8 @@ fn decide(
         .transpose()?;
     let byte_window = limits::EMBER_SHOAL_CONTEXT_BYTES;
     let hide_at = limits::TURN_CONTEXT_HIDE_FROM_PERCENT;
-    let active = byte_projection.is_some_and(|bytes| bytes >= byte_window * hide_at / 100)
-        || reached(tx, run, turn, base, step, window * hide_at / 100)?;
-    let block = match since.checked_sub(limits::TURN_CONTEXT_KEEP_WHOLE_STEPS) {
-        Some(older) if active => base + older / limits::TURN_CONTEXT_HIDE_BLOCK_STEPS * limits::TURN_CONTEXT_HIDE_BLOCK_STEPS,
-        _ => base,
-    };
-    // A checkpoint request that leaves it in place never moves the boundary back.
-    let mut hidden_through = block.max(previously_hidden.min(step)).max(base);
+    let byte_limit_reached = byte_projection.is_some_and(|bytes| bytes >= byte_window * hide_at / 100);
+    let mut hidden_through = hidden_limit(tx, key, &preview, window, byte_limit_reached)?;
     let byte_projection = if hidden_through == previously_hidden {
         byte_projection
     } else {
@@ -436,10 +467,9 @@ fn decide(
         || byte_projection.is_some_and(|bytes| bytes >= byte_window * checkpoint_at / 100);
     // A checkpoint answered with no text leaves the base in place; the next may come only after
     // the same minimum number of steps, so an empty answer cannot repeat a near-full request.
-    let checkpoint_request = checkpoints
-        && since >= limits::TURN_CONTEXT_CHECKPOINT_STEPS_MIN
-        && !requested_since(tx, run, turn, (step + 1).saturating_sub(limits::TURN_CONTEXT_CHECKPOINT_STEPS_MIN))?
-        && needs_checkpoint;
+    let automatic = needs_checkpoint && since >= limits::TURN_CONTEXT_CHECKPOINT_STEPS_MIN
+        && !requested_since(tx, run, turn, (step + 1).saturating_sub(limits::TURN_CONTEXT_CHECKPOINT_STEPS_MIN))?;
+    let checkpoint_request = checkpoints && (automatic || crate::settings_boundary::forced(tx, run, turn)?.is_some());
     // The checkpoint request must itself fit: if it would not, it hides every large output.
     let reserved_output_tokens = u64::from(limits::STEP_OUTPUT_TOKENS);
     let checkpoint_bytes = if checkpoint_request {
@@ -483,7 +513,7 @@ fn decide(
 /// (visible output and tool output bytes), less the bytes this plan newly hides. `None` when
 /// the previous step reported no usage (fixtures) or was sent before the current base.
 fn projected_input(
-    tx: &Transaction,
+    tx: &rusqlite::Connection,
     key: &StepKey<'_>,
     base: u32,
     previously_hidden: u32,
@@ -505,6 +535,103 @@ fn projected_input(
     let added = last.visible_output_tokens + last.output_bytes / per_token + owner_tokens;
     let removed = bytes.saturating_sub(stub_bytes) / per_token;
     Ok(Some((last.input_tokens + added).saturating_sub(removed)))
+}
+
+/// A single Core input, never the sum of a multi-step turn. The projection uses the
+/// sender's estimate and hiding boundary. A running command can still change its size.
+#[derive(Serialize)]
+pub(crate) struct Meter {
+    #[serde(flatten)]
+    target: crate::settings_boundary::CompactTarget,
+    phase: String,
+    model: String,
+    provider: String,
+    last_input_tokens: Option<u64>,
+    projected_input_tokens: Option<u64>,
+    window_tokens: u64,
+    listed_tokens: Option<u64>,
+    checkpoint_at_tokens: u64,
+    checkpoint_at_bytes: Option<u64>,
+    checkpoint_percent: u64,
+    steps: u32,
+    minimum_steps: u32,
+    steps_remaining: u32,
+    hidden_steps: u32,
+    checkpoint_pending: bool,
+    summarizing: bool,
+    checkpoint_step: Option<u32>,
+}
+
+pub(crate) fn meter(db: &rusqlite::Connection, run: &str) -> Result<Option<Meter>> {
+    let latest = db.query_row(
+        "SELECT j.id,j.provider,j.phase,json_extract(e.payload,'$.model'),j.seq
+         FROM jobs j JOIN turns t USING(run,id) JOIN events e ON e.run=j.run AND e.seq=j.seq
+         WHERE j.run=? AND t.role='core' ORDER BY j.seq DESC LIMIT 1",
+        [run], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                         row.get::<_, Option<String>>(3)?, row.get::<_, i64>(4)?)),
+    ).optional()?;
+    let Some((turn, provider, phase, Some(model), reservation)) = latest else { return Ok(None) };
+    // Older sessions may name a retired provider. History must stay readable.
+    let Ok(route) = DispatchProvider::from_assignment(&provider) else { return Ok(None) };
+    let target = crate::settings_boundary::CompactTarget::current(db, run, &turn, reservation)?;
+    let (window_tokens, listed_tokens) = planning_window(db, run, route, &model)?;
+    let checkpoint_percent = limits::TURN_CONTEXT_CHECKPOINT_AT_PERCENT;
+    let checkpoint_at_tokens = window_tokens * checkpoint_percent / 100;
+    let checkpoint_at_bytes = (route == DispatchProvider::Inkling && model == "ember-1.1")
+        .then_some(limits::EMBER_SHOAL_CONTEXT_BYTES * checkpoint_percent / 100);
+    let previous = db.query_row(
+        "SELECT step,answered_seq FROM turn_steps WHERE run=? AND turn=? ORDER BY step DESC LIMIT 1",
+        params![run, turn], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, Option<i64>>(1)?)),
+    ).optional()?;
+    let (last, answered) = previous.unwrap_or((0, None));
+    let current = journaled(db, run, &turn, last)?.unwrap_or(ContextPlan::WHOLE);
+    let next = last + u32::from(answered.is_some());
+    let active = matches!(phase.as_str(), "running" | "awaiting_approval");
+    let summarizing = active && current.checkpoint_request;
+    let checkpoint_pending = crate::settings_boundary::forced(db, run, &turn)?.is_some();
+    let stale = !active && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE run=? AND kind='context.checkpoint' AND seq>?)",
+        params![run, reservation], |row| row.get::<_, bool>(0),
+    )?;
+    if stale && matches!(target, crate::settings_boundary::CompactTarget::Context { .. }) {
+        return Ok(None);
+    }
+    let steps = if active { next.saturating_sub(current.base) } else { 0 };
+    let minimum_steps = limits::TURN_CONTEXT_CHECKPOINT_STEPS_MIN;
+    let mut steps_remaining = minimum_steps.saturating_sub(steps);
+    if active && let Some(recent) = db.query_row(
+        "SELECT MAX(step) FROM turn_step_context WHERE run=? AND turn=? AND checkpoint_request=1",
+        params![run, turn], |row| row.get::<_, Option<u32>>(0),
+    )? {
+        steps_remaining = steps_remaining.max((recent + minimum_steps).saturating_sub(next));
+    }
+    let mut last_input_tokens = None;
+    let mut projected_input_tokens = None;
+    if !stale && next > current.base {
+        let previous_step = next - 1;
+        // Read only the token count for a finished turn. Scanning tool output is
+        // necessary to project a future step, not to display a saved measurement.
+        last_input_tokens = db.query_row(
+            "SELECT receipt -> '$.usage.input_tokens' FROM turn_steps WHERE run=? AND turn=? AND step=?",
+            params![run, turn, previous_step], |row| row.get::<_, Option<String>>(0),
+        ).optional()?.flatten().and_then(|value| value.parse().ok());
+        if active && !summarizing && last_input_tokens.is_some() {
+            let prior = journaled(db, run, &turn, previous_step)?.unwrap_or(ContextPlan::WHOLE);
+            let key = StepKey { run, turn: &turn, step: next };
+            let hidden = if answered.is_none() {
+                current.hidden_through
+            } else {
+                hidden_limit(db, &key, &current, window_tokens, false)?
+            };
+            projected_input_tokens = projected_input(db, &key, current.base, prior.hidden_through, hidden)?;
+        }
+    }
+    Ok(Some(Meter {
+        target, phase, model, provider, last_input_tokens, projected_input_tokens,
+        window_tokens, listed_tokens, checkpoint_at_tokens, checkpoint_at_bytes, checkpoint_percent,
+        steps, minimum_steps, steps_remaining, hidden_steps: current.hidden_through - current.base,
+        checkpoint_pending, summarizing, checkpoint_step: current.checkpoint,
+    }))
 }
 
 #[cfg(test)]

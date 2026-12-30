@@ -278,10 +278,11 @@ final class DetailsDisclosure: NSStackView {
 
 // MARK: - Blast-Radius Confirmation Sheet
 
-@MainActor final class BlastRadiusConfirmationSheet: NSObject {
+@MainActor final class BlastRadiusConfirmationSheet: NSObject, NSWindowDelegate {
   static let width: CGFloat = 440
   let panel: NSPanel
   private var confirmed = false
+  private var modalActive = false
   private let preview: BlastRadiusPreviewModel
   private let column = NSStackView()
 
@@ -293,6 +294,7 @@ final class DetailsDisclosure: NSStackView {
     panel.title = preview.blocked ? "Blocked" : preview.verb
     panel.isReleasedWhenClosed = false
     panel.autorecalculatesKeyViewLoop = true
+    panel.delegate = self
     buildLayout()
   }
 
@@ -374,14 +376,29 @@ final class DetailsDisclosure: NSStackView {
   private func finish(confirmed: Bool) {
     self.confirmed = confirmed
     let code: NSApplication.ModalResponse = confirmed ? .OK : .cancel
-    NSApp.stopModal(withCode: code)
+    if modalActive || NSApp.modalWindow === panel {
+      modalActive = false
+      NSApp.stopModal(withCode: code)
+    }
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    finish(confirmed: false)
+    return false
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    finish(confirmed: false)
   }
 
   func runModal(attachedTo window: NSWindow? = nil) -> Bool {
     confirmed = false
-    if let window { window.beginSheet(panel) } else { panel.center() }
+    modalActive = true
+    let hostWindow = (window?.attachedSheet == nil) ? window : nil
+    if let hostWindow { hostWindow.beginSheet(panel) } else { panel.center() }
     let response = NSApp.runModal(for: panel)
-    window?.endSheet(panel, returnCode: response)
+    modalActive = false
+    hostWindow?.endSheet(panel, returnCode: response)
     panel.orderOut(nil)
     return response == .OK && confirmed
   }

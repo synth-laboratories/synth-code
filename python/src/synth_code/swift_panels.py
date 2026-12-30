@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from html import escape
 from typing import Final
 
-from . import block_standing
+from . import block_standing, pill_projection
 from .block_store import CORE_PANEL, BlockStore, SurfaceId, block_id, first_payload, is_core_panel, is_current
 from .limits import LIMITS
 from .paused_measurement import PausedMeasurements, SnapshotReader, inline
@@ -254,7 +254,7 @@ def sync_panels(blocks: BlockStore, panels: dict) -> None:
         if old and old.is_live:
             blocks.replace_panel(SurfaceId(sid), title=panel["title"], summary=panel["subtitle"], payload=payload)
         else:
-            store.register_surface(
+            blocks.opened(store.register_surface(
                 surface_id=sid, title=panel["title"], summary=panel["subtitle"], kind=SurfaceKind.LOCAL_APP,
                 owner_role="core", active_host="mac_pill", replace_retired=old is not None,
                 payload=first_payload(SurfaceId(sid), panel["title"], payload),
@@ -266,14 +266,14 @@ def sync_panels(blocks: BlockStore, panels: dict) -> None:
                         _panel_height(panel["style"], len(panel["rows"])),
                     ),
                 ),
-            )
+            ))
 
 
 # The colours of the app's own panels (WorkspaceType and StateTone in macos/SideAngel, studio.css).
 _MEASUREMENT_STYLE = """
-:root{color-scheme:light dark;--surface:#ffffff;--text:#292c30;--muted:#5f6266;--warn:#925611;--line:#eeeeee}
+:root{color-scheme:light dark;--surface:#fffefc;--text:#202422;--muted:#626c69;--warn:#925611;--line:#e2e6e3}
 @media(prefers-color-scheme:dark){
-:root{--surface:#1e1e1e;--text:#e3e4e6;--muted:#a7a9ac;--warn:#f0ba78;--line:#363636}}
+:root{--surface:#191c20;--text:#f1f4f6;--muted:#b2bec6;--warn:#f0ba78;--line:#373f45}}
 html,body{margin:0;padding:0;background:var(--surface);color:var(--text)}
 body{padding:20px;font:14px -apple-system,system-ui;overflow-wrap:anywhere}
 header,footer{color:var(--muted);font-size:12px;line-height:1.5}
@@ -497,15 +497,19 @@ def _title_job_panels(client, projection, store: SurfaceGraphStore) -> None:
             window["header"]["title"] = title
 
 
-def render_sources(client, projection, store: SurfaceGraphStore | None = None):
+def render_sources(
+    client, projection, store: SurfaceGraphStore | None = None, *, scripts: bool = False,
+) -> dict[str, block_standing.BlockState]:
     """Decorate only the disposable Mac projection. Never persist source values in the graph.
 
     With ``store``, closed owner-measurement panels get the same project title
     as open ones, so the Panels list can tell projects apart, and job panels
-    are named by their workflow node instead of the job hash.
+    are named by their workflow node instead of the job hash. The answer is
+    the state of each block that is open or kept as a pill.
     """
     # Manager resolves panels with only a journal reader, which cannot ask the runtime.
-    block_standing.decorate(client if callable(getattr(client, "send", None)) else None, projection)
+    states = block_standing.decorate(client if callable(getattr(client, "send", None)) else None, projection,
+                                     closed=None if store is None else pill_projection.closed_blocks(store, scripts=scripts))
     if store is not None:
         _title_closed_measurements(client, projection, store)
         _title_job_panels(client, projection, store)
@@ -542,3 +546,4 @@ def render_sources(client, projection, store: SurfaceGraphStore | None = None):
         elif stale:
             window["header"]["stale"] = True
             window["header"]["freshness"] = "stale"
+    return states

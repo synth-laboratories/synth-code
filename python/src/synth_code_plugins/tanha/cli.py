@@ -13,7 +13,7 @@ import json
 import sys
 from pathlib import Path
 
-from synth_code.memory import MemoryReadRefused, MemoryRefusal, ReadLog, Scope, journal_reads, memory_home
+from synth_code.memory import MemoryReadRefused, MemoryRefusal, ReadLog, Scope, journal_reads, memory_home, session_home
 from synth_code.memory.errors import MemoryStage
 
 from .errors import TanhaRefusal
@@ -57,10 +57,11 @@ def _result(args: dict, client, workspace: Path) -> object:
     verb = args["tanha_verb"]
     if verb == "retrieve":
         log = ReadLog()
-        rows = call_retrieve(home, log, {"family": args["family"]} if args["family"] else {})
+        rows = call_retrieve(session_home(client, workspace), log, {"family": args["family"]} if args["family"] else {})
         reads = log.drain()
         seqs = journal_reads(client, reads, plugin=PLUGIN)
-        return {"entries": rows, "reads": [read.payload() for read in reads], "journaled": list(seqs)}
+        return {"entries": rows, "reads": [read.payload() for read in reads], "journaled": list(seqs),
+                "withheld": log.withheld, "local_only_because_origin_unreadable": list(log.origin_unreadable)}
     if verb == "propose":
         raw: dict[str, object] = {key: args[key] for key in ("family", "id", "title", "body", "scope")}
         if args["supersedes"]:

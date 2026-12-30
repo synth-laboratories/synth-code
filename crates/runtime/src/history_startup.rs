@@ -4,6 +4,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
+
+const BUSY_TIMEOUT: Duration = Duration::from_millis(engine_core::limits::JOURNAL_BUSY_TIMEOUT_MS);
 
 pub(crate) const JOURNAL_VERSION: u64 = 2;
 pub(crate) const APPLICATION_ID: u32 = 0x53594332;
@@ -16,6 +19,8 @@ pub(crate) enum LegacyStore {
     /// Public v0.01 runtime store: `streams` + `events(stream, sequence, body, digest)`;
     /// `synth-code convert-v0.01-history STORE DEST`.
     PublicV001,
+    /// Journal created by a newer Synth Code release (`user_version > JOURNAL_VERSION`).
+    FutureVersion,
     /// Neither shape; the refusal names both conversions.
     Unrecognized,
 }
@@ -25,6 +30,7 @@ impl LegacyStore {
         match self {
             Self::BetaV1 => "beta_v1_journal",
             Self::PublicV001 => "public_v0.01_store",
+            Self::FutureVersion => "future_journal_version",
             Self::Unrecognized => "unrecognized_store",
         }
     }
@@ -34,6 +40,9 @@ impl LegacyStore {
             Self::BetaV1 => "export its history with `synth-code convert-v1-history DEST`",
             Self::PublicV001 => {
                 "export its history with `synth-code convert-v0.01-history STORE DEST` (STORE is the directory holding journal.sqlite)"
+            }
+            Self::FutureVersion => {
+                "upgrade Synth Code to open this journal; do not downgrade or run legacy history converters"
             }
             Self::Unrecognized => {
                 "export a beta v1 journal with `synth-code convert-v1-history DEST`, or a public v0.01 store with `synth-code convert-v0.01-history STORE DEST`"
@@ -73,6 +82,7 @@ impl std::error::Error for JournalSchemaUnsupported {}
 pub(crate) fn open_existing(path: &Path) -> Result<()> {
     if path.try_exists()? {
         let existing = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        existing.busy_timeout(BUSY_TIMEOUT)?;
         check_version(&existing)?;
     }
     Ok(())
@@ -95,8 +105,13 @@ pub(crate) fn check_version(db: &Connection) -> Result<u64> {
     if version == JOURNAL_VERSION && application_id == APPLICATION_ID {
         return Ok(version);
     }
+    let store = if application_id == APPLICATION_ID && version > JOURNAL_VERSION {
+        LegacyStore::FutureVersion
+    } else {
+        classify(db)?
+    };
     Err(JournalSchemaUnsupported {
-        store: classify(db)?,
+        store,
         user_version: version,
         application_id,
     }
@@ -173,6 +188,26 @@ mod tests {
         let message = refused.to_string();
         assert!(message.contains("convert-v1-history"), "{message}");
         assert!(message.contains("convert-v0.01-history STORE DEST"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn history_startup_refuses_future_journal_version_without_suggesting_legacy_converters() -> Result<()> {
+        let refused = refusal(&format!(
+            "CREATE TABLE runs(run TEXT PRIMARY KEY);
+             CREATE TABLE events(run TEXT, seq INTEGER, kind TEXT, cause INTEGER, payload TEXT NOT NULL);
+             PRAGMA application_id={APPLICATION_ID};
+             PRAGMA user_version=3;"
+        ))?;
+        assert_eq!(refused.store, LegacyStore::FutureVersion);
+        assert_eq!(refused.user_version, 3);
+        assert_eq!(refused.application_id, APPLICATION_ID);
+        let message = refused.to_string();
+        assert!(message.starts_with("journal_schema_unsupported: "), "{message}");
+        assert!(message.contains("future_journal_version"), "{message}");
+        assert!(!message.contains("beta_v1_journal"), "{message}");
+        assert!(!message.contains("convert-v1-history"), "{message}");
+        assert!(!message.contains("convert-v0.01-history"), "{message}");
         Ok(())
     }
 

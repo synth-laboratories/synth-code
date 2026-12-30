@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from .limits import LIMITS
+from .notebook_authorship import after_rewrite, with_authors
 from .notebook_limited import Part, first, limited_wire
 from .notebook_links import Link, NotebookLinks
 from .notebook_outline import OutlineEditor
@@ -276,8 +277,10 @@ def link_unlinked_mention(
     if not any(m.start() == start and m.end() == end for m in pattern.finditer(text)):
         raise _error("stale_mention", "mention offset is not a word-boundary match")
 
-    updated_text = text[:start] + f"[[{target.title}]]" + text[end:]
-    updated_block = editor.edit_text(source_page.id, source_block.id, updated_text)
+    # The program writes the link. Its words stay whose they were.
+    said = after_rewrite(editor.authoring.said(source_block), start, end, f"[[{target.title}]]")
+    updated_block = with_authors(source_block, said)
+    editor._replace_block(source_page, source_page.blocks.index(source_block), updated_block)
     return {
         "status": "linked", "page_id": target.id, "page_title": target.title,
         "source_page_id": source_page.id, "block_id": source_block.id,

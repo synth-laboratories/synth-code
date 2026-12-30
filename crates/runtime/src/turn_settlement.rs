@@ -143,15 +143,25 @@ pub fn cancel(db: &mut Connection, run: &str, id: &str) -> Result<CommandReply> 
     if phase == JobPhase::AwaitingApproval {
         // No actor holds a parked turn: deny its approvals, then settle it here.
         stop_parked(&tx, run, id, cause, cause, CancelReason::User, id)?;
+        let parked_children =
+            crate::topology::close_descendants_for_turn(&tx, run, id, cause, "parent turn cancelled")?;
         tx.commit()?;
         settle_stopped_parked(db, run, id)?;
+        for child in parked_children {
+            settle_stopped_parked(db, run, &child)?;
+        }
         return Ok(CancelReceipt { id: id.to_owned(), outcome: JobPhase::Cancelled }.into());
     }
     if phase != JobPhase::Running {
         return Ok(CancelReceipt { id: id.to_owned(), outcome: phase }.into());
     }
     crate::turn_lifecycle::stop(&tx, run, id, cause, cause, CancelReason::User)?;
+    let parked_children =
+        crate::topology::close_descendants_for_turn(&tx, run, id, cause, "parent turn cancelled")?;
     tx.commit()?;
+    for child in parked_children {
+        settle_stopped_parked(db, run, &child)?;
+    }
     Ok(CancelReceipt {
         id: id.to_owned(),
         outcome: JobPhase::Stopping,
@@ -206,6 +216,7 @@ pub fn steer(
     id: &str,
     operation: &str,
     message: &str,
+    sender: steering::Author,
 ) -> Result<CommandReply> {
     ensure!(
         identifier(operation),
@@ -265,9 +276,9 @@ pub fn steer(
     }
     let control = steering::Steering { run, turn: id, operation };
     let cursor = if target.next_step {
-        control.queue_for_step(&tx, target.reservation, &target.role, message, steering::Author::Owner)?
+        control.queue_for_step(&tx, target.reservation, &target.role, message, sender)?
     } else {
-        control.queue(&tx, target.reservation, &target.role, message, steering::Author::Owner)?
+        control.queue(&tx, target.reservation, &target.role, message, sender)?
     };
     tx.commit()?;
     Ok(SteeringReceipt {
@@ -364,6 +375,14 @@ pub(crate) struct StepTurnStarted {
 /// A turn that is no longer `Running` returns its phase and starts nothing.
 pub(crate) fn step_turn_started(db: &mut Connection, run: &str, id: &str) -> Result<StepTurnStarted> {
     let tx = db.transaction()?;
+    let started = start_step_in(&tx, run, id)?;
+    tx.commit()?;
+    Ok(started)
+}
+
+/// Keep the start fact and the documents it selects in the caller's transaction.
+/// A first claim after restart must rebuild from this exact snapshot.
+pub(crate) fn start_step_in(tx: &Transaction<'_>, run: &str, id: &str) -> Result<StepTurnStarted> {
     let (phase, reservation): (String, i64) = tx.query_row(
         "SELECT phase,seq FROM jobs WHERE run=? AND id=?",
         params![run, id],
@@ -371,16 +390,16 @@ pub(crate) fn step_turn_started(db: &mut Connection, run: &str, id: &str) -> Res
     )?;
     let phase = JobPhase::from_storage(&phase)?;
     if phase == JobPhase::Running {
-        let role = start_reserved_turn(&tx, run, id, reservation)?;
+        let role = start_reserved_turn(tx, run, id, reservation)?;
         // SYN-6422: every stepped turn (core, delegate, side) records its agent-set version.
-        crate::wakes::policy::turn_version(&tx, run, id)?;
+        crate::wakes::policy::turn_version(tx, run, id)?;
         // SYN-6435/6432: the role doc (and a side agent's playbook) this turn reads, by revision.
-        let memory_read = crate::turn_context::docs::record(&tx, run, id)?;
-        crate::profile_agents::applied::record(&tx, run, id)?; // lane:probes
+        let memory_read = crate::turn_context::docs::record(tx, run, id)?;
+        crate::profile_agents::applied::record(tx, run, id)?; // lane:probes
         if let Some(read) = memory_read {
             // SYN-6247: the session-start MEMORY.md read, with its path and memory commit.
             append_explicit(
-                &tx,
+                tx,
                 run,
                 crate::turn_context::memory_index::MEMORY_READ_KIND,
                 reservation,
@@ -395,7 +414,7 @@ pub(crate) fn step_turn_started(db: &mut Connection, run: &str, id: &str) -> Res
             )?;
         }
         append_explicit(
-            &tx,
+            tx,
             run,
             "turn.started",
             reservation,
@@ -409,7 +428,6 @@ pub(crate) fn step_turn_started(db: &mut Connection, run: &str, id: &str) -> Res
             },
         )?;
     }
-    tx.commit()?;
     Ok(StepTurnStarted { phase, reservation })
 }
 
@@ -519,6 +537,15 @@ fn summed_usage(
 pub(crate) enum FailedAttemptUsage {
     Unavailable,
     RetainedInCompletedSteps,
+}
+
+impl FailedAttemptUsage {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::RetainedInCompletedSteps => "retained_in_completed_steps",
+        }
+    }
 }
 
 /// Aggregated measured usage and reported charges from stepped-turn steps answered prior to
@@ -853,6 +880,12 @@ fn propose_selected_edit(
     let Some(SelectedEdit { name, before, generated }) = edit else {
         return Ok(TurnProposal::None);
     };
+    // A file that is not there yet has no text of its own.
+    let current = crate::extra_folder::read(tx, run, &name).map(|file| file.content).unwrap_or_default();
+    let generated = generated.and_then(|content| match crate::hidden_text::in_file(&name, &content, &current) {
+        Some(refusal) => Err(refusal.cause),
+        None => Ok(content),
+    });
     Ok(match generated {
         Ok(content) => {
             let action = if before.is_some() {
@@ -897,16 +930,43 @@ pub(crate) fn finish_steps(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     let phase = JobPhase::from_storage(&phase)?;
-    if phase != JobPhase::Running {
-        drop(tx);
-        let fault = EngineFault::new(
-            "engine",
-            Stage::Settlement,
-            FaultCode::CancelRequested,
-            "operator requested cancellation",
-            FaultIds::turn(run, id),
-        );
-        return finish(db, run, id, AdapterOutcome::failure(fault));
+    match phase {
+        JobPhase::Running => {}
+        JobPhase::Stopping => {
+            let fault = EngineFault::new(
+                "engine",
+                Stage::Settlement,
+                FaultCode::CancelRequested,
+                "operator requested cancellation",
+                FaultIds::turn(run, id),
+            );
+            let (settled, parked_children) = finish_in_tx(
+                &tx,
+                run,
+                id,
+                phase,
+                seq,
+                &provider,
+                &role,
+                AdapterOutcome::failure(fault),
+                StepUsageRead::Required,
+            )?;
+            tx.commit()?;
+            for child in parked_children {
+                settle_stopped_parked(db, run, &child)?;
+            }
+            return Ok(settled);
+        }
+        JobPhase::AwaitingApproval => {
+            anyhow::bail!("turn_parked_awaiting_approval: run={run} turn={id}");
+        }
+        JobPhase::Complete | JobPhase::Cancelled | JobPhase::Unknown | JobPhase::Refused => {
+            let lifecycle = crate::turn_lifecycle::state(&tx, run, id, seq, phase)?;
+            lifecycle.advance(&engine_core::lifecycle::TurnChange::Finish {
+                outcome: engine_core::lifecycle::TurnOutcome::Completed,
+            })?;
+            anyhow::bail!("turn_already_settled: run={run} turn={id} phase={}", phase.as_str());
+        }
     }
     let thin = stepped_turn_receipt(receipt)?;
     let lifecycle = crate::turn_lifecycle::state(&tx, run, id, seq, phase)?;
@@ -927,7 +987,7 @@ pub(crate) fn finish_steps(
     let finished = facts.finish(&lifecycle, Some(&thin), None, false, edit_ref.as_ref(), None)?;
     let terminal = finished.seq;
     let final_text = crate::advice::final_text(&uncompacted);
-    crate::topology::turn_settled(&tx, run, &role, id, terminal, crate::topology::AgentStatus::Completed, Left::answer(final_text.as_deref()))?;
+    let parked_children = crate::topology::turn_settled(&tx, run, &role, id, terminal, crate::topology::AgentStatus::Completed, Left::answer(final_text.as_deref()))?;
     crate::advice::settle(&tx, run, id, terminal, &*uncompacted)?;
     let proposal = propose_selected_edit(&tx, run, id, &role, terminal, edit)?;
     tx.execute(
@@ -950,6 +1010,9 @@ pub(crate) fn finish_steps(
         params![settled.0.get(), run, id],
     )?;
     tx.commit()?;
+    for child in parked_children {
+        settle_stopped_parked(db, run, &child)?;
+    }
     Ok(settled)
 }
 
@@ -994,7 +1057,9 @@ pub fn update(
         _ => (),
     }
     let steering = if claim {
-        if let Some(input) = crate::input_queue::claim_steer(&tx, run, id)? {
+        // A turn that reads additions at its next step takes the queue's there too.
+        let live = !crate::step_steering::admits(&tx, run, id, seq)?;
+        if live && let Some(input) = crate::input_queue::claim_steer(&tx, run, id)? {
             Some(input)
         } else {
             steering::claim(&tx, run, id)?
@@ -1214,48 +1279,73 @@ fn finish_inner(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     let phase = JobPhase::from_storage(&phase)?;
-    let lifecycle = crate::turn_lifecycle::state(&tx, run, id, seq, phase)?;
-    crate::provider_approval::close(&tx, run, id)?;
+    ensure!(
+        phase != JobPhase::AwaitingApproval,
+        "turn_parked_awaiting_approval: run={run} turn={id}"
+    );
+    let (settled, parked_children) =
+        finish_in_tx(&tx, run, id, phase, seq, &provider, &role, outcome, step_usage_read)?;
+    tx.commit()?;
+    for child in parked_children {
+        settle_stopped_parked(db, run, &child)?;
+    }
+    Ok(settled)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_in_tx(
+    tx: &Transaction<'_>,
+    run: &str,
+    id: &str,
+    phase: JobPhase,
+    seq: i64,
+    provider: &str,
+    role: &str,
+    outcome: AdapterOutcome,
+    step_usage_read: StepUsageRead,
+) -> Result<(SettledTurn, Vec<String>)> {
+    let lifecycle = crate::turn_lifecycle::state(tx, run, id, seq, phase)?;
+    crate::provider_approval::close(tx, run, id)?;
     let cancelled = phase == JobPhase::Stopping
         || matches!(&outcome,
         AdapterOutcome::Failed {fault, ..} if matches!(fault.detail.code, FaultCode::Interrupted | FaultCode::CancelRequested | FaultCode::OutputBudgetExceeded | FaultCode::Deadline | FaultCode::DaemonRestarted));
     let facts = TurnFacts {
-        tx: &tx,
+        tx,
         run,
         turn: id,
         reservation: seq,
-        provider: &provider,
-        role: &role,
+        provider,
+        role,
     };
     facts.close_open_tools(cancelled)?;
 
-    let (settled, terminal) = if phase == JobPhase::Running
+    let (settled, terminal, parked_children) = if phase == JobPhase::Running
         && let AdapterOutcome::Complete(receipt) = outcome
     {
         // Readers below see every message text, so they get the uncompacted receipt.
         let uncompacted = canonical(&receipt)?;
-        let edit = selected_edit(&tx, run, id, &uncompacted)?;
-        let edit_ref = edit_blob(&tx, run, edit.as_ref())?;
-        crate::messaging::reject_reply(&tx, run, &role, id, seq, &*uncompacted)?;
+        let edit = selected_edit(tx, run, id, &uncompacted)?;
+        let edit_ref = edit_blob(tx, run, edit.as_ref())?;
+        crate::messaging::reject_reply(tx, run, role, id, seq, &*uncompacted)?;
         let finished = facts.finish(&lifecycle, Some(&receipt), None, false, edit_ref.as_ref(), None)?;
         let terminal = finished.seq;
         let final_text = crate::advice::final_text(&uncompacted);
-        crate::topology::turn_settled(
-            &tx,
+        let parked_children = crate::topology::turn_settled(
+            tx,
             run,
-            &role,
+            role,
             id,
             terminal,
             crate::topology::AgentStatus::Completed,
             Left::answer(final_text.as_deref()),
         )?;
-        crate::advice::settle(&tx, run, id, terminal, &*uncompacted)?;
-        let proposal = propose_selected_edit(&tx, run, id, &role, terminal, edit)?;
+        crate::advice::settle(tx, run, id, terminal, &*uncompacted)?;
+        let proposal = propose_selected_edit(tx, run, id, role, terminal, edit)?;
         tx.execute(
             "UPDATE jobs SET phase=?3 WHERE run=?1 AND id=?2",
             params![run, id, JobPhase::Complete.as_str()],
         )?;
-        crate::composition::finish_job(&tx, run, id, &role, terminal, &*uncompacted, None)?;
+        crate::composition::finish_job(tx, run, id, role, terminal, &*uncompacted, None)?;
         let completed = CompletedTurn {
             receipt: finished
                 .receipt
@@ -1266,6 +1356,7 @@ fn finish_inner(
         (
             SettledTurn(canonical(&TurnResult::Completed(completed))?),
             terminal,
+            parked_children,
         )
     } else {
         let (mut fault, partial_receipt) = match outcome {
@@ -1297,10 +1388,14 @@ fn finish_inner(
             cancellation.stderr_log = fault.stderr_log;
             fault = cancellation;
         }
-        if phase != JobPhase::Stopping
+        let revoked_plugin = if phase != JobPhase::Stopping
             && fault.detail.code == FaultCode::CancelRequested
-            && let Some(package) = crate::plugin_revocation::turn_revoked(&tx, run, id)?
         {
+            crate::plugin_revocation::turn_revoked(tx, run, id)?
+        } else {
+            None
+        };
+        if let Some(package) = &revoked_plugin {
             fault.detail.cause = format!("owner revoked access of plugin {package}");
         }
         let code = fault.detail.code;
@@ -1311,7 +1406,7 @@ fn finish_inner(
             .collect();
         let uncompacted = partial_receipt.as_ref().map(canonical).transpose()?;
         if let Some(receipt) = &uncompacted {
-            crate::messaging::reject_reply(&tx, run, &role, id, seq, &**receipt)?;
+            crate::messaging::reject_reply(tx, run, role, id, seq, &**receipt)?;
         }
         let upstream_acceptance = classify_upstream_acceptance(&fault, partial_receipt.is_some());
         if upstream_acceptance == UpstreamAcceptance::Unknown {
@@ -1326,8 +1421,8 @@ fn finish_inner(
             None
         };
         let step_usage = match step_usage_read {
-            StepUsageRead::Required => completed_step_usage(&tx, run, id, observed_failed_response)?,
-            StepUsageRead::UnavailableIfUnreadable => match completed_step_usage(&tx, run, id, observed_failed_response) {
+            StepUsageRead::Required => completed_step_usage(tx, run, id, observed_failed_response)?,
+            StepUsageRead::UnavailableIfUnreadable => match completed_step_usage(tx, run, id, observed_failed_response) {
                 Ok(usage) => usage,
                 Err(_) => None,
             },
@@ -1365,12 +1460,12 @@ fn finish_inner(
         } else {
             crate::topology::AgentStatus::Errored
         };
-        let left = Left::Unfinished { said: &partial_text, fault: Some(code) };
-        crate::topology::turn_settled(&tx, run, &role, id, terminal, node_outcome, left)?;
-        crate::advice::fail(&tx, run, id, terminal, &fault)?;
+        let left = Left::Unfinished { said: &partial_text, fault: Some(&fault) };
+        let parked_children = crate::topology::turn_settled(tx, run, role, id, terminal, node_outcome, left)?;
+        crate::advice::fail(tx, run, id, terminal, &fault)?;
         if code.pauses_provider() {
             let pause = append_explicit(
-                &tx,
+                tx,
                 run,
                 PROVIDER_PAUSED,
                 terminal,
@@ -1378,7 +1473,7 @@ fn finish_inner(
                 FactMetadata {
                     actor: ActorRef::Engine,
                     cause: CauseRef::Turn(id),
-                    subject: SubjectId::Provider(&provider),
+                    subject: SubjectId::Provider(provider),
                     turn: Some(id),
                     kind_version: 1,
                 },
@@ -1387,16 +1482,19 @@ fn finish_inner(
                 "INSERT OR REPLACE INTO provider_pauses VALUES(?,?,?)",
                 params![run, provider, pause],
             )?;
-            crate::input_queue::pause::wait_out(&tx, run, id)?;
+            crate::input_queue::pause::wait_out(tx, run, id)?;
         }
         tx.execute(
             "UPDATE jobs SET phase=? WHERE run=? AND id=?",
             params![job_phase.as_str(), run, id],
         )?;
+        // Deny any still-open step approval cards (`proposed`, `approved`, `claimed`) owned
+        // by this turn so cancelled or failed stepped turns never leave live approval cards.
+        deny_open_step_approvals(tx, run, id, terminal, id, revoked_plugin.as_deref())?;
         let read = FailedTurn {
             id,
-            role: &role,
-            provider: &provider,
+            role,
+            provider,
             outcome,
             upstream_acceptance,
             reason: code,
@@ -1407,10 +1505,10 @@ fn finish_inner(
             completed_step_usage: step_usage.as_ref(),
         };
         crate::composition::finish_job(
-            &tx,
+            tx,
             run,
             id,
-            &role,
+            role,
             terminal,
             &*canonical(&read)?,
             Some(&fault),
@@ -1434,6 +1532,7 @@ fn finish_inner(
         (
             SettledTurn(canonical(&TurnResult::Failed(failed))?),
             terminal,
+            parked_children,
         )
     };
     let end = if phase == JobPhase::Stopping {
@@ -1441,14 +1540,54 @@ fn finish_inner(
     } else {
         TurnEnd::Settled
     };
-    crate::input_queue::turn_finished(&tx, run, id, end)?;
-    steering::finish(&tx, run, id, terminal, end)?;
+    crate::input_queue::turn_finished(tx, run, id, end)?;
+    steering::finish(tx, run, id, terminal, end)?;
     tx.execute(
         "UPDATE turns SET result=? WHERE run=? AND id=?",
         params![settled.0.get(), run, id],
     )?;
-    tx.commit()?;
-    Ok(settled)
+    Ok((settled, parked_children))
+}
+
+/// Deny every still-open approval card (`proposed`, `approved`, `claimed`) owned by
+/// `turn` inside `tx`. Sibling effects already `dispatching`/`in_doubt`/settled are left alone.
+fn deny_open_step_approvals(
+    tx: &Transaction<'_>,
+    run: &str,
+    turn: &str,
+    cause: i64,
+    operation: &str,
+    revoked_plugin: Option<&str>,
+) -> Result<()> {
+    let effects = tx
+        .prepare(
+            "SELECT c.effect_id FROM turn_step_calls c JOIN effects e ON e.run=c.run AND e.id=c.effect_id
+             WHERE c.run=?1 AND c.turn=?2 AND c.state=?3 AND c.effect_id IS NOT NULL
+               AND e.phase IN (?4,?5,?6) ORDER BY c.step,c.ordinal",
+        )?
+        .query_map(
+            params![
+                run,
+                turn,
+                crate::turn_steps::CallState::AwaitingApproval.as_str(),
+                engine_core::lifecycle::EffectPhase::Proposed.as_str(),
+                engine_core::lifecycle::EffectPhase::Approved.as_str(),
+                engine_core::lifecycle::EffectPhase::Claimed.as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for effect in effects {
+        match revoked_plugin {
+            Some(package) => crate::effect_delivery::deny_for_plugin_revoke(
+                tx, run, &effect, cause, operation, package,
+            )?,
+            None => crate::effect_delivery::deny_for_run_cancel(
+                tx, run, &effect, cause, operation,
+            )?,
+        }
+    }
+    Ok(())
 }
 
 /// Stop a parked step turn inside `tx` and deny each of its still-pending
@@ -1465,26 +1604,7 @@ pub(crate) fn stop_parked(
 ) -> Result<()> {
     crate::turn_lifecycle::stop(tx, run, turn, reservation, cause, reason)?;
     let cancellation: i64 = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [run], |row| row.get(0))?;
-    let effects = tx
-        .prepare(
-            "SELECT c.effect_id FROM turn_step_calls c JOIN effects e ON e.run=c.run AND e.id=c.effect_id
-             WHERE c.run=?1 AND c.turn=?2 AND e.phase IN (?3,?4,?5) ORDER BY c.step,c.ordinal",
-        )?
-        .query_map(
-            params![
-                run,
-                turn,
-                engine_core::lifecycle::EffectPhase::Proposed.as_str(),
-                engine_core::lifecycle::EffectPhase::Approved.as_str(),
-                engine_core::lifecycle::EffectPhase::Claimed.as_str()
-            ],
-            |row| row.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for effect in effects {
-        crate::effect_delivery::deny_for_run_cancel(tx, run, &effect, cancellation, operation)?;
-    }
-    Ok(())
+    deny_open_step_approvals(tx, run, turn, cancellation, operation, None)
 }
 
 /// Settle a parked step turn whose stop just committed (a turn, node or run
@@ -1593,15 +1713,10 @@ fn step_history(db: &Connection, run: &str, id: &str) -> Result<StepHistory> {
     })
 }
 
-/// Whether `id` has journaled its stepped `turn.started`. A turn resumed after a
-/// restart that killed it before its first step has not, so the resume starts it.
-pub(crate) fn started_stepped(db: &Connection, run: &str, id: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE run=?1 AND kind='turn.started'
-                       AND json_extract(payload,'$.id')=?2 AND json_extract(payload,'$.stepped')=1)",
-        params![run, id],
-        |row| row.get(0),
-    )?)
+/// A saved step also proves the turn started. Attaching new documents to
+/// a journal with steps but no start marker would change its request prefix.
+pub(crate) fn needs_step_start(db: &Connection, run: &str, id: &str) -> Result<bool> {
+    Ok(step_history(db, run, id)? == StepHistory::NeverStarted)
 }
 
 /// Settle every turn a restart interrupted, except running Inkling turns that
@@ -1609,7 +1724,8 @@ pub(crate) fn started_stepped(db: &Connection, run: &str, id: &str) -> Result<bo
 /// step was saved) and whose input rebuilds: those are parked (`awaiting_approval`, compare-and-set on `running`)
 /// so [`sweep_settled_parked_turns`] wakes them and `step_settle::resume_step_turn`
 /// re-sends an unanswered step under its journaled idempotency key and settles
-/// answered calls without re-requesting them. A step turn already parked on
+/// answered calls without re-requesting them. A connected tool that was at its host is settled as in
+/// doubt first (`mcp_bridge::lost`), so the resume does not run it twice. A step turn already parked on
 /// approval is not interrupted: it stays parked for its wake.
 pub fn recover(db: &mut Connection) -> Result<()> {
     let jobs = db
@@ -1629,10 +1745,13 @@ pub fn recover(db: &mut Connection) -> Result<()> {
 fn settle_interrupted(db: &mut Connection, run: &str, id: &str, phase: &str, provider: &str) -> Result<()> {
     let (code, cause, step_usage_read) = match classify_interrupted(db, run, id, phase, provider) {
         Interrupted::Resume => {
-            db.execute(
+            let tx = db.transaction()?;
+            crate::mcp_bridge::lost::settle_interrupted(&tx, run, id)?;
+            tx.execute(
                 "UPDATE jobs SET phase=?3 WHERE run=?1 AND id=?2 AND phase=?4",
                 params![run, id, JobPhase::AwaitingApproval.as_str(), JobPhase::Running.as_str()],
             )?;
+            tx.commit()?;
             return Ok(());
         }
         Interrupted::Cancel => (
@@ -2032,6 +2151,7 @@ mod stepped_usage_tests {
                  VALUES(?1,?2,1,'dig-1','key-1',?3,12)",
                 params![run, turn, crate::turn_steps::StepState::Requested.as_str()],
             )?;
+            db.execute("INSERT INTO step_sends VALUES(?1,'key-1',3,0)", [&run])?;
             let mut fault = EngineFault::new(
                 "inkling-2-mini",
                 Stage::Provider,
@@ -2041,6 +2161,11 @@ mod stepped_usage_tests {
             );
             fault.detail.upstream_status = Some(502);
             finish(&mut db, &run, &turn, AdapterOutcome::failure(fault))?;
+            let repeated: Option<i64> = db.query_row(
+                "SELECT json_extract(payload,'$.repeated_calls') FROM events WHERE run=?1 AND kind='turn.finished'",
+                [&run], |row| row.get(0),
+            )?;
+            assert_eq!(repeated, Some(2), "{name}");
             let (result, finished) = read_settled(&db, &run, &turn)?;
             for summary in [
                 result.completed_step_usage.as_ref().context("missing result completed_step_usage")?,
@@ -2063,6 +2188,134 @@ mod stepped_usage_tests {
             drop(db);
             std::fs::remove_dir_all(dir)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_stepped_turn_denies_open_approvals_and_leaves_dispatching_alone() -> Result<()> {
+        let run = "r-fail-deny";
+        let turn = "t-fail-deny";
+        let (mut db, dir) = open_turn_fixture(run, turn)?;
+        db.execute("INSERT OR IGNORE INTO run_state(run,phase) VALUES(?1,'active')", [run])?;
+        {
+            let tx = db.transaction()?;
+            for (effect, name) in [("eff-open", "notes/open.txt"), ("eff-disp", "notes/disp.txt")] {
+                crate::effect_delivery::propose(
+                    &tx,
+                    run,
+                    crate::journal::ProposalInput {
+                        cause: 2,
+                        origin: crate::effect_delivery::ProposalOrigin::Turn { id: turn, actor: "core" },
+                        action: crate::files::Action::Create,
+                        before: None,
+                        effect: effect.to_owned(),
+                        name: name.to_owned(),
+                        content: "hello".to_owned(),
+                    },
+                )?;
+            }
+            tx.execute(
+                "UPDATE effects SET phase=?1 WHERE run=?2 AND id='eff-disp'",
+                params![engine_core::lifecycle::EffectPhase::Dispatching.as_str(), run],
+            )?;
+            tx.execute(
+                "INSERT INTO turn_steps(run,turn,step,request_digest,idempotency_key,state,requested_seq,answered_seq,receipt,messages)
+                 VALUES(?1,?2,0,'dig','key-0',?3,2,3,NULL,'[]')",
+                params![run, turn, crate::turn_steps::StepState::Answered.as_str()],
+            )?;
+            for (ordinal, call_id, effect) in [(0, "c-open", "eff-open"), (1, "c-disp", "eff-disp")] {
+                tx.execute(
+                    "INSERT INTO turn_step_calls(run,turn,step,ordinal,call_id,name,arguments,state,effect_id,output)
+                     VALUES(?1,?2,0,?3,?4,'create_file','{}',?5,?6,NULL)",
+                    params![run, turn, ordinal, call_id, crate::turn_steps::CallState::AwaitingApproval.as_str(), effect],
+                )?;
+            }
+            tx.commit()?;
+        }
+        let fault = EngineFault::new(
+            "inkling-2-mini",
+            Stage::Provider,
+            FaultCode::HttpConnectionFailed,
+            "step_fault: upstream_timeout",
+            FaultIds::turn(run, turn),
+        );
+        finish(&mut db, run, turn, AdapterOutcome::failure(fault))?;
+        let phase_of = |effect: &str| -> Result<String> {
+            Ok(db.query_row("SELECT phase FROM effects WHERE run=?1 AND id=?2", params![run, effect], |r| r.get(0))?)
+        };
+        assert_eq!(phase_of("eff-open")?, engine_core::lifecycle::EffectPhase::Denied.as_str());
+        assert_eq!(phase_of("eff-disp")?, engine_core::lifecycle::EffectPhase::Dispatching.as_str());
+        let open_state: String = db.query_row(
+            "SELECT state FROM turn_step_calls WHERE run=?1 AND turn=?2 AND effect_id='eff-open'",
+            params![run, turn],
+            |r| r.get(0),
+        )?;
+        assert_eq!(open_state, crate::turn_steps::CallState::Settled.as_str());
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_settlement_rejects_awaiting_approval_and_finish_steps_handles_stopping() -> Result<()> {
+        let run = "r-temper-004";
+        let turn = "t-parked";
+        let (mut db, dir) = open_turn_fixture(run, turn)?;
+        db.execute(
+            "UPDATE jobs SET phase=?1 WHERE run=?2 AND id=?3",
+            params![JobPhase::AwaitingApproval.as_str(), run, turn],
+        )?;
+        let step: StepReceipt = serde_json::from_str(&wire(0, "", "done"))?;
+        let steps_receipt = crate::step_receipt::StepsTurnReceipt {
+            provider: crate::roles::DispatchProvider::Inkling,
+            thread: None,
+            steps: vec![step],
+            messages: vec![],
+        };
+        let fault = EngineFault::new(
+            "engine",
+            Stage::Settlement,
+            FaultCode::AdapterTransport,
+            "unexpected direct settlement",
+            FaultIds::turn(run, turn),
+        );
+        let finish_err = finish(&mut db, run, turn, AdapterOutcome::failure(fault))
+            .err()
+            .context("finish must reject AwaitingApproval")?;
+        assert!(format!("{finish_err:#}").contains("turn_parked_awaiting_approval"), "{finish_err:#}");
+
+        let steps_err = finish_steps(&mut db, run, turn, &steps_receipt)
+            .err()
+            .context("finish_steps must reject AwaitingApproval")?;
+        assert!(format!("{steps_err:#}").contains("turn_parked_awaiting_approval"), "{steps_err:#}");
+
+        let (stored_phase, stored_result): (String, Option<String>) = db.query_row(
+            "SELECT j.phase, t.result FROM jobs j JOIN turns t USING(run,id) WHERE j.run=?1 AND j.id=?2",
+            params![run, turn],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(stored_phase, JobPhase::AwaitingApproval.as_str());
+        assert!(stored_result.is_none());
+
+        // Transitioning via `turn_lifecycle::stop` -> `Stopping` lets `finish_steps` settle cleanly as Cancelled.
+        {
+            let tx = db.transaction()?;
+            crate::turn_lifecycle::stop(&tx, run, turn, 2, 2, CancelReason::User)?;
+            tx.commit()?;
+        }
+        finish_steps(&mut db, run, turn, &steps_receipt)?;
+        let (final_phase,): (String,) = db.query_row(
+            "SELECT phase FROM jobs WHERE run=?1 AND id=?2",
+            params![run, turn],
+            |row| Ok((row.get(0)?,)),
+        )?;
+        assert_eq!(final_phase, JobPhase::Cancelled.as_str());
+        let (result, finished) = read_settled(&db, run, turn)?;
+        assert_eq!(result.outcome, FailedTurnOutcome::Cancelled);
+        assert_eq!(finished.outcome.kind, "cancelled");
+
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

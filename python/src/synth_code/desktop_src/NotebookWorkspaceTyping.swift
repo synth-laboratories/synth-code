@@ -27,17 +27,6 @@ enum NotebookOutlineStep: String {
   case join
 }
 
-/// What a person did while the store still answered. It happens afterwards, in the same order.
-enum NotebookHeldInput {
-  case key(NSEvent)
-  case command(NSEvent)
-  /// A key that changes the outline while a save after a pause runs.
-  case step(Selector)
-  case block(id: String, caret: NotebookCaretPlacement)
-  /// The person went on to the day, or to a new page.
-  case today, newPage
-}
-
 @MainActor
 extension NotebookWorkspace {
   // MARK: Caret
@@ -214,21 +203,75 @@ extension NotebookWorkspace {
 
   // MARK: Input while the store answers
 
+  func followInput() {
+    editor.onHeldKey = { [weak self] event in self?.takesKey(event) ?? false }
+    editor.onHeldText = { [weak self] text in self?.hold(text) }
+    editor.onPress = { [weak self] in self?.settleStray() }
+    // The input method may begin the next word at once, so what waits looks again after this event.
+    editor.onWordEnd = { [weak self] in
+      DispatchQueue.main.async {
+        self?.refreshControls()
+        self?.wordEnded()
+      }
+    }
+  }
+
   /// True when INPUT waits for the answer.
   func hold(_ input: NotebookHeldInput) -> Bool {
-    guard busy else { return false }
-    held.append(input)
+    guard busy || saving.strays else { return false }
+    enqueue(input)
+    return true
+  }
+
+  /// A step that waits once more, because it was made and a save still ran, stays before what came after it.
+  private func enqueue(_ input: NotebookHeldInput) {
+    if let place = saving.replaying {
+      held.insert(input, at: place)
+      saving.replaying = place + 1
+    } else {
+      held.append(input)
+    }
     keepWaiting()
+  }
+
+  /// Text that came while the line was locked. Where no answer unlocks it, it is put aside.
+  func hold(_ text: NotebookHeldText) {
+    let isEmpty = text.words.text.isEmpty
+    // The input method says the word anew with each key, and at last the finished one. It stays where it was begun.
+    if saving.replaying == nil, text.isSaid, let place = held.lastIndex(where: { if case .text(.word) = $0 { true } else { false } }) {
+      if isEmpty { held.remove(at: place) } else { held[place] = .text(text) }
+      return keepWaiting()
+    }
+    guard !isEmpty, !hold(.text(text)) else { return }
+    keepAside(text.words.text)
+  }
+
+  /// True when STEP waits for the store, also for a save beside the writing.
+  func holdAsked(_ step: NotebookHeldInput) -> Bool {
+    if saving.token != nil { busy = true }
+    guard hold(step) else { return false }
+    refreshControls()
     return true
   }
 
   func holdCommand(_ event: NSEvent) -> Bool {
     let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
     let holder = window?.firstResponder
-    guard busy, holder === editor || holder === table && matches == nil, flags == [.command] || flags == [.command, .shift],
+    if saving.strays, !busy, event.charactersIgnoringModifiers?.lowercased() != "v" { settleStray() }
+    guard busy || saving.strays, holder === editor || holder === table && matches == nil, flags == [.command] || flags == [.command, .shift],
       let key = event.charactersIgnoringModifiers?.lowercased(), ["s", "z", "x", "c", "v", "a", "n"].contains(key)
     else { return false }
-    return hold(.command(event))
+    switch key {
+    case "v":
+      let paste = NotebookHeldPaste(editor.pasteboardProvider())
+      return hold(flags.contains(.shift) ? .outline(paste) : .text(.pasted(paste)))
+    case "n" where flags == [.command]: return hold(.newPage)
+    case "z":
+      // While the page is read, and only text was typed since, the step is one of the typing.
+      let isTyping = saving.rereads && held.allSatisfy(\.isTyping) && (editor.typing.waits || !held.isEmpty)
+      return hold(.command(event, load: isTyping ? editor.load : nil))
+    default: return hold(.command(event, load: nil))
+    }
   }
 
   /// A step in the outline waits for a save that runs, because the open block may get its identity from it.
@@ -240,9 +283,11 @@ extension NotebookWorkspace {
       #selector(NSResponder.insertBacktab(_:)),
     ]
     let atStart = editor.selectedRange() == NSRange(location: 0, length: 0)
-    guard steps.contains(selector) || Self.lineSteps.contains(selector) || atStart && joins.contains(selector) else { return false }
+    guard steps.contains(selector) || Self.lineSteps.contains(selector) || NotebookLineView(selector) != nil
+      || atStart && joins.contains(selector)
+    else { return false }
     busy = true
-    held.append(.step(selector))
+    enqueue(.step(selector))
     refreshControls()
     return true
   }

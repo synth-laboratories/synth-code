@@ -1,0 +1,82 @@
+# Curated catalog entry: Hillclimb Autoresearch Optimization MCP (ADR-001 §8.2).
+# Local loopback Streamable HTTP server with MCP Tasks, MRTR, and SEP-3415 events.
+id = "hillclimb"
+title = "Hillclimb"
+url = "http://127.0.0.1:4174/mcp"
+transport = "streamable_http"
+auth = "bearer_env"
+auth_token_env = "HILLCLIMB_MCP_TOKEN"
+scopes = ""
+instructions = "server"
+always_show = ["run_get", "run_result", "compare_runs", "estimate_cost"]
+
+[policy]
+# Newly discovered tools require approval until independently vetted for reads.
+read_prefixes = [
+    "run_get",
+    "run_result",
+    "compare_",
+    "estimate_"
+]
+read_names = [
+    "compare_runs",
+    "estimate_cost",
+    "run_get",
+    "run_result"
+]
+write_prefixes = [
+    "hillclimb_feed_dispatch",
+    "hillclimb_feed_reply",
+    "hillclimb_project_archive",
+    "hillclimb_project_new",
+    "hillclimb_wiki_import",
+    "hillclimb_wiki_maintain",
+    "hillclimb_wiki_put",
+    "inject_",
+    "run_cancel",
+    "run_control",
+    "run_fork",
+    "run_launch",
+    "run_messages",
+    "session_submit_",
+    "steer_",
+    "update_"
+]
+write_names = [
+    "harbor_list",
+    "hillclimb_dashboard",
+    "hillclimb_feed",
+    "hillclimb_feed_dispatch",
+    "hillclimb_feed_reply",
+    "hillclimb_project_archive",
+    "hillclimb_project_list",
+    "hillclimb_project_new",
+    "hillclimb_project_show",
+    "hillclimb_wiki_import",
+    "hillclimb_wiki_maintain",
+    "hillclimb_wiki_put",
+    "hillclimb_wiki_search",
+    "hillclimb_wiki_show",
+    "inject_candidate",
+    "read_research_log",
+    "report_feedback",
+    "run_cancel",
+    "run_capabilities",
+    "run_control",
+    "run_events",
+    "run_failures",
+    "run_fork",
+    "run_launch",
+    "run_list",
+    "run_messages",
+    "run_output_read",
+    "run_wait",
+    "session_list",
+    "session_read_transcript",
+    "session_submit_prompt",
+    "steer_proposer",
+    "ui_hillclimb_checkpoint_tree_query",
+    "ui_hillclimb_compare_runs_query",
+    "ui_hillclimb_pareto_query",
+    "update_limits"
+]

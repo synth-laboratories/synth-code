@@ -32,6 +32,7 @@ from .side_agents_mcp import (
     bind_review_run,
     enqueue_verifier_result,
     require_active_binding,
+    require_review_budget,
     review_result_for,
 )
 
@@ -423,14 +424,13 @@ def _changed_standards(
     }
     if not cited:
         return []
-    from synth_code_plugins.tanha.tools import call_retrieve
-
-    from .memory.journal import ReadLog
+    from .memory import open_store
+    from .memory.journal import MemoryRead
     from .memory.paths import memory_home
 
-    log = ReadLog()
-    call_retrieve(memory_home(workspace), log, {"family": "standard"})
-    current = {f"tanha/{row.id}": (row.scope, row.sha256) for row in log.drain()}
+    # Only compared, never shown, so every entry counts, also one that this session's models may not get.
+    standards = open_store(memory_home(workspace), "tanha", owner="reader", folder="standards").list()
+    current = {f"tanha/{row.id}": (row.scope, row.sha256) for row in map(MemoryRead.of, standards)}
     # The memory Git commit also changes for unrelated entries. The entry bytes
     # and winning scope identify whether the cited standard itself changed.
     return sorted(
@@ -474,7 +474,7 @@ def verify_draft(
 
 def verify_bound_draft(client: Client, workspace: Path, data: object) -> dict:
     """Admit a revision-bound review on the active standalone Advisor run."""
-    require_active_binding(client)
+    require_review_budget(require_active_binding(client))
     try:
         request = Request.model_validate(data)
         payload = request.model_dump_json(exclude_none=True)
@@ -497,7 +497,7 @@ def verify_bound_draft(client: Client, workspace: Path, data: object) -> dict:
         ) from error
 
     identity = f"verify-{request.request_id.hex}"
-    require_active_binding(client)
+    require_review_budget(require_active_binding(client))
     _enroll_delivery(client, identity)
     try:
         admitted = _submit_verification(client, identity, content)

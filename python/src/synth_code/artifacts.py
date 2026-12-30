@@ -27,10 +27,13 @@ from .hosted_client import customer
 from .limits import LIMITS
 from .report import report
 from .research_events import research_event
+from .share_check import Audience, Consent, Piece, ShareCode, ShareKind, ShareRefused, Sharing
+from .share_check import require as require_share
 
 _PAIR_IDENTITY = ("metric", "split", "baseline_hash", "candidate_hash")
 _PAIR_FIELDS = (*_PAIR_IDENTITY, "seed", "baseline", "candidate", "disposition")
 _PANEL_FIELDS = ("choice", "delta", "grade", "visual")
+_BRIEF = "Glyph InsightBrief"
 _COMPARISON_MAX = LIMITS.artifact_comparison_events_max
 STALE_REVISION_HINT = "Publish the selected revision as a new artifact before sharing"
 
@@ -135,11 +138,11 @@ def panel_view(client, cursor, html=False):
     return "\n".join(lines)
 
 
-def publish(client, notebook, cursor):
-    return publish_content(client, notebook, cursor, public_panel(client, cursor), "Paired research evidence")
+def publish(client, notebook, cursor, consent: Consent):
+    return publish_content(client, notebook, cursor, public_panel(client, cursor), "Paired research evidence", consent)
 
 
-def publish_brief(client, notebook, cursor):
+def publish_brief(client, notebook, cursor, consent: Consent):
     """Publish the exact retained brief selected by an owner-only native receipt."""
     from synth_ai.auth import status
 
@@ -172,6 +175,8 @@ def publish_brief(client, notebook, cursor):
         raise ArtifactRefused(
             ArtifactRefusalCode.HOSTED_SIGN_IN_REQUIRED, "authorize_brief", "signed_in_customer_required"
         )
+    content = brief.canonical_bytes.decode("utf-8")
+    _agree(client, consent, notebook, cursor, content, _BRIEF, None, "markdown", ShareKind.PUBLISH)
     approval = json.dumps(
         {
             "action": "publish_insight_brief",
@@ -194,17 +199,38 @@ def publish_brief(client, notebook, cursor):
         or approved["payload"].get("payload", {}).get("summary") != approval
     ):
         raise ArtifactRefused(ArtifactRefusalCode.BRIEF_CUSTODY_INVALID, "authorize_brief", "owner_approval_mismatch")
-    return publish_content(
-        client, notebook, approved["seq"], brief.canonical_bytes.decode("utf-8"),
-        "Glyph InsightBrief", kind="markdown",
-    ) | {"brief_id": brief.brief_id, "brief_proof_sha256": stored.proof_sha256}
+    return _publish(client, notebook, approved["seq"], content, _BRIEF, None, "markdown") | {"brief_id": brief.brief_id, "brief_proof_sha256": stored.proof_sha256}
 
 
-def publish_content(client, notebook, cursor, content: str, description: str, *, kind="html", title=None):
-    """Publish ``content`` as one immutable hosted revision and journal it (cause = cursor).
+def publish_content(client, notebook, cursor, content: str, description: str, consent: Consent, *, kind="html", title=None,
+                    shared_as: ShareKind = ShareKind.PUBLISH):
+    """Publish ``content`` as one immutable hosted revision and journal it (cause = cursor), once the person agreed to it.
 
     The journal record links the newest earlier publication of ``notebook`` as its parent.
     """
+    _agree(client, consent, notebook, cursor, content, description, title, kind, shared_as)
+    return _publish(client, notebook, cursor, content, description, title, kind)
+
+
+def _heading(client, cursor, title):
+    return title or f"Run {client.run} · {cursor}"
+
+
+def _agree(client, consent: Consent, notebook, cursor, content: str, description: str, title, kind, shared_as: ShareKind) -> None:
+    """Return when the person agreed to send exactly this. The service gives a page to whoever holds a key of the
+    organization, so that is who can see it before it is shared too."""
+    _owner(client)
+    details = "\n".join((f"Notebook: {notebook}", f"Title: {_heading(client, cursor, title)}", f"Description: {description}"))
+    require_share(Sharing(shared_as, consent.project, Audience.ORGANIZATION, notebook,
+                          (Piece("details", details.encode()), Piece(f"page.{kind}", content.encode()))), consent.answer)
+
+
+def _owner(client) -> None:
+    if client.viewer is not None:
+        raise ShareRefused(ShareCode.NEEDS_PERSON, "share_approval", "only the owner's own window can share")
+
+
+def _publish(client, notebook, cursor, content: str, description: str, title, kind):
     digest = hashlib.sha256(content.encode()).hexdigest()
     key = str(
         uuid.uuid5(
@@ -229,7 +255,7 @@ def publish_content(client, notebook, cursor, content: str, description: str, *,
             parent = publication_at(client, lineage.parent_seq)
         artifact = sdk.artifacts.create_artifact(
             notebook,
-            title or f"Run {client.run} · {cursor}",
+            _heading(client, cursor, title),
             kind,
             content,
             description,
@@ -345,8 +371,8 @@ def set_archived(client, seq: int, *, archived: bool) -> dict:
     return updated.model_dump(mode="json")
 
 
-def share(client, seq, *, revoke=False):
-    """Grant or revoke the org share of one publication and journal the change.
+def share(client, seq, consent: Consent | None = None, *, revoke=False):
+    """Grant or revoke the org share of one publication and journal the change. A grant needs the person's consent.
 
     The journaled ``artifacts.share``/``artifacts.revoke`` fact (cause = the publication) is
     what a restarted daemon reads back through ``share_status``.
@@ -378,6 +404,12 @@ def share(client, seq, *, revoke=False):
                 return {"scope": "org", "revoked": True, "url": None}
             kind, revoked = REVOKE_KIND, True
         else:
+            _owner(client)
+            if consent is None:
+                raise ShareRefused(ShareCode.NEEDS_PERSON, "share_approval", "only a person can share")
+            body = verify(sdk, record)
+            require_share(Sharing(ShareKind.SHARE, consent.project, Audience.ORGANIZATION, record.notebook,
+                                  (Piece("page", body),)), consent.answer)
             grant = _verified_share(sdk, artifact, selected, record)
             fact = ShareFact(seq, grant.share_id, str(grant.scope), grant.url)
             kind, revoked = SHARE_KIND, grant.revoked

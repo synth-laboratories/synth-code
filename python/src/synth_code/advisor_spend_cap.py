@@ -55,7 +55,7 @@ LEDGER_SCHEMA = "synth.advisor-spend-cap.v1"
 _micro_usd_scale = 1_000_000
 _micro_usd_exponent_shift = 6
 _max_decimal_exponent = 100
-_file_bytes_max = LIMITS.runtime_registry_credential_bytes_max
+_file_bytes_max = max(LIMITS.runtime_registry_credential_bytes_max, 2 * 1024 * 1024)
 
 
 class FundingBasis(StrEnum):

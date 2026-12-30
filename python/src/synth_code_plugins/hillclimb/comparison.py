@@ -121,14 +121,15 @@ def from_held_out(result: dict, comparison: Pair) -> dict:
 
 def approved_launch(client, effect: str, pair: Pair) -> dict:
     """Verify native proposal, owner digest, dispatch operation and retained producer."""
-    from synth_code.research_actions import _retained, verify_dispatch
+    from synth_code.research_actions import verify_dispatch
+    from synth_code.research_receipt import operation_root
 
     intent, operation = verify_dispatch(client, effect, None)
     args = intent["arguments"]
     if ((intent["pack"], intent["verb"], intent["approval"]) != ("hillclimb", "launch", "paid_spend")
             or args.get("algorithm") != "gepa" or args.get("request_sha256") != pair.request_sha256):
         raise ValueError("launch_unverified")
-    root = _retained(client.state, operation)
+    root = operation_root(client.state, operation)
     if root.is_symlink() or root.parent.is_symlink():
         raise ValueError("launch_receipt_changed")
     raw = read(root / "result.json")

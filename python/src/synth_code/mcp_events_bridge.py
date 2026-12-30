@@ -31,7 +31,7 @@ import re
 import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -39,6 +39,7 @@ from typing import Any, Final, Literal
 import anyio
 import httpx
 
+from .cli_refusal import print_error
 from .host_milestones import (
     BindingStatus,
     HostMilestoneError,
@@ -66,6 +67,7 @@ from .mcp_host.sep3415 import (
     DEFAULT_HEARTBEAT_MS,
     ERR_FORBIDDEN,
     ERR_NOT_FOUND,
+    MAX_SEEN_EVENT_IDS,
     POLL_FLOOR_MS,
     EventTypeDescriptor,
     Sep3415Client,
@@ -458,6 +460,7 @@ class MilestoneRoutePolicy:
     permitted_roots: tuple[str, ...] = ()
     spend_cap_usd_cents: int | None = None
     ack_rejected: bool = True
+    subscription_id: str | None = None
 
     def __post_init__(self) -> None:
         if not _valid_server_name(self.server):
@@ -465,6 +468,14 @@ class MilestoneRoutePolicy:
         if not isinstance(self.binding_id, str) or not self.binding_id.strip():
             raise McpEventBridgeError("binding_id must be a non-empty string", code="invalid_route_policy")
         object.__setattr__(self, "binding_id", self.binding_id.strip())
+
+        if self.subscription_id is not None and (
+            not isinstance(self.subscription_id, str)
+            or not self.subscription_id.strip()
+            or len(self.subscription_id) > 256
+            or self.expected_generation is None
+        ):
+            raise McpEventBridgeError("scoped route requires subscription and generation", code="invalid_route_policy")
 
         normalized_map: dict[str, MilestoneKind] = {}
         for ev_name, raw_kind in self.event_kind_map.items():
@@ -519,6 +530,8 @@ class MilestoneRoutePolicy:
         object.__setattr__(self, "permitted_roots", tuple(str(r) for r in self.permitted_roots))
 
     def matches_event(self, event: McpEvent) -> bool:
+        if self.subscription_id is not None and event.subscription_id != self.subscription_id:
+            return False
         return any(flt.matches(event) for flt in self.selectors)
 
     def resolve_milestone_kind(self, event: McpEvent) -> MilestoneKind | None:
@@ -630,23 +643,27 @@ class McpMilestoneBridge:
     ) -> None:
         self.home = home
         self.milestone_store = milestone_store
-        self._routes: dict[str, MilestoneRoutePolicy] = {}
+        self._routes: dict[str, dict[str, MilestoneRoutePolicy]] = {}
         for route in routes:
-            if route.server in self._routes:
+            by_subscription = self._routes.setdefault(route.server, {})
+            handle = route.subscription_id or ""
+            # A legacy server-wide route must never catch an unenrolled session on a scoped server.
+            if handle in by_subscription or "" in by_subscription or (not handle and by_subscription):
                 raise McpEventBridgeError(
                     f"duplicate milestone route for server {route.server!r}",
                     code="duplicate_route_policy",
                 )
-            self._routes[route.server] = route
+            by_subscription[handle] = route
         self._on_gap_resync = on_gap_resync
         self._on_list_changed = on_list_changed
         self._on_terminated = on_terminated
 
-    def policy_for(self, server_id: str) -> MilestoneRoutePolicy | None:
-        return self._routes.get(server_id)
+    def policy_for(self, server_id: str, subscription_id: str | None = None) -> MilestoneRoutePolicy | None:
+        routes = self._routes.get(server_id, {})
+        return routes.get(subscription_id or "") or routes.get("")
 
     def routes(self) -> tuple[MilestoneRoutePolicy, ...]:
-        return tuple(self._routes[key] for key in sorted(self._routes))
+        return tuple(route for _, routes in sorted(self._routes.items()) for _, route in sorted(routes.items()))
 
     def _validate_active_binding(
         self,
@@ -796,7 +813,7 @@ class McpMilestoneBridge:
         ):
             return BridgeEventResult(event=event, status="lifecycle", reason_code=event.kind)
 
-        route = self._routes.get(event.server)
+        route = self.policy_for(event.server, event.subscription_id)
         if route is None or not route.matches_event(event):
             return BridgeEventResult(
                 event=event,
@@ -862,6 +879,13 @@ class McpMilestoneBridge:
         if rec is None:
             raise McpEventBridgeError(f"unknown subscription {subscription_id!r}", code="subscription_not_found")
 
+        for event in events:
+            if event.server != rec.server or event.subscription_id not in (None, subscription_id):
+                raise McpEventBridgeError("event outside staged subscription", code="subscription_mismatch")
+        events = [
+            replace(ev, subscription_id=subscription_id) if ev.subscription_id is None else ev
+            for ev in events
+        ]
         batch = BridgeBatchOutcome(
             subscription=rec,
             events=list(events),
@@ -917,7 +941,7 @@ class McpMilestoneBridge:
                 should_ack = True
             elif res.status == "rejected":
                 batch.rejected_count += 1
-                route = self._routes.get(ev.server)
+                route = self.policy_for(ev.server, ev.subscription_id)
                 should_ack = route.ack_rejected if route is not None else True
 
             # Only advance/drain SEP-3415 pending state AFTER durable milestone commit or clean disposition.
@@ -1132,6 +1156,9 @@ class _RuntimeSubStats:
     cursor: str | None = None
     events_delivered: int = 0
     duplicates_suppressed: int = 0
+    delivered_ids: dict[str, None] = field(default_factory=dict)
+    in_flight: str | None = None
+    arguments_json: str = field(default="{}", repr=False)
     milestones_accepted: int = 0
     milestones_duplicate: int = 0
     milestones_rejected: int = 0
@@ -1155,6 +1182,7 @@ class FanInOutcome:
     list_changes: list[tuple[str, McpEvent, list[EventTypeDescriptor]]] = field(default_factory=list)
     terminated: dict[str, dict[str, Any]] = field(default_factory=dict)
     mode_switches: dict[str, list[str]] = field(default_factory=dict)
+    worker_errors: dict[str, dict[str, Any]] = field(default_factory=dict)
     health: EventStreamHealth | None = None
 
 
@@ -1270,7 +1298,6 @@ class MultiServerEventHub:
 
         self._active_targets: dict[str, ServerSubscriptionTarget] = {}
         self._stats: dict[str, _RuntimeSubStats] = {}
-        self._delivered_keys: set[EventTrackingKey] = set()
         self._gaps: list[GapResyncRequired] = []
         self._catalogs: dict[str, tuple[EventTypeDescriptor, ...]] = {}
 
@@ -1300,6 +1327,7 @@ class MultiServerEventHub:
         if not is_terminal:
             self._active_targets[subscription_id] = target
         self._stats[subscription_id] = _RuntimeSubStats(
+            arguments_json=json.dumps(rec.arguments, sort_keys=True, allow_nan=False),
             server=rec.server,
             subscription_id=rec.id,
             event_name=rec.name,
@@ -1330,7 +1358,8 @@ class MultiServerEventHub:
 
     def has_delivered(self, server: str, subscription_id: str, event_id: str) -> bool:
         """Check whether `(server, subscription_id, event_id)` was already delivered by this hub."""
-        return (server, subscription_id, event_id) in self._delivered_keys
+        stats = self._stats.get(subscription_id)
+        return stats is not None and stats.server == server and event_id in stats.delivered_ids
 
     def cleanup_terminated(self, *, prune_store: bool = False) -> list[str]:
         """Remove all terminated/revoked subscriptions from active tracking (and optionally store)."""
@@ -1428,7 +1457,16 @@ class MultiServerEventHub:
         before_milestone_commit: Callable[[McpEvent], None] | None,
         after_milestone_commit: Callable[[McpEvent, IngestOutcome], None] | None,
     ) -> None:
-        key: EventTrackingKey = (event.server, event.subscription_id or target.subscription_id, event.event_id)
+        if (
+            event.server != target.server.id
+            or event.subscription_id not in (None, target.subscription_id)
+            or self._stats.get(target.subscription_id) is not stats
+            or self._active_targets.get(target.subscription_id) is not target
+        ):
+            raise McpEventBridgeError("event outside active subscription", code="subscription_mismatch")
+
+        if event.subscription_id is None:
+            event = replace(event, subscription_id=target.subscription_id)
 
         if event.kind == McpEventKind.EVENTS_TRUNCATED.value or event.truncated is True:
             gap = GapResyncRequired(
@@ -1458,11 +1496,25 @@ class MultiServerEventHub:
                 self._sync_stats_from_record(stats, updated)
             return
 
-        if key in self._delivered_keys:
+        # Polling and callbacks yield control. The owner may have stopped or replaced the subscription.
+        store = SubscriptionStore(self.home)
+        current = store.get(target.subscription_id)
+        if (
+            current is None
+            or current.status not in (SubscriptionStatus.ACTIVE, SubscriptionStatus.RECONNECTING)
+            or current.server != event.server
+            or current.name != stats.event_name
+            or json.dumps(current.arguments, sort_keys=True, allow_nan=False) != stats.arguments_json
+        ):
+            raise McpEventBridgeError("subscription no longer authorized", code="subscription_changed")
+        if stats.in_flight is not None:
+            raise McpEventBridgeError("subscription delivery in progress", code="delivery_in_progress")
+
+        if event.event_id in stats.delivered_ids:
             stats.duplicates_suppressed += 1
             if defer_commit:
-                updated, _ = ack_subscription(self.home, target.subscription_id, event_ids=[event.event_id])
-                self._sync_stats_from_record(stats, updated)
+                current.commit_pending(event_ids=[event.event_id])
+                self._sync_stats_from_record(stats, store.upsert(current))
             return
 
         if self.bridge is not None:
@@ -1479,19 +1531,28 @@ class MultiServerEventHub:
             elif res.status == "rejected":
                 stats.milestones_rejected += 1
 
-        self._delivered_keys.add(key)
+        # Keep the durable staged event retryable if a required handler fails or is cancelled.
+        if self._on_event is not None:
+            stats.in_flight = event.event_id
+            try:
+                await _maybe_await(self._on_event(event))
+            finally:
+                stats.in_flight = None
+            if self._active_targets.get(target.subscription_id) is not target:
+                raise McpEventBridgeError("subscription changed during delivery", code="subscription_changed")
+
+        # Compare-and-swap the observed revision. A callback must not acknowledge a newer enrollment.
+        if defer_commit:
+            current.commit_pending(event_ids=[event.event_id])
+            self._sync_stats_from_record(stats, store.upsert(current))
+
+        if len(stats.delivered_ids) >= MAX_SEEN_EVENT_IDS:
+            del stats.delivered_ids[next(iter(stats.delivered_ids))]
+        stats.delivered_ids[event.event_id] = None
         stats.events_delivered += 1
         stats.last_event_id = event.event_id
         outcome.events.append(event)
         outcome.events_by_server.setdefault(event.server, []).append(event)
-
-        if self._on_event is not None:
-            await _maybe_await(self._on_event(event))
-
-        # Commit/ack SEP-3415 staged event ONLY AFTER bridge commit & downstream handler succeed.
-        if defer_commit:
-            updated, _ = ack_subscription(self.home, target.subscription_id, event_ids=[event.event_id])
-            self._sync_stats_from_record(stats, updated)
 
     async def _run_subscription_worker(
         self,
@@ -1528,6 +1589,9 @@ class MultiServerEventHub:
                 await self._handle_terminal(target, stats, rec, rec.last_error or {}, outcome)
                 break
 
+            if rec.status in (SubscriptionStatus.PAUSED, SubscriptionStatus.COMPLETED):
+                stats.active = False
+                break
             need = None if max_events is None else max(1, max_events - delivered_here)
             previous_mode = rec.mode
 
@@ -1548,8 +1612,10 @@ class MultiServerEventHub:
                         call_timeout=self.call_timeout,
                     )
                 except (Sep3415Error, McpRefusal, httpx.HTTPError) as err:
-                    stats.last_error = redact_mapping({"code": "stream_error", "message": str(err)})
+                    error_info = redact_mapping({"code": "stream_error", "message": str(err)})
+                    stats.last_error = error_info
                     stats.status = SubscriptionStatus.ERROR.value
+                    outcome.worker_errors[target.subscription_id] = error_info
                     break
 
                 self._sync_stats_from_record(stats, stream_out.subscription)
@@ -1607,8 +1673,10 @@ class MultiServerEventHub:
                         call_timeout=self.call_timeout,
                     )
                 except (Sep3415Error, McpRefusal, httpx.HTTPError) as err:
-                    stats.last_error = redact_mapping({"code": "poll_error", "message": str(err)})
+                    error_info = redact_mapping({"code": "poll_error", "message": str(err)})
+                    stats.last_error = error_info
                     stats.status = SubscriptionStatus.ERROR.value
+                    outcome.worker_errors[target.subscription_id] = error_info
                     break
 
                 self._sync_stats_from_record(stats, poll_out.subscription)
@@ -1658,6 +1726,51 @@ class MultiServerEventHub:
                 else:
                     await anyio.sleep(wait_s)
 
+    async def _run_subscription_worker_isolated(
+        self,
+        target: ServerSubscriptionTarget,
+        outcome: FanInOutcome,
+        *,
+        deadline: float | None,
+        max_events: int | None,
+        defer_commit: bool,
+        stop_event: anyio.Event | None,
+        before_milestone_commit: Callable[[McpEvent], None] | None,
+        after_milestone_commit: Callable[[McpEvent, IngestOutcome], None] | None,
+    ) -> None:
+        handle = target.subscription_id
+        if self._active_targets.get(handle) is not target:
+            return
+        stats = self._stats[handle]
+        try:
+            await self._run_subscription_worker(
+                target,
+                outcome,
+                deadline=deadline,
+                max_events=max_events,
+                defer_commit=defer_commit,
+                stop_event=stop_event,
+                before_milestone_commit=before_milestone_commit,
+                after_milestone_commit=after_milestone_commit,
+            )
+        except anyio.get_cancelled_exc_class():
+            raise
+        except Exception as error:
+            if isinstance(error, MemoryError):
+                raise
+            # Quarantine this worker without disclosing callback text or retiring a replacement.
+            code = "subscription_worker_failed"
+            if isinstance(error, McpEventBridgeError):
+                code = error.code
+            elif isinstance(error, ValueError) and error.args == ("subscription_changed",):
+                code = "subscription_changed"
+            outcome.worker_errors[handle] = {"code": "worker_error", "error_type": type(error).__name__}
+            stats.last_error = {"code": code}
+            stats.status = SubscriptionStatus.ERROR.value
+            stats.active = False
+            if self._active_targets.get(handle) is target:
+                del self._active_targets[handle]
+
     async def fan_in(
         self,
         *,
@@ -1669,7 +1782,7 @@ class MultiServerEventHub:
         after_milestone_commit: Callable[[McpEvent, IngestOutcome], None] | None = None,
     ) -> FanInOutcome:
         """Run all active registered server subscriptions concurrently via `anyio` task group."""
-        use_deferred = (self.bridge is not None) if defer_commit is None else bool(defer_commit)
+        use_deferred = (self.bridge is not None or self._on_event is not None) if defer_commit is None else bool(defer_commit)
         deadline = None if duration_seconds is None else time.monotonic() + max(0.0, float(duration_seconds))
         outcome = FanInOutcome()
 
@@ -1678,7 +1791,7 @@ class MultiServerEventHub:
             for target in targets:
                 tg.start_soon(
                     functools.partial(
-                        self._run_subscription_worker,
+                        self._run_subscription_worker_isolated,
                         target,
                         outcome,
                         deadline=deadline,
@@ -1813,7 +1926,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except InvalidEventSelectorError as err:
             err_payload = {"ok": False, "code": err.code, "detail": err.detail}
             if args.as_json:
-                print(json.dumps(err_payload, sort_keys=True))
+                print_error(err_payload, as_json=True)
             else:
                 print_text(f"error: {err.detail}", file=sys.stderr)
             return 2
@@ -1821,17 +1934,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.event_json is not None:
             try:
                 candidate = json.loads(args.event_json)
-            except ValueError as err:
+            except (ValueError, RecursionError) as err:
                 msg = f"invalid --event-json: {err}"
                 if args.as_json:
-                    print(json.dumps({"ok": False, "code": "invalid_event_json", "detail": msg}, sort_keys=True))
+                    print_error({"ok": False, "code": "invalid_event_json", "detail": msg}, as_json=True)
                 else:
                     print_text(f"error: {msg}", file=sys.stderr)
                 return 2
             if not isinstance(candidate, Mapping):
                 msg = "--event-json must decode to a JSON object"
                 if args.as_json:
-                    print(json.dumps({"ok": False, "code": "invalid_event_json", "detail": msg}, sort_keys=True))
+                    print_error({"ok": False, "code": "invalid_event_json", "detail": msg}, as_json=True)
                 else:
                     print_text(f"error: {msg}", file=sys.stderr)
                 return 2
@@ -1840,7 +1953,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.server:
                 msg = "--server is required when --event-json is not provided"
                 if args.as_json:
-                    print(json.dumps({"ok": False, "code": "missing_server", "detail": msg}, sort_keys=True))
+                    print_error({"ok": False, "code": "missing_server", "detail": msg}, as_json=True)
                 else:
                     print_text(f"error: {msg}", file=sys.stderr)
                 return 2

@@ -1,0 +1,17 @@
+{
+  "strategy": "action.compare_v1",
+  "inputs": {
+    "rows": "experiments.v1",
+    "selected_runs": "experiment_refs.v1"
+  },
+  "outputs": {
+    "result": "comparison.v1"
+  },
+  "config": {
+    "effect": "read",
+    "count": 2,
+    "metric": "reward",
+    "units": "ratio",
+    "direction": "max"
+  }
+}

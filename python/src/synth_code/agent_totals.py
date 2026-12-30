@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Protocol
 
-from .agent_labels import TOKENS_UNAVAILABLE
+from .agent_labels import TOKENS_UNAVAILABLE, lost_answers_label
 from .agent_notes import CoreNotes, concerns_notes
 from .limits import LIMITS
 from .side_model_bindings import TokenCounts
@@ -40,11 +40,12 @@ class _Sum:
     ended: int = 0  # turns that failed or were stopped
     tokens: int = 0
     unreported: int = 0  # turns without a token count
+    repeated: int = 0  # calls sent again after a lost answer
 
-    def add(self, outcome: str, tokens: int | None) -> _Sum:
+    def add(self, outcome: str, tokens: int | None, repeated: int) -> _Sum:
         return _Sum(
             self.completed + (outcome == _COMPLETED), self.ended + (outcome != _COMPLETED),
-            self.tokens + (tokens or 0), self.unreported + (tokens is None))
+            self.tokens + (tokens or 0), self.unreported + (tokens is None), self.repeated + repeated)
 
     def label(self, noun: str) -> str:
         turns = self.completed + self.ended
@@ -56,6 +57,8 @@ class _Sum:
         if self.unreported:
             parts.append(TOKENS_UNAVAILABLE if self.unreported == turns
                          else f"{self.unreported:,} without a token count")
+        if self.repeated:
+            parts.append(lost_answers_label(self.repeated))
         return " · ".join(parts)
 
 
@@ -82,7 +85,8 @@ class _Tally:
             elif kind == _FINISHED:
                 counted = TokenCounts.from_mapping(data.get("usage"))
                 sums[data["role"]] = sums.get(data["role"], _Sum()).add(
-                    data["outcome"]["kind"], counted.display_total if counted is not None else None)
+                    data["outcome"]["kind"], counted.display_total if counted is not None else None,
+                    data.get("repeated_calls") or 0)
         return _Tally(
             cursor, sums=MappingProxyType(sums), skipped=frozenset(skipped), notes=self.notes.after(events))
 
@@ -157,7 +161,7 @@ class AgentTotals:
         sums = [self._tally.sums[role] for role in roles if role in self._tally.sums]
         if not sums:
             return ""
-        total = _Sum(*(sum(column) for column in zip(*((s.completed, s.ended, s.tokens, s.unreported) for s in sums))))
+        total = _Sum(*(sum(column) for column in zip(*((s.completed, s.ended, s.tokens, s.unreported, s.repeated) for s in sums))))
         return " · ".join(filter(None, (
             "In all", total.label("turn" if _MANAGER in roles else "review"),
             self._tally.notes.label(roles, self._confirmed))))

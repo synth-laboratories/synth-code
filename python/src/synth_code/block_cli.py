@@ -21,6 +21,8 @@ class BlockAction(StrEnum):
     CHECK = "check"
     SHOW = "show"
     EXAMPLES = "examples"
+    ATTACH = "attach"
+    DETACH = "detach"
 
 
 def parsers(parser: argparse.ArgumentParser) -> None:
@@ -31,13 +33,16 @@ def parsers(parser: argparse.ArgumentParser) -> None:
     checked = actions.add_parser(BlockAction.CHECK, help="Print panel script diagnostics")
     drawn = actions.add_parser(BlockAction.SHOW, help="Draw a panel in this terminal")
     drawn.add_argument("--follow", action="store_true", help="Redraw on change")
+    attached = actions.add_parser(BlockAction.ATTACH, help="Open and remember an offered event panel for this thread")
+    attached.add_argument("--offer", required=True, help="Offer ID from the local host")
+    detached = actions.add_parser(BlockAction.DETACH, help="Forget this thread's saved event panel")
     samples = actions.add_parser(BlockAction.EXAMPLES, help="List or print example panel scripts")
     samples.add_argument("example", nargs="?", choices=[item.value for item in Example], help="Example name")
-    for command in (shown, called, drawn):
+    for command in (shown, called, drawn, attached):
         command.add_argument("block_id", help="Panel id")
     called.add_argument("block_method", metavar="method", help=", ".join(MethodName))
     called.add_argument("--args", dest="block_args", default="{}", metavar="JSON", help="Method arguments")
-    for command in (listed, shown, called, checked, drawn, samples):
+    for command in (listed, shown, called, checked, drawn, samples, attached, detached):
         command.add_argument("--json", dest="as_json", action="store_true", help="Print JSON")
 
 
@@ -45,6 +50,28 @@ def _text(block: Block) -> str:
     from .block_view import block_text
 
     return "\n".join(block_text(block))
+
+
+def _event_panel(client: Client, action: BlockAction, args: Mapping[str, object]) -> str | None:
+    import sqlite3
+
+    from .blocks import BlockCode, BlockRefused, Stage
+    from .plugin_panels import attach_projection, forget_projection
+    from .surface_graph import SurfaceGraphError
+
+    try:
+        if action is BlockAction.DETACH:
+            forget_projection(client)
+            return None
+        block, offer = args["block_id"], args["offer"]
+        if not isinstance(block, str) or not isinstance(offer, str):
+            raise BlockRefused(BlockCode.ARG_INVALID, Stage.DECODE, "Invalid panel offer")
+        attach_projection(client, block, offer)
+        return block
+    except BlockRefused:
+        raise
+    except (OSError, ValueError, sqlite3.Error, SurfaceGraphError) as exc:
+        raise BlockRefused(BlockCode.STALE, Stage.APPLY, "Event panel unavailable for this owner and thread") from exc
 
 
 def run(client: Client, args: Mapping[str, object]) -> str:
@@ -76,6 +103,10 @@ def run(client: Client, args: Mapping[str, object]) -> str:
             body, text = report.to_json(), report.text()
         case BlockAction.SHOW:
             return show(client, BlockId(args["block_id"]), follow=args["follow"], as_json=as_json)
+        case BlockAction.ATTACH | BlockAction.DETACH:
+            panel = _event_panel(client, action, args)
+            body = {"event_panel": panel}
+            text = "Event panel detached" if panel is None else f"Attached {panel}"
         case BlockAction.EXAMPLES:
             chosen = tuple(Example) if args["example"] is None else (Example(args["example"]),)
             body = {"examples": {item.value: source(item) for item in chosen}}

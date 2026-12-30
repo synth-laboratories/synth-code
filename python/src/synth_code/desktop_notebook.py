@@ -1,10 +1,11 @@
 """What the macOS app ships for the notebook, and the one function that stages it.
 
 Every app builder uses this module: ``synth-code desktop install`` (`desktop.py`), the
-distribution packager and the private candidate builder. Python modules are never listed:
-they follow from what ``APP_SCRIPTS`` import. Only these are declared here:
+distribution packager and the private candidate builder. Python dependencies follow
+from the scripts and the isolated PDF process entry point.
 
 * ``APP_SCRIPTS``: the scripts the Swift application starts;
+* ``notebook_pdf_worker``: the process started by file path for static PDF copies;
 * ``STUDIO_PANELS``: the interface scripts, in load order;
 * ``HOST_ONLY``: imports the app never reaches, each with its reason.
 """
@@ -57,31 +58,46 @@ STUDIO_STYLES: tuple[str, ...] = ("studio.css", "pages.css")
 STUDIO_PANELS: tuple[str, ...] = (
     "studio",
     "parts",
+    "macros",
     "math",
+    "proof_repair",
     "inline_discussion",
     "block_kinds",
+    "page_blocks",
     "outline",
     "quote",
     "ask",
     "source",
     "actions",
     "palette",
+    "decision_cards",
     "inbox",
+    "workflow_dag",
     "plan",
+    "local_store",
+    "providers_config",
     "access",
     "roam",
+    "page_history",
     "review",
+    "questions",
     "evidence",
     "experiment_compare",
     "experiment_outputs",
     "experiment_answer",
+    "experiment_results",
     "experiment",
+    "paper_source",
+    "second_kernel",
+    "theory_attempts",
+    "theory_witness",
+    "chautauqua",
     "theory",
     "views",
     "tool_script",
     "tool_panels",
     "widgets",
-    "paper_source",
+    "paper_prism",
     "paper",
     "writeup",
     "handoff",
@@ -93,6 +109,7 @@ STUDIO_PANELS: tuple[str, ...] = (
 _CLI_ACCOUNT = "CLI account storage; the notebook reads its account in notebook_model_providers"
 _CLI_PROFILES = "CLI account selection; the notebook passes its own request"
 _PORTAL = "Portal screenshots exist only in a terminal session"
+_INDEX_COMMANDS = "Synth Index commands are confirmed in a terminal, which the app does not have"
 HOST_ONLY: tuple[LeftOut, ...] = (
     LeftOut("synth_code.codex_sub", "synth_code.auth_session.profiles", _CLI_ACCOUNT),
     LeftOut("synth_code.codex_sub", "synth_code.subscriptions", _CLI_PROFILES),
@@ -102,9 +119,11 @@ HOST_ONLY: tuple[LeftOut, ...] = (
     LeftOut("synth_code.shoal", "synth_code.grant", _CLI_ACCOUNT),
     LeftOut("synth_code.shoal", "synth_code.side_enrollment", _CLI_ACCOUNT),
     LeftOut("synth_code.shoal", "synth_code.side_grant", "side grants pay only for the CLI's side agents"),
+    LeftOut("synth_code.shoal", "synth_code.turn_account", _CLI_ACCOUNT),
     LeftOut("synth_code.shoal", "certifi", "optional; the system trust store is used without it"),
     LeftOut("synth_code.edition", COMPUTED, "CLI features; the app has no feature commands"),
     LeftOut("synth_code.lease_renewal", "synth_code.enrollment", _CLI_ACCOUNT),
+    LeftOut("synth_code.model_access", "synth_code.core_accounts", _CLI_ACCOUNT),
     LeftOut("synth_code.portals.vision", "synth_code.panel_screenshot", _PORTAL),
     LeftOut("synth_code.portals.vision", "synth_code.panel_request", _PORTAL),
     LeftOut("synth_code.provider_fault", "synth_ai.errors", "hosted swarm faults, CLI only"),
@@ -113,11 +132,8 @@ HOST_ONLY: tuple[LeftOut, ...] = (
         "mcp.types",
         "registering with a host's MCP server happens in the CLI",
     ),
-    LeftOut(
-        "synth_code.notebook_index_bridge",
-        "synth_code_plugins.synth_index.client",
-        "Synth Index is outside this release",
-    ),
+    LeftOut("synth_code.notebook_graph_mcp", "pydantic", "only CLI MCP hosts build graph tool schemas"),
+    LeftOut("synth_code.notebook_navigation", "synth_code_plugins.synth_index.notebook_cli", _INDEX_COMMANDS),
 )
 _CARRIED = {"pypdf": "read from the pinned wheel in vendor/"}
 # A builder and the tree it packages must hold the same declaration.
@@ -255,7 +271,8 @@ def source_files(sources: NotebookSources) -> tuple[BundledFile, ...]:
     _require_same_declaration(sources.package)
     scripts = tuple(_regular(sources.scripts / name) for name in APP_SCRIPTS)
     modules = resolve(
-        sources.package, modules=(), scripts=scripts, left_out=HOST_ONLY, external=_CARRIED
+        sources.package, modules=("synth_code.notebook_pdf_worker",), scripts=scripts,
+        left_out=HOST_ONLY, external=_CARRIED,
     )
     return (
         *(
@@ -321,6 +338,7 @@ def render_formula_script(studio: Path, katex: Path) -> str:
     """KaTeX and the notebook's formula reader, which the app's conversation runs without a page."""
     # math.js also registers the Reading page; there is no Studio to show it here.
     parts = (_regular(katex).read_text(encoding="utf-8") + ";", "const Studio = {register() {}};",
+             _regular(studio / "macros.js").read_text(encoding="utf-8"),
              _regular(studio / "math.js").read_text(encoding="utf-8"))
     return "\n".join(parts)
 

@@ -31,10 +31,17 @@ private let humanLabels: [String: String] = [
   "command_exit_unreadable": "Result not readable",
   "time_zone_directory_missing": "Time zone files missing",
   "time_zone_file_invalid": "File not complete", "time_zone_file_unreadable": "File not readable",
-  "alpha_sign_in_required": "Sign in required",
+  "alpha_sign_in_required": "Sign in required", "core_sign_in_required": "Sign in required",
+  "model_closed": "This project's rule keeps its text from this model · /security",
+  "model_access_required": "Allow this model for the project first",
   "alpha_policy_not_offered": "Access requests unavailable",
   "alpha_policy_unreachable": "Synth not reachable",
   "alpha_policy_refused": "Access request refused",
+  "runtime_identity_mismatch": "Open in another version",
+  "runtime_other_version_works": "Another version still works here",
+  "runtime_other_version_approval": "Approval waits in another version",
+  "runtime_other_version_automation": "Automation waits in another version",
+  "runtime_journal_other_format": "Record of another version",
 ]
 
 /// One place to turn runtime state and refusal codes into short labels.
@@ -65,6 +72,50 @@ func string(_ data: Object, _ key: String) throws -> String {
   return value
 }
 
+// A replacement can preserve size and mtime. Key the cache by the opened
+// file's identity and kernel change time, including subsecond changes.
+private struct ExecutableStamp: Equatable {
+  let device: dev_t
+  let inode: ino_t
+  let size: off_t
+  let modified, modifiedNS, changed, changedNS: Int
+
+  init(_ fd: Int32) throws {
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+          info.st_size > 0, info.st_size <= 256 * 1024 * 1024
+    else { throw Refusal("installed_client_required") }
+    device = info.st_dev
+    inode = info.st_ino
+    size = info.st_size
+    modified = info.st_mtimespec.tv_sec
+    modifiedNS = info.st_mtimespec.tv_nsec
+    changed = info.st_ctimespec.tv_sec
+    changedNS = info.st_ctimespec.tv_nsec
+  }
+}
+
+private final class _ExecutableDigestCache: @unchecked Sendable {
+  private let lock = NSLock()
+  private var entries: [String: (stamp: ExecutableStamp, sha256: String)] = [:]
+
+  func get(_ path: String, stamp: ExecutableStamp) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let cached = entries[path], cached.stamp == stamp else { return nil }
+    return cached.sha256
+  }
+
+  func set(_ path: String, stamp: ExecutableStamp, sha256: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    if entries.count >= 128 { entries.removeAll(keepingCapacity: true) }
+    entries[path] = (stamp: stamp, sha256: sha256)
+  }
+}
+
+private let _executableDigestCache = _ExecutableDigestCache()
+
 struct Destination: Codable, Hashable, Sendable {
   let workspace: String
   let state: String?
@@ -75,21 +126,49 @@ struct Destination: Codable, Hashable, Sendable {
 
   static func executableDigest(_ path: String) throws -> String {
     let url = URL(fileURLWithPath: path)
-    let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
     guard path.hasPrefix("/"), url.lastPathComponent == "synth-code",
-      info.isRegularFile == true, let size = info.fileSize, size > 0, size <= 256 * 1024 * 1024,
-      FileManager.default.isExecutableFile(atPath: path)
+          FileManager.default.isExecutableFile(atPath: path)
     else { throw Refusal("installed_client_required") }
-    let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
-    return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { throw Refusal("installed_client_required") }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? file.close() }
+    let stamp = try ExecutableStamp(fd)
+    if let cached = _executableDigestCache.get(path, stamp: stamp) { return cached }
+    guard let bytes = try file.read(upToCount: Int(stamp.size)), bytes.count == stamp.size,
+          try ExecutableStamp(fd) == stamp else { throw Refusal("client_changed") }
+    let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    _executableDigestCache.set(path, stamp: stamp, sha256: digest)
+    return digest
   }
+
+  /// Every conversation without a project has a folder in here, named like its run.
+  static var conversations: URL? {
+    #if SYNTH_DEVELOPMENT_CONTROL
+    let resources = Bundle.main.resourceURL?.appendingPathComponent("Notebook", isDirectory: true)
+    return NotebookRuntimeConfig.inspectionOwner(resources: resources)?.appendingPathComponent("Threads", isDirectory: true)
+    #else
+    return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+      .appendingPathComponent("Synth Code/Threads", isDirectory: true)
+    #endif
+  }
+
+  /// A thread of a person, made here, in the terminal or by another copy of the app: it has a coding side. One that
+  /// is bound to Codex has none, which only its runtime can say (`Companion.leaveCodingSide`).
+  var codingThread: Bool {
+    run.hasPrefix("code-") || port == nil && !run.hasPrefix("mgr-") && run != Self.managerEntry
+  }
+  static let managerEntry = "manager-entry"
+
+  /// Opening the thread starts its runtime when that has exited. One with a state folder or a port of its own is
+  /// looked after by whoever attached it.
+  var reopens: Bool { state == nil && port == nil && codingThread }
 
   var privateConversation: Bool {
     guard state == nil, port == nil, run.hasPrefix("code-"),
-      UUID(uuidString: String(run.dropFirst(5))) != nil,
-      let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      UUID(uuidString: String(run.dropFirst(5))) != nil, let root = Self.conversations
     else { return false }
-    return workspace == root.appendingPathComponent("Synth Code/Threads").appendingPathComponent(run).path
+    return workspace == root.appendingPathComponent(run).path
   }
 
   func launch(reopenSavedThread: Bool = false) throws -> Process {
@@ -99,12 +178,12 @@ struct Destination: Codable, Hashable, Sendable {
     var args = ["--offline", "--workspace", workspace, "--run", run]
     if let directory = state { args += ["--state", directory] }
     args += ["side-angel", "app"]
-    if reopenSavedThread && privateConversation { args.append("--reopen-saved-thread") }
+    if reopenSavedThread && reopens { args.append("--reopen-saved-thread") }
     process.arguments = args
     // No CODEX_HOME: the helper resolves the ChatGPT sign-in as the terminal does
     // (owner's choice, then the app profile when signed in, then the owner's own Codex sign-in).
     // The speech pack belongs to dictation only. The owner pipe uses Synth Code.
-    process.environment = ClientEnvironment.child(of: ProcessInfo.processInfo.environment)
+    process.environment = try ClientEnvironment.forLaunch()
     process.standardError = FileHandle.nullDevice
     return process
   }
@@ -119,15 +198,44 @@ enum ClientEnvironment {
   /// The folders where a person's tools are installed come last, so none of them takes the place of a system program.
   static func searchPath(home: String?) -> String {
     let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"], installed = ["/opt/homebrew/bin", "/usr/local/bin"]
-    let own = home.flatMap { $0.hasPrefix("/") && !$0.contains(":") ? $0 + "/.local/bin" : nil }
-    return (system + installed + [own].compactMap { $0 }).joined(separator: ":")
+    var own: [String] = []
+    if let home, home.hasPrefix("/"), !home.contains(":") {
+      own.append(home + "/.local/bin")
+      own.append(home + "/.elan/bin")
+    }
+    return (system + installed + own).joined(separator: ":")
   }
+
+  static func forLaunch() throws -> [String: String] {
+    let source = ProcessInfo.processInfo.environment
+    #if SYNTH_NOTEBOOK && SYNTH_DEVELOPMENT_CONTROL
+    let resources = Bundle.main.resourceURL?.appendingPathComponent("Notebook", isDirectory: true)
+    return try forInspection(source, resources: resources)
+    #else
+    return child(of: source)
+    #endif
+  }
+
+  #if SYNTH_NOTEBOOK
+  static func forInspection(_ source: [String: String], resources: URL?) throws -> [String: String] {
+    let isolated = try NotebookRuntimeConfig.inspectionEnvironment(source, resources: resources)
+    var environment = child(of: isolated)
+    environment["SYNTH_CODE_OFFLINE"] = isolated["SYNTH_CODE_OFFLINE"]
+    return environment
+  }
+  #endif
 
   static func child(of source: [String: String]) -> [String: String] {
     var environment = source.filter { kept.contains($0.key) }
     environment["PATH"] = searchPath(home: source["HOME"])
+    #if SYNTH_NOTEBOOK
+      // Only the owner path crosses this boundary. The library and the providers stay private.
+      environment["SYNTH_NOTEBOOK_STATE"] = NotebookRuntimeConfig.ownerForClient(
+        resources: Bundle.main.resourceURL?.appendingPathComponent("Notebook", isDirectory: true), environment: source)
+    #endif
     environment["PYTHONNOUSERSITE"] = "1"
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    if source["SYNTH_ON_DEVICE_NO_AUTOSTART"] == "1" { environment["SYNTH_ON_DEVICE_NO_AUTOSTART"] = "1" }
     return environment
   }
 }
@@ -137,8 +245,13 @@ enum ClientEnvironment {
 /// and priority request correlation whenever `BridgeStream.swift` is linked.
 protocol BridgeStreamTransport: AnyObject, Sendable {
   var negotiatedProtocol: String { get }
+  var supportsOpeningSnapshot: Bool { get }
   func request(_ action: String, _ arguments: Object) async throws -> Object
   func close()
+}
+
+extension BridgeStreamTransport {
+  var supportsOpeningSnapshot: Bool { false }
 }
 
 /// A session owns only its pipe. Closing input leaves the daemon and its work alone.
@@ -151,6 +264,9 @@ final class Runtime: @unchecked Sendable {
   private var child: Process?
   private var input: FileHandle?
   private var output: FileHandle?
+  // The UI reads this pointer while the queue might be blocked in a legacy pipe.
+  // Only the queue writes it. Never wait for a pipe or call a transport under the lock.
+  private let streamLock = NSLock()
   private var streamTransport: (any BridgeStreamTransport)?
   private var closed = false
 
@@ -162,21 +278,43 @@ final class Runtime: @unchecked Sendable {
   }
 
   var bridgeProtocol: String {
-    queue.sync { streamTransport?.negotiatedProtocol ?? "legacy" }
+    installedStreamTransport()?.negotiatedProtocol ?? "legacy"
+  }
+
+  /// Send the optional read only on the exact transport that advertised it. A legacy
+  /// session, a reconnect and a normal refresh still get their full panel projection.
+  func floatingSnapshot(openingThread: Bool) async throws -> Object {
+    if openingThread, let stream = installedStreamTransport(), stream.supportsOpeningSnapshot {
+      return try await stream.request("desktop-opening-snapshot", [:])
+    }
+    return try await request("snapshot", ["surface": "floating"])
   }
 
   func installedStreamTransport() -> (any BridgeStreamTransport)? {
-    queue.sync { streamTransport }
+    streamLock.lock()
+    defer { streamLock.unlock() }
+    return streamTransport
+  }
+
+  private func changeStream(to next: (any BridgeStreamTransport)?) {
+    dispatchPrecondition(condition: .onQueue(queue))
+    streamLock.lock()
+    let previous = streamTransport
+    streamTransport = next
+    streamLock.unlock()
+    previous?.close()
+    disconnect()
+  }
+
+  /// Submit the teardown before any subsequent launch or request, without waiting on the UI thread.
+  func dropStream() {
+    queue.async { self.changeStream(to: nil) }
   }
 
   func installStreamTransport(_ transport: (any BridgeStreamTransport)?) throws {
     try queue.sync {
       guard !closed else { throw Refusal("detached") }
-      let previous = streamTransport
-      streamTransport = nil
-      previous?.close()
-      disconnect()
-      streamTransport = transport
+      changeStream(to: transport)
     }
   }
 
@@ -206,10 +344,7 @@ final class Runtime: @unchecked Sendable {
   func close() {
     queue.async {
       self.closed = true
-      let transport = self.streamTransport
-      self.streamTransport = nil
-      transport?.close()
-      self.disconnect()
+      self.changeStream(to: nil)
     }
   }
 
@@ -230,26 +365,43 @@ final class Runtime: @unchecked Sendable {
     output = replies.fileHandleForReading
   }
 
-  func request(_ action: String, _ arguments: Object = [:]) async throws -> Object {
-    let activeTransport: (any BridgeStreamTransport)? = try queue.sync {
-      guard !self.closed else { throw Refusal("detached") }
-      return self.streamTransport
+  private enum DispatchResult {
+    case stream(any BridgeStreamTransport)
+    case legacy(Object)
+  }
+
+  nonisolated(nonsending) func request(_ action: String, _ arguments: Object = [:]) async throws -> Object {
+    // Choose the route in the same queue turn as the exchange. A newly installed stream
+    // must not race an earlier lookup and start a second process for the same request.
+    // Capture the value before leaving the caller's actor. Neither route may
+    // share mutable Foundation containers with the view that sent the request.
+    let encoded = try JSONSerialization.data(withJSONObject: arguments)
+    @Sendable func decodeArguments() throws -> sending Object {
+      guard let local = try JSONSerialization.jsonObject(with: encoded) as? Object else {
+        throw Refusal("invalid_request")
+      }
+      return local
     }
-    if let activeTransport {
-      return try await activeTransport.request(action, arguments)
-    }
-    return try await withCheckedThrowingContinuation { continuation in
+    let route: DispatchResult = try await withCheckedThrowingContinuation { continuation in
       queue.async {
         do {
           guard !self.closed else { throw Refusal("detached") }
+          if let transport = self.installedStreamTransport() {
+            continuation.resume(returning: .stream(transport))
+            return
+          }
           try self.connect()
-          let result = try self.exchange(action, arguments)
-          continuation.resume(returning: result)
+          let result = try self.exchange(action, decodeArguments())
+          continuation.resume(returning: .legacy(result))
         } catch {
           if !(error is Refusal) { self.disconnect() }
           continuation.resume(throwing: error)
         }
       }
+    }
+    switch route {
+    case .stream(let transport): return try await transport.request(action, decodeArguments())
+    case .legacy(let answer): return answer
     }
   }
 
@@ -470,6 +622,7 @@ enum VisualPanelActionKind: String, Codable, Equatable, Sendable {
   case focus
   case viewIntent = "view_intent"
   case blockCall = "block_call"
+  case pill
 }
 
 struct VisualPanelActionEvent: Codable, Equatable, Sendable {
@@ -508,7 +661,7 @@ private final class BridgeTimerBox {
 
   var isActive: Bool { timer != nil }
 
-  func startRepeating(interval: TimeInterval, handler: @escaping @MainActor () -> Void) {
+  func startRepeating(interval: TimeInterval, handler: @escaping @MainActor @Sendable () -> Void) {
     cancel()
     let ms = max(50, Int((interval * 1000.0).rounded()))
     let source = DispatchSource.makeTimerSource(queue: .main)
@@ -525,7 +678,7 @@ private final class BridgeTimerBox {
     source.resume()
   }
 
-  func scheduleOnce(after delay: TimeInterval, handler: @escaping @MainActor () -> Void) {
+  func scheduleOnce(after delay: TimeInterval, handler: @escaping @MainActor @Sendable () -> Void) {
     cancel()
     let ms = max(10, Int((delay * 1000.0).rounded()))
     let source = DispatchSource.makeTimerSource(queue: .main)
@@ -792,6 +945,11 @@ final class VisualPanelBridge {
       self?.priorOnViewIntent?(panelId, intent)
       self?.handleUserAction(.viewIntent, surfaceId: panelId, detail: intent)
     }
+    mux.pills.onKeep = { [weak self] panelId, place in
+      let detail = place.flatMap { try? JSONEncoder().encode($0) }.map { String(decoding: $0, as: UTF8.self) }
+      self?.handleUserAction(.pill, surfaceId: panelId, detail: detail)
+      self?.blockAnswers?.ask()
+    }
     // The panel shows a call that could not be written, so this error goes back to it.
     mux.onBlockCallRequested = { [weak self] panelId, detail in
       guard let self else { throw BlockCallRefusal.notConnected }
@@ -805,6 +963,7 @@ final class VisualPanelBridge {
     guard hooksInstalled else { return }
     hooksInstalled = false
     if let mux = pill?.panelMux {
+      mux.pills.onKeep = { _, _ in }
       mux.onHideRequested = priorOnHide
       mux.onRetireRequested = priorOnRetire
       mux.onRestartRequested = priorOnRestart
@@ -998,14 +1157,15 @@ enum ChatGPTAccount {
     }
   }
 
-  static let directory: URL = {
-    let env = ProcessInfo.processInfo.environment
-    let home = env["HOME"] ?? NSHomeDirectory()
-    return URL(fileURLWithPath: env["XDG_CONFIG_HOME"] ?? home + "/.config")
+  static func directory(in environment: [String: String]) -> URL {
+    let home = environment["HOME"] ?? NSHomeDirectory()
+    return URL(fileURLWithPath: environment["XDG_CONFIG_HOME"] ?? home + "/.config")
       .appendingPathComponent("synth-code/chatgpt", isDirectory: true)
-  }()
+  }
 
   static func command(_ action: Action) throws -> Process {
+    let source = try ClientEnvironment.forLaunch()
+    let directory = Self.directory(in: source)
     let manager = FileManager.default
     // HOME may be the isolated preview profile. Resolve only the executable
     // from the login user's installation and keep CODEX_HOME app-specific.
@@ -1026,7 +1186,7 @@ enum ChatGPTAccount {
     process.currentDirectoryURL = directory
     process.arguments = ["-c", "cli_auth_credentials_store=\"file\"", "-c",
                          "forced_login_method=\"chatgpt\""] + action.arguments
-    var env = ProcessInfo.processInfo.environment.filter { ["HOME","USER","LANG","TMPDIR"].contains($0.key) }
+    var env = source.filter { ["HOME","USER","LANG","TMPDIR"].contains($0.key) }
     env["CODEX_HOME"] = directory.path
     env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
     process.environment = env
@@ -1043,10 +1203,13 @@ enum ChatGPTAccount {
 enum AuthSessionPipe {
   static func prepareProcess(
     cli: URL,
-    profileDirectory: URL = ChatGPTAccount.directory,
+    profileDirectory: URL? = nil,
     createDirectory: Bool = true
   ) throws -> (Process, Pipe, Pipe) {
+    // Validate the same home the helper will receive before touching any profile.
+    var env = try ClientEnvironment.forLaunch()
     if createDirectory {
+      let profileDirectory = profileDirectory ?? ChatGPTAccount.directory(in: env)
       let manager = FileManager.default
       try manager.createDirectory(
         at: profileDirectory, withIntermediateDirectories: true,
@@ -1062,7 +1225,10 @@ enum AuthSessionPipe {
     process.arguments = ["--offline", "side-angel", "auth-session", "--input", "-"]
     // Status reads the same sign-in the helper uses; a desktop sign-in still lands in the app profile
     // and sign-out never touches the owner's own Codex sign-in (both enforced by the auth service).
-    process.environment = ClientEnvironment.child(of: ProcessInfo.processInfo.environment)
+    // Use LaunchServices `/usr/bin/open` instead of Python's `osascript` fallback so bundled apps open
+    // browser OAuth URLs without requiring AppleEvents Automation approval.
+    env["BROWSER"] = "/usr/bin/open"
+    process.environment = env
     let inputPipe = Pipe()
     let outputPipe = Pipe()
     process.standardInput = inputPipe
@@ -1071,7 +1237,7 @@ enum AuthSessionPipe {
     return (process, inputPipe, outputPipe)
   }
 
-  static func send(
+  nonisolated(nonsending) static func send(
     cli: URL,
     arguments: Object,
     timeoutSeconds: TimeInterval = 30,
@@ -1173,7 +1339,7 @@ final class SignInHelper {
 }
 
 extension Runtime {
-  func authSessionRequest(_ arguments: Object) async throws -> Object {
+  nonisolated(nonsending) func authSessionRequest(_ arguments: Object) async throws -> Object {
     try await request("auth-session", arguments)
   }
 }

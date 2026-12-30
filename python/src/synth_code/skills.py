@@ -11,7 +11,7 @@ from importlib.resources import files
 from importlib.util import find_spec
 from pathlib import Path
 
-from . import downloaded_packs, downloaded_skills, edition
+from . import edition
 from .edition import EditionUnavailable, Feature, require_skill_action
 from .limits import LIMITS
 from .omission import clip_chars
@@ -297,6 +297,13 @@ def pack_skills() -> tuple[str, ...]:
     return tuple(name for name, pack in _PACK_SKILLS.items() if pack in offered)
 
 
+def _downloaded_names() -> tuple[str, ...]:
+    # Terminal startup only needs the built-in commands. Load the SDK on demand.
+    from . import downloaded_packs, downloaded_skills
+
+    return (*downloaded_packs.installed(), *downloaded_skills.names())
+
+
 def operator_guides() -> tuple[str, ...]:
     """Bundled plugin and Glyph guides written for the owner, not core (docs/engine-v2/GUIDE_AUDIENCE.md).
 
@@ -304,12 +311,13 @@ def operator_guides() -> tuple[str, ...]:
     core turn, and the runtime's guide index and `read_guide` never serve them.
     """
     glyph = _GLYPH_SKILLS if find_spec(_GLYPH_PACK) is not None else ()
-    return tuple(name for name in (*glyph, *plugin_guides(), *pack_skills(), *downloaded_packs.installed(), *downloaded_skills.names()) if guide_audience(guide(name)) != "agent")
+    names = (*glyph, *plugin_guides(), *pack_skills(), *_downloaded_names())
+    return tuple(name for name in names if guide_audience(guide(name)) != "agent")
 
 
 def available_skills() -> tuple[str, ...]:
     """Skills this edition offers; a gated skill appears only where its feature ships."""
-    return tuple(dict.fromkeys((*bundled_skills(), *downloaded_packs.installed(), *downloaded_skills.names())))
+    return tuple(dict.fromkeys((*bundled_skills(), *_downloaded_names())))
 
 
 def bundled_skills() -> tuple[str, ...]:
@@ -336,6 +344,8 @@ def guide(name, *, run: Runner = subprocess.run):
         return plugin_guide(name)
     if name in pack_skills():
         return _pack_directory(_PACK_SKILLS[name]).joinpath("skills", name, "SKILL.md").read_text(encoding="utf-8")
+    from . import downloaded_packs, downloaded_skills
+
     if name in downloaded_packs.installed():
         return downloaded_packs.load(name).skill
     return downloaded_skills.read(name)
@@ -406,7 +416,9 @@ def action(client, verb, name=None, workspace=None, operation=None, *, run: Runn
         return guide(name, run=run)
     if verb in ("preview", "setup"):
         return setup_one(workspace, name, preview=verb == "preview", run=run)
-    if verb not in ("pin", "unpin") or name not in (*SHIPPED_SKILLS, *_GLYPH_SKILLS, *plugin_guides(), *pack_skills(), *downloaded_packs.installed(), *downloaded_skills.names()):
+    if verb not in ("pin", "unpin") or name not in (
+        *SHIPPED_SKILLS, *_GLYPH_SKILLS, *plugin_guides(), *pack_skills(), *_downloaded_names()
+    ):
         raise ValueError("Unknown skill operation")
     if verb == "pin" and name in operator_guides():
         # A pin reaches core's turns; core has no tool to follow an operator guide.

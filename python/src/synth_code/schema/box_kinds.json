@@ -1,0 +1,31 @@
+{
+ "schema": "synth.box-kinds.v1",
+ "kinds": [
+  {"id": "seatbelt", "name": "Mac sandbox", "strength": "fair",
+   "card": "reads all but credentials, notebooks and what is off limits",
+   "files": "reads your other files too, except credential files, notebooks and what is off limits; writes only what its card names",
+   "network": "off, listed sites or on, as its card says", "keys": "none, unless its card names one",
+   "source": "script_sandbox.py, read 2026-12-25", "review_by": "2027-03-25"},
+  {"id": "bubblewrap", "name": "Bubblewrap", "strength": "fair",
+   "card": "reads all but credentials, notebooks and what is off limits",
+   "files": "reads your other files too, except credential files, notebooks and what is off limits; writes only what its card names",
+   "network": "off, listed sites or on, as its card says", "keys": "none, unless its card names one",
+   "source": "script_sandbox.py, read 2026-12-25", "review_by": "2027-03-25"},
+  {"id": "docker", "name": "Docker", "strength": "strong",
+   "card": "only its own copy of the folder, no network, no keys",
+   "files": "only its own copy of the folder you chose, without credential files",
+   "network": "none", "keys": "none",
+   "source": "src/agent_box/docker_settings.rs, read 2026-12-25", "review_by": "2027-03-25"},
+  {"id": "docker-agent", "name": "Docker, with one way out to a model", "strength": "strong",
+   "card": "only its own copy of the folder; asks one model with your key, no other address",
+   "files": "only its own copy of the folder, without credential files",
+   "network": "none but questions to the one model on its card, through Synth Code",
+   "keys": "a stand-in; Synth Code puts in yours outside the box",
+   "source": "src/agent_box/agent_run.rs, read 2026-12-25", "review_by": "2027-03-25"},
+  {"id": "remote", "name": "Remote host", "strength": "weak",
+   "card": "all that its account there reaches",
+   "files": "nothing on this computer but what its card names; everything its account there can reach",
+   "network": "that of the host, which Synth Code does not limit", "keys": "those on the host",
+   "source": "synth_code_plugins/remote_compute, read 2026-12-25", "review_by": "2027-03-25"}
+ ]
+}

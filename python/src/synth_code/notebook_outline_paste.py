@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from .limits import LIMITS
+from .notebook_page_blocks import is_table_start, open_fence
 from .notebook_project import Block, new_id
 
 __all__ = (
@@ -37,7 +38,6 @@ _ACTIVE_HTML_RE = re.compile(
     re.IGNORECASE,
 )
 _BULLET_RE = re.compile(r"^(?:[-*+•◦▪⁃]|\d{1,4}[.)])\s+(.*)$")
-_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,25 +95,6 @@ def _dedent_columns(line: str, max_cols: int) -> str:
     return line[idx:]
 
 
-def _match_fence_open(text: str) -> tuple[str, int] | None:
-    match = _FENCE_OPEN_RE.match(text)
-    if match is None:
-        return None
-    marker, info = match.group(1), match.group(2)
-    fence_char = marker[0]
-    # Per CommonMark, backtick fence info strings cannot contain backticks.
-    if fence_char == "`" and "`" in info:
-        return None
-    return fence_char, len(marker)
-
-
-def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
-    stripped = line.strip()
-    if len(stripped) < fence_len:
-        return False
-    return all(ch == fence_char for ch in stripped)
-
-
 def push_indent(stack: list[int], col: int) -> int:
     if not stack:
         stack.append(col)
@@ -130,11 +111,20 @@ def push_indent(stack: list[int], col: int) -> int:
     return len(stack) - 1
 
 
+def _refuse_active(line: str) -> None:
+    from .notebook_outline import OutlineError, OutlineErrorCode
+
+    if _SCRIPT_TAG_RE.search(line):
+        raise OutlineError(OutlineErrorCode.PASTED_SCRIPT, "html_script_tag_refused")
+    if _ACTIVE_HTML_RE.search(line):
+        raise OutlineError(OutlineErrorCode.PASTED_ACTIVE, "html_active_content_refused")
+
+
 def parse_structured_paste(raw_text: str) -> tuple[ParsedPasteBlock, ...]:
     """Deterministically parse plain-text Markdown/Roam outlines into nested blocks.
 
-    Preserves fenced code blocks intact inside a single block, strips NUL/control
-    characters, refuses raw HTML `<script>` tags, and enforces byte and block caps.
+    Preserves fenced code and a table intact inside a single block, strips NUL/control
+    characters, refuses raw HTML `<script>` tags outside code, and enforces byte and block caps.
     """
     from .notebook_outline import OutlineError, OutlineErrorCode
 
@@ -144,11 +134,6 @@ def parse_structured_paste(raw_text: str) -> tuple[ParsedPasteBlock, ...]:
         raise OutlineError(OutlineErrorCode.LIMIT, "paste_size_limit_exceeded")
 
     cleaned = strip_paste_control_chars(raw_text)
-    if _SCRIPT_TAG_RE.search(cleaned):
-        raise OutlineError(OutlineErrorCode.PASTED_SCRIPT, "html_script_tag_refused")
-    if _ACTIVE_HTML_RE.search(cleaned):
-        raise OutlineError(OutlineErrorCode.PASTED_ACTIVE, "html_active_content_refused")
-
     lines = cleaned.split("\n")
     parsed: list[ParsedPasteBlock] = []
     indent_stack: list[int] = []
@@ -163,36 +148,36 @@ def parse_structured_paste(raw_text: str) -> tuple[ParsedPasteBlock, ...]:
 
         indent_cols, char_offset = leading_indent(line)
         body = line[char_offset:]
-        fence = _match_fence_open(body)
+        fence = open_fence(body)
         dedent_cols = indent_cols
 
-        if fence is None:
-            bullet_match = _BULLET_RE.match(body)
-            if bullet_match is not None:
-                after_bullet = bullet_match.group(1)
-                bullet_prefix_len = len(body) - len(after_bullet)
-                bullet_fence = _match_fence_open(after_bullet)
-                if bullet_fence is not None:
-                    fence = bullet_fence
-                    body = after_bullet
-                    dedent_cols = indent_cols + bullet_prefix_len
-                else:
-                    body = after_bullet
+        if fence is None and (bullet_match := _BULLET_RE.match(body)) is not None:
+            # A code block, or a table, may stand in a list item.
+            dedent_cols += len(body) - len(bullet_match.group(1))
+            body = bullet_match.group(1)
+            fence = open_fence(body)
 
+        idx += 1
         if fence is not None:
-            fence_char, fence_len = fence
-            fence_lines = [body.rstrip()]
-            idx += 1
+            # Code is kept as it was typed, also the spaces at the ends of its lines.
+            held = [body]
             while idx < total:
-                inner = lines[idx]
-                fence_lines.append(_dedent_columns(inner, dedent_cols).rstrip())
+                held.append(_dedent_columns(lines[idx], dedent_cols))
                 idx += 1
-                if _is_fence_close(inner, fence_char, fence_len):
+                if fence.closed_at(held[-1]) is not None:
                     break
-            text = "\n".join(fence_lines)
+            text = "\n".join(held)
+        elif idx < total and is_table_start(body, _dedent_columns(lines[idx], dedent_cols)):
+            _refuse_active(body)
+            held = [body.rstrip()]
+            while idx < total and "|" in lines[idx] and open_fence(lines[idx].strip()) is None:
+                _refuse_active(lines[idx])
+                held.append(_dedent_columns(lines[idx], dedent_cols).rstrip())
+                idx += 1
+            text = "\n".join(held)
         else:
+            _refuse_active(body)
             text = body.rstrip()
-            idx += 1
             if not text:
                 continue
 

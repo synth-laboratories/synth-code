@@ -71,6 +71,7 @@ ACTIONS: tuple[McpAction, ...] = tuple(McpAction)
 class AuthState(StrEnum):
     SIGNED_IN = "signed in"
     SIGNED_OUT = "signed out"
+    SYNTH = "your Synth sign-in"  # /account says whether there is one
 
 
 class NotPinned(Enum):
@@ -325,7 +326,7 @@ def rows(host: Host, grants: WorkspaceGrants) -> list[ServerRow]:
         ServerRow(
             id=entry["id"],
             identity=entry["identity"],
-            auth=AuthState.SIGNED_IN if entry["signed_in"] else AuthState.SIGNED_OUT,
+            auth={None: AuthState.SYNTH, True: AuthState.SIGNED_IN, False: AuthState.SIGNED_OUT}[entry.get("signed_in")],
             tools=NotPinned.NOT_PINNED if entry.get("tools") is None else int(entry["tools"]),
             enabled=entry["id"] in enabled,
             trusted=entry["id"] in trusted,
@@ -367,6 +368,17 @@ def _tools_label(tools: int | NotPinned) -> str:
     return "tools not pinned" if isinstance(tools, NotPinned) else f"{tools} tools"
 
 
+def server_access(row: ServerRow) -> str:
+    """Registry sign-in, repository configuration and local trust are independent."""
+    if not row.enabled:
+        return "off here"
+    return "enabled here" if row.trusted else "enabled in repo · not trusted"
+
+
+def server_line(row: ServerRow) -> str:
+    return f"{row.id} · {row.auth} · {_tools_label(row.tools)} · {server_access(row)}"
+
+
 def picker_lines(picker: McpPicker) -> list[str]:
     approvals = picker.approvals.splitlines()
     if not picker.servers:
@@ -374,8 +386,7 @@ def picker_lines(picker: McpPicker) -> list[str]:
     lines = ["MCP servers"]
     for index, row in enumerate(picker.servers):
         marker = "›" if index == picker.index else " "
-        where = "off here" if not row.enabled else ("enabled here" if row.trusted else "enabled in repo · not trusted")
-        lines.append(f"{marker} {row.id} · {row.auth} · {_tools_label(row.tools)} · {where}")
+        lines.append(f"{marker} {server_line(row)}")
         if index == picker.index:
             lines.append(f"      {row.identity}")
     lines += approvals

@@ -1,16 +1,20 @@
 """Typed faults at the provider boundary."""
 
 import re
+import traceback
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 from urllib.error import URLError
 
-from .account_http import AdapterError, FreeUsageRefusal
+from .account_check import sign_in_undecided, still_signed_in
+from .account_http import AdapterCode, AdapterError, FreeUsageRefusal
 from .lease_renewal import LeaseRenewalFailed
 from .limits import LIMITS
 from .omission import clip_chars
 from .provider_problem import ANSWER_LOST, GATEWAY_FULL, NOT_DISPATCHED, OVERLOADS, GrantCode, TransientCode
 from .shoal import AttemptCustodyLost, ShoalError
+from .sign_in_token import AuthorityRefusal
 
 
 class Code(StrEnum):
@@ -31,6 +35,7 @@ class Code(StrEnum):
     INTERNAL_SERVER_ERROR = "internal_server_error"
     INTERRUPTED = "interrupted"
     MISALIGNMENT_POLICY_VIOLATION = "misalignment_policy_violation"
+    MODEL_NOT_ALLOWED = "model_not_allowed"
     MODEL_NOT_FOUND = "model_not_found"
     MODEL_PROVIDER_MISMATCH = "model_provider_mismatch"
     OUTPUT_BUDGET_EXCEEDED = "output_budget_exceeded"
@@ -53,6 +58,7 @@ class Code(StrEnum):
     RESPONSE_STREAM_DISCONNECTED = "response_stream_disconnected"
     RESPONSE_TOO_MANY_FAILED_ATTEMPTS = "response_too_many_failed_attempts"
     SANDBOX_ERROR = "sandbox_error"
+    SECRETS_UNCHECKED = "secrets_unchecked"
     SERVER_OVERLOADED = "server_overloaded"
     SESSION_BUDGET_EXCEEDED = "session_budget_exceeded"
     SIDE_ROUTE_BUDGET_EXHAUSTED = "side_route_budget_exhausted"
@@ -70,12 +76,13 @@ REFUSALS = frozenset({
     Code.PROJECT_SPEND_LIMIT_EXCEEDED, Code.ORGANIZATION_SPEND_LIMIT_EXCEEDED, Code.SIGNED_OUT,
     Code.SIDE_ROUTE_BUDGET_EXHAUSTED, Code.UPSTREAM_PROVIDER_FUNDING_UNAVAILABLE,
     Code.UPSTREAM_PROVIDER_SPEND_LIMIT_EXCEEDED, Code.ACCESS_DENIED, Code.MODEL_PROVIDER_MISMATCH, Code.UNAUTHORIZED,
-    Code.CONTEXT_WINDOW_EXCEEDED, Code.CYBER_POLICY, Code.BIO_POLICY, Code.MISALIGNMENT_POLICY_VIOLATION,
+    Code.MODEL_NOT_ALLOWED, Code.SECRETS_UNCHECKED, Code.CONTEXT_WINDOW_EXCEEDED, Code.CYBER_POLICY, Code.BIO_POLICY, Code.MISALIGNMENT_POLICY_VIOLATION,
     Code.INFERENCE_HOOK_DENIED,
 })
 
 
 _ENTITLEMENT = {
+    "secrets_unchecked": Code.SECRETS_UNCHECKED,
     **dict.fromkeys(
         (
             "api_key_invalid",
@@ -92,6 +99,11 @@ _ENTITLEMENT = {
             "codex_auth_missing",
             "codex_auth_invalid",
             "codex_auth_expired",
+            "morph_auth_missing",
+            "morph_auth_expired",
+            "on_device_off",
+            "agent_key_missing",
+            "agent_key_refused",
         ),
         Code.SIGNED_OUT,
     ),
@@ -138,6 +150,10 @@ _ENTITLEMENT = {
     **dict.fromkeys(
         (
             "service_unreachable",
+            "morph_unreachable",
+            "on_device_lock_unavailable",
+            "on_device_unreachable",
+            "on_device_failed",
             "inference_transport_error",
             *NOT_DISPATCHED,
             # Synth Responses gateway capacity refusals: the shared pool, not the customer's quota.
@@ -154,6 +170,7 @@ _ENTITLEMENT = {
     TransientCode.RATE_LIMIT: Code.RATE_LIMIT_EXCEEDED,
     TransientCode.TOO_MANY_REQUESTS: Code.RATE_LIMIT_EXCEEDED,
     "queue_deadline_exceeded": Code.QUEUE_DEADLINE_EXCEEDED,
+    "on_device_busy": Code.QUEUE_DEADLINE_EXCEEDED,
     # Shoal's codes for a model supplier's 429. The throttle was already re-sent (shoal.py
     # `UPSTREAM_THROTTLES`) when it reaches here; Shoal replays a same-key re-send, so it is
     # not retryable. A usage limit is not a throttle and is never retried.
@@ -232,6 +249,19 @@ class Fault:
         return payload
 
 
+SYNTH_UNREACHABLE = Fault(
+    Code.PROVIDER_UNAVAILABLE, still_signed_in(AdapterCode("service_unreachable")), stage="admission"
+)
+ACCOUNT_CHANGED = Fault(
+    Code.ACCESS_DENIED,
+    "Account changed. This work began under another Synth sign-in and stopped before its next call. "
+    "Send a new message to use the account that is signed in now.",
+    stage="admission",
+)
+# The runtime knows this cause (`step_transport.rs` STOPPED_BEFORE_SENDING): nothing ran and nothing is charged.
+STOPPED_BEFORE_SENDING = Fault(Code.CANCEL_REQUESTED, "step_stopped_before_sending", stage="admission")
+
+
 class ProviderFault(RuntimeError):
     def __init__(self, fault: Fault | Code):
         self.fault = fault if isinstance(fault, Fault) else Fault(fault, fault.value)
@@ -243,7 +273,7 @@ _SIGN_IN_HINT = {
     "inference_consent_required": "/login synth and allow inference",
     "inference_principal_changed": "/login synth with the original account",
     "inference_consent_conflict": "/login synth and confirm the funding choice",
-    "account_org_mismatch": "check SYNTH_CODE_ORG and /login synth",
+    "account_org_mismatch": "check the organization and /login synth",
     "shoal_credential_slot_occupied": "check the existing Shoal credential before /login synth",
     **dict.fromkeys(
         (
@@ -264,10 +294,15 @@ _SIGN_IN_HINT = {
         ),
         "/login codex",
     ),
+    "on_device_off": "/login local",
+    "morph_auth_missing": "/login morph",
+    "morph_auth_expired": "/login morph",
+    **dict.fromkeys(("agent_key_missing", "agent_key_refused"), "/login"),
 }
 
 
 _RENEWAL_CODE = {
+    "busy": Code.PROVIDER_UNAVAILABLE,
     "allowance": Code.QUOTA,
     "sign_in": Code.SIGNED_OUT,
     "unreachable": Code.PROVIDER_UNAVAILABLE,
@@ -310,8 +345,21 @@ def _http_fault(base: str, status: int | None, cause: str) -> Fault:
 
 
 def retry_code(code: str) -> Code:
-    """What a request that is about to be sent again was told: a full service, or else a limit on the rate."""
-    return Code.SERVER_OVERLOADED if _ENTITLEMENT.get(code) is Code.SERVER_OVERLOADED else Code.RATE_LIMIT_EXCEEDED
+    """Why a request is about to be sent again: the service is full or out of reach, or else a limit on the rate."""
+    known = _ENTITLEMENT.get(code)
+    return known if known in (Code.SERVER_OVERLOADED, Code.PROVIDER_UNAVAILABLE) else Code.RATE_LIMIT_EXCEEDED
+
+
+def explained(code: str) -> bool:
+    """Whether CODE says by itself what was refused, so that its HTTP status adds nothing."""
+    return code in _ENTITLEMENT
+
+
+def _broken_at(error: Exception) -> str:
+    """The function of ours in which ERROR rose, for a failure whose own words are Python's."""
+    ours = Path(__file__).parent
+    frames = [frame for frame in traceback.extract_tb(error.__traceback__) if Path(frame.filename).parent == ours]
+    return f" at {Path(frames[-1].filename).stem}.{frames[-1].name}" if frames else ""
 
 
 def side_route_fault(fault: Fault) -> Fault:
@@ -364,13 +412,20 @@ def exception_fault(error: Exception) -> Fault:
             stage=error.stage,
             retryable=False,
         )
+    if isinstance(error, AdapterError) and sign_in_undecided(error.kind):
+        return Fault(Code.PROVIDER_UNAVAILABLE, still_signed_in(error.kind), stage="admission")
+    if isinstance(error, AdapterError) and error.kind.detail == AuthorityRefusal.SIGN_IN_CHANGED:
+        return ACCOUNT_CHANGED
     if isinstance(error, AdapterError):
         return _http_fault(error.kind.base, error.kind.status, error.code)
     if isinstance(error, TimeoutError):
         return Fault(Code.DEADLINE, type(error).__name__)
     if isinstance(error, (ConnectionError, URLError)):
         return Fault(Code.PROVIDER_DISCONNECTED, type(error).__name__)
-    if isinstance(error, (KeyError, TypeError, ValueError)):
+    if isinstance(error, (KeyError, TypeError)):
+        # A shape that no check of ours named. The name of a Python error tells a person nothing.
+        return Fault(Code.PROVIDER_PROTOCOL, f"unexpected value{_broken_at(error)}")
+    if isinstance(error, ValueError):
         return Fault(Code.PROVIDER_PROTOCOL, type(error).__name__)
     # Our own adapter broke: the service may never have seen the request.
     return Fault(Code.PROVIDER_ERROR, type(error).__name__, stage="adapter")

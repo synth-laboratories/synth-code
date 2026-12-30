@@ -4,14 +4,9 @@ from __future__ import annotations
 
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from pathlib import Path
 from threading import Lock
-
-from .backend_process import BackendRefused, invoke_backend
-from .pack import Pack
-from .render_wire import decode_render_reply
 
 __all__ = ["decode_render_reply", "load_public", "owner", "scoped_render_pack"]
 
@@ -22,15 +17,70 @@ _GLYPH_FEED_TIMEOUT_SECONDS = 10
 _GLYPH_FEED_VERBS = frozenset({"describe", "sample"})
 
 owner = ContextVar("pack_owner", default=None)
-_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pack-render")
+_executor = None
+_executor_lock = Lock()
+
+
+def _get_executor():
+    global _executor
+    if _executor is None:
+        with _executor_lock:
+            if _executor is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pack-render")
+    return _executor
+
+
+def _backend_refused():
+    cls = globals().get("BackendRefused")
+    if cls is None:
+        from .backend_process import BackendRefused as cls
+
+        globals()["BackendRefused"] = cls
+    return cls
+
+
+def _invoke_backend():
+    fn = globals().get("invoke_backend")
+    if fn is None:
+        from .backend_process import invoke_backend as fn
+
+        globals()["invoke_backend"] = fn
+    return fn
+
+
+def decode_render_reply(reply, limit):
+    from .render_wire import decode_render_reply as _decode
+
+    return _decode(reply, limit)
+
+
+def _pack_cls():
+    cls = globals().get("Pack")
+    if cls is None:
+        from .pack import Pack as cls
+
+        globals()["Pack"] = cls
+    return cls
+
+
+def __getattr__(name: str):
+    if name == "invoke_backend":
+        return _invoke_backend()
+    if name == "BackendRefused":
+        return _backend_refused()
+    if name == "Pack":
+        return _pack_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _invoke(name, verb, args, *, permissions=(), read_paths=()):
     timeout = _ADAPTER_TIMEOUT_SECONDS
-    if name == "glyph" and verb in _GLYPH_FEED_VERBS:
+    if name in {"glyph", "containers"} and verb in _GLYPH_FEED_VERBS:
         timeout = _GLYPH_FEED_TIMEOUT_SECONDS
     with tempfile.TemporaryDirectory(prefix="pack-view-") as scratch:
-        return invoke_backend(
+        return _invoke_backend()(
             Path(sys.executable),
             Path(sys.base_prefix),
             "synth_code_plugins._sdk.adapter_worker",
@@ -80,13 +130,14 @@ class _ViewRenderer:
         args = _render_arguments(view, fact, live, context)
         with self.lock:
             if self.future is not None and self.future.done():
+                backend_refused = _backend_refused()
                 try:
                     decoded = decode_render_reply(
                         self.future.result(), self.key["rows"]
                     )
                     self.lines = decoded.lines
                     self.frame = decoded if decoded.frame_ir is not None else None
-                except BackendRefused as error:
+                except backend_refused as error:
                     self.lines = (StyledLine(error.code, Style.ERROR),)
                     self.frame = None
                 except (TypeError, ValueError, KeyError, AttributeError):
@@ -97,7 +148,7 @@ class _ViewRenderer:
                 return self.frame if self.frame is not None else self.lines
             if self.future is None:
                 self.key = args
-                self.future = _executor.submit(self._render, args)
+                self.future = _get_executor().submit(self._render, args)
             return (StyledLine("Loading", Style.MUTED),)
 
     def _render(self, args):
@@ -115,7 +166,7 @@ class _Renderer:
 
 
 def _unsupported(*_args):
-    raise BackendRefused(
+    raise _backend_refused()(
         "plugin_adapter_unavailable", "source", "isolated_feed_required"
     )
 
@@ -134,6 +185,7 @@ def load_public(name):
 
     from .backend_environment import bundled_backend, plugin_envs_root, verified_environment
 
+    backend_refused = _backend_refused()
     scope = owner.get()
     if scope is None:
         return None
@@ -148,13 +200,13 @@ def load_public(name):
             return None
         backend = bundled_backend(name)
         if grant.get("digest") != backend.digest:
-            raise BackendRefused("plugin_approval_invalid", "activate", "backend_changed")
+            raise backend_refused("plugin_approval_invalid", "activate", "backend_changed")
     else:
         try:
             pref_dir = preference_state_dir_for(client.state)
             enabled = resolve_pack_activation(name, default_manifest_activation(name), state_dir=pref_dir)
         except SideAgentsPreferenceError as error:
-            raise BackendRefused(error.code, "activate", error.detail) from error
+            raise backend_refused(error.code, "activate", error.detail) from error
         if not enabled:
             return None
         seal_entry = read_default_on_seal(client.state, name)
@@ -176,7 +228,7 @@ def load_public(name):
         current = _latest(client, name)
         if previous is None:
             if current is not None:
-                raise BackendRefused("plugin_disabled", "dispatch", "activation_changed")
+                raise backend_refused("plugin_disabled", "dispatch", "activation_changed")
             try:
                 still_enabled = resolve_pack_activation(
                     name,
@@ -184,17 +236,17 @@ def load_public(name):
                     state_dir=preference_state_dir_for(client.state),
                 )
             except SideAgentsPreferenceError as error:
-                raise BackendRefused(error.code, "dispatch", error.detail) from error
+                raise backend_refused(error.code, "dispatch", error.detail) from error
             seal_now = read_default_on_seal(client.state, name)
             if not still_enabled or seal_now != {"status": "sealed", "digest": backend.digest}:
-                raise BackendRefused("plugin_disabled", "dispatch", "activation_changed")
+                raise backend_refused("plugin_disabled", "dispatch", "activation_changed")
             return
         if (
             not current
             or current.get("content") != previous.get("content")
             or current.get("effect") != previous.get("effect")
         ):
-            raise BackendRefused("plugin_disabled", "dispatch", "activation_changed")
+            raise backend_refused("plugin_disabled", "dispatch", "activation_changed")
 
     adapter = partial(
         follow_public,
@@ -205,7 +257,7 @@ def load_public(name):
         backend.manifest.permissions,
         require_grant,
     )
-    return Pack(
+    return _pack_cls()(
         backend.manifest,
         description["schemas"],
         _unsupported,
@@ -264,14 +316,16 @@ def scoped_render_pack(client, source, view, snapshot):
     if not verified_environment(backend, plugin_envs_root()):
         return None
 
+    backend_refused = _backend_refused()
+
     def authorize():
         current = client.send("source.snapshot", source=source, view_id=view)
         if current.get("render_digest") != backend.digest or current["registration"] != registration:
-            raise BackendRefused("plugin_disabled", "render", "activation_changed")
+            raise backend_refused("plugin_disabled", "render", "activation_changed")
 
     def render(requested_view, fact, live, context):
         if requested_view not in allowed_views:
-            raise BackendRefused("plugin_ui_refused", "render", "scoped_view_required")
+            raise backend_refused("plugin_ui_refused", "render", "scoped_view_required")
         authorize()
         reply = _invoke(name, "render", _render_arguments(requested_view, fact, live, context))
         authorize()
@@ -281,5 +335,5 @@ def scoped_render_pack(client, source, view, snapshot):
     authorize()
     description = _invoke(name, "describe", {})
     authorize()
-    return Pack(backend.manifest, description["schemas"], _unsupported, "",
+    return _pack_cls()(backend.manifest, description["schemas"], _unsupported, "",
                 description["tiling"], _unsupported, False, render, description["wire"])

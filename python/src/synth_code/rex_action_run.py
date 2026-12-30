@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from . import rex_action_file as action_file
-from . import rex_layout_apply, rex_panels, rex_teach
+from . import rex_layout_apply, rex_notebook, rex_panels, rex_teach
 from .companion.storage import decode
 from .limits import LIMITS
 from .omission import clip_chars
@@ -63,7 +63,7 @@ class Resolved:
 
 
 def _handlers() -> Mapping[str, Handler]:
-    return {**rex_panels.HANDLERS, **rex_layout_apply.HANDLERS}
+    return {**rex_panels.HANDLERS, **rex_layout_apply.HANDLERS, **rex_notebook.HANDLERS}
 
 
 def _project_file(scope: Scope) -> action_file.ActionFile:
@@ -73,7 +73,7 @@ def _project_file(scope: Scope) -> action_file.ActionFile:
     return state.file
 
 
-def _choices(scope: Scope, source: Source) -> tuple[Item, ...]:
+def _choices(scope: Scope, source: Source, values: Values) -> tuple[Item, ...]:
     if source is Source.PROJECT_ACTION:
         return tuple(Item(a.name, a.title) for a in _project_file(scope).actions)
     if source is Source.PANEL:
@@ -82,6 +82,10 @@ def _choices(scope: Scope, source: Source) -> tuple[Item, ...]:
         return rex_layout_apply.layout_items()
     if source is Source.BLOCK:
         return rex_panels.block_items(scope)
+    if source is Source.PAGE:
+        return rex_notebook.page_items(scope, values)
+    if source is Source.NOTE:
+        return rex_notebook.note_items(scope, values)
     raise RexActionRefused("unknown_source", "arguments", f"There is no list of {source.value}")
 
 
@@ -109,7 +113,9 @@ def _complete(resolved: Resolved, args: Mapping[str, object], scope: Scope) -> V
     for param in resolved.params:
         if param.name in values or not param.required or param.source is None:
             continue
-        items = _choices(scope, param.source)
+        if param.source is Source.TYPED:
+            raise RexActionRefused("choice_required", "arguments", param.title, choice=Choice(param.name, param.title))
+        items = _choices(scope, param.source, values)
         if not items:
             raise RexActionRefused("nothing_to_choose", "arguments", f"There is no {param.title.lower()} here")
         if len(items) > 1:

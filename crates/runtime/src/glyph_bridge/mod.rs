@@ -2,6 +2,7 @@
 //! source registered in a run and journals typed `glyph.event` facts. Lifecycle rows are
 //! journaled one for one; metric samples fold into windowed summaries. Cursors, windows
 //! and the facts commit in the ticker's transaction, so a restart resumes exactly.
+pub(crate) mod detail;
 mod follow;
 mod observe;
 pub(crate) mod register_op;
@@ -22,6 +23,7 @@ use crate::command_result::{Channel, JobState};
 use crate::journal::append_explicit;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use crate::set_aside::{self, RowKind};
+use detail::{Detail, Reading};
 use row::{Class, Row};
 
 pub(crate) use observe::{JUDGMENT_FIELD, judgment_backlog, observe};
@@ -63,6 +65,35 @@ pub(crate) fn migrate_lifecycle(tx: &Transaction<'_>) -> Result<()> {
     )?;
     if !present {
         tx.execute_batch("ALTER TABLE glyph_sources ADD COLUMN lifecycle TEXT")?;
+    }
+    Ok(())
+}
+
+/// Migration step `glyph_units_v1`: the unit each metric last came with, for the views that print it.
+pub(crate) fn migrate_units(tx: &Transaction<'_>) -> Result<()> {
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('glyph_windows') WHERE name='unit')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch("ALTER TABLE glyph_windows ADD COLUMN unit TEXT")?;
+    }
+    Ok(())
+}
+
+/// Migration step `glyph_detail_v1`: the readings of a metric's open window, and how many windows it has closed.
+pub(crate) fn migrate_detail(tx: &Transaction<'_>) -> Result<()> {
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('glyph_windows') WHERE name='detail')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch(
+            "ALTER TABLE glyph_windows ADD COLUMN detail TEXT;
+             ALTER TABLE glyph_windows ADD COLUMN closed INTEGER NOT NULL DEFAULT 0;",
+        )?;
     }
     Ok(())
 }
@@ -373,6 +404,9 @@ fn command_exit(
     tx: &Transaction<'_>, source: &Followed, status: Option<f64>, duration_ms: f64, observed_ms: i64,
 ) -> Result<()> {
     crate::evaluated_grade::collect(tx, &source.run, &source.stream, source.cause)?;
+    if status == Some(0.0) {
+        crate::command_result::collect_comparison(tx, &source.run, &source.stream)?;
+    }
     sample(tx, source, "exit_status", status, observed_ms)?;
     sample(tx, source, "duration_ms", Some(duration_ms), observed_ms)?;
     close_windows(tx, source, observed_ms, true)
@@ -421,7 +455,19 @@ fn ingest(tx: &Transaction<'_>, source: &Followed, line: &[u8], observed_ms: i64
             }
             journal(tx, source, kind, ids, values, observed_ms)?;
         }
-        Class::Metric { name, value } => sample(tx, source, &name, value, observed_ms)?,
+        Class::Metric { name, value, unit } => {
+            sample(tx, source, &name, value, observed_ms)?;
+            if let Some(unit) = unit {
+                tx.execute(
+                    "UPDATE glyph_windows SET unit=?1 WHERE run=?2 AND stream=?3 AND name=?4 AND unit IS NOT ?1",
+                    params![unit, source.run, source.stream, name],
+                )?;
+            }
+        }
+        Class::Counted { completed, total } => {
+            sample(tx, source, "completed", Some(completed), observed_ms)?;
+            sample(tx, source, "total", Some(total), observed_ms)?;
+        }
         // lane:advfail: the run's lifecycle, kept for `observe` (failed/in_doubt read Failed).
         // lane:scriptlaunch (SYN-6629): a run's producers (a launched script and the worker that
         // closes it after a kill) are read in directory order, not write order, so a terminal
@@ -443,12 +489,11 @@ fn ingest(tx: &Transaction<'_>, source: &Followed, line: &[u8], observed_ms: i64
 }
 
 fn sample(tx: &Transaction<'_>, source: &Followed, name: &str, value: Option<f64>, observed_ms: i64) -> Result<()> {
-    let known: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM glyph_windows WHERE run=? AND stream=? AND name=?)",
-        params![source.run, source.stream, name],
-        |r| r.get(0),
-    )?;
-    if !known {
+    let held: Option<(bool, Option<String>, usize)> = tx
+        .prepare_cached("SELECT opened_ms IS NOT NULL,detail,closed FROM glyph_windows WHERE run=? AND stream=? AND name=?")?
+        .query_row(params![source.run, source.stream, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    if held.is_none() {
         let names: i64 = tx.query_row(
             "SELECT count(*) FROM glyph_windows WHERE run=? AND stream=?",
             params![source.run, source.stream],
@@ -465,6 +510,16 @@ fn sample(tx: &Transaction<'_>, source: &Followed, name: &str, value: Option<f64
             "INSERT INTO glyph_windows(run,stream,name) VALUES(?,?,?)",
             params![source.run, source.stream, name],
         )?;
+    }
+    let detail = match held {
+        Some((true, detail, _)) => detail.map(|detail| serde_json::from_str(&detail)).transpose().context("glyph_window_detail_unreadable")?,
+        Some((false, _, closed)) => Detail::open(closed),
+        None => Detail::open(0),
+    };
+    if let Some(mut detail) = detail {
+        detail.add(observed_ms, value);
+        tx.prepare_cached("UPDATE glyph_windows SET detail=? WHERE run=? AND stream=? AND name=?")?
+            .execute(params![serde_json::to_string(&detail)?, source.run, source.stream, name])?;
     }
     match value {
         Some(value) => tx.execute(
@@ -484,29 +539,29 @@ fn sample(tx: &Transaction<'_>, source: &Followed, name: &str, value: Option<f64
 
 /// Journal one `metric` summary per window that is due (or every open window at end).
 fn close_windows(tx: &Transaction<'_>, source: &Followed, observed_ms: i64, all: bool) -> Result<()> {
-    type Window = (String, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, i64, i64);
+    type Window = (String, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, i64, i64, Option<String>);
     let due: Vec<Window> = {
         let mut statement = tx.prepare(
-            "SELECT name,opened_ms,first,last,min,max,count,unavailable FROM glyph_windows
+            "SELECT name,opened_ms,first,last,min,max,count,unavailable,detail FROM glyph_windows
              WHERE run=? AND stream=? AND opened_ms IS NOT NULL AND (? OR ?-opened_ms>=?) ORDER BY name",
         )?;
         let window_ms = i64::try_from(source.window_ms).unwrap_or(i64::MAX);
         let rows = statement.query_map(params![source.run, source.stream, all, observed_ms, window_ms], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    for (name, opened_ms, first, last, min, max, count, unavailable) in due {
+    for (name, opened_ms, first, last, min, max, count, unavailable, detail) in due {
         let elapsed_ms = observed_ms.saturating_sub(opened_ms).max(1);
         let rate = first.zip(last).map(|(first, last)| (last - first) * MS_PER_SECOND as f64 / elapsed_ms as f64);
         let values = json!({
             "last": last, "min": min, "max": max, "rate": rate, "count": count,
             "unavailable": unavailable, "window_ms": elapsed_ms,
         });
-        journal(tx, source, Kind::Metric, json!({"name": name}), values, observed_ms)?;
+        journal_with(tx, source, Kind::Metric, json!({"name": name}), values, observed_ms, &detail::kept(detail.as_deref())?)?;
         tx.execute(
             "UPDATE glyph_windows SET opened_ms=NULL,first=NULL,last=NULL,min=NULL,max=NULL,count=0,unavailable=0,
-             pub_last=COALESCE(?1,pub_last),pub_min=COALESCE(?2,pub_min),pub_max=COALESCE(?3,pub_max),
+             detail=NULL,closed=closed+1,pub_last=COALESCE(?1,pub_last),pub_min=COALESCE(?2,pub_min),pub_max=COALESCE(?3,pub_max),
              pub_rate=COALESCE(?4,pub_rate) WHERE run=?5 AND stream=?6 AND name=?7",
             params![last, min, max, rate, source.run, source.stream, name],
         )?;
@@ -515,9 +570,19 @@ fn close_windows(tx: &Transaction<'_>, source: &Followed, observed_ms: i64, all:
 }
 
 fn journal(tx: &Transaction<'_>, source: &Followed, kind: Kind, ids: Value, values: Value, observed_ms: i64) -> Result<()> {
-    let payload = json!({
+    journal_with(tx, source, kind, ids, values, observed_ms, &[])
+}
+
+/// READINGS stand beside `values`, which wakes and agents read: they are for the views alone.
+fn journal_with(
+    tx: &Transaction<'_>, source: &Followed, kind: Kind, ids: Value, values: Value, observed_ms: i64, readings: &[Reading],
+) -> Result<()> {
+    let mut payload = json!({
         "source": source.stream, "kind": kind.as_str(), "ids": ids, "values": values, "observed_at": observed_ms,
     });
+    if !readings.is_empty() {
+        payload["readings"] = readings.iter().map(|(at_ms, value)| json!([observed_ms - at_ms, value])).collect();
+    }
     let seq = append_explicit(tx, &source.run, EVENT_KIND, source.cause, payload, metadata(&source.stream))?;
     tx.execute(
         "UPDATE glyph_sources SET last_event=? WHERE run=? AND stream=?",

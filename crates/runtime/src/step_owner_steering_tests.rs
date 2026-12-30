@@ -70,12 +70,12 @@ impl StepTransport for Provider<'_> {
         self.requests.push(request.get().to_owned());
         if step == 0 {
             locked(&self.journal.db, |db| {
-                turn_settlement::steer(db, RUN, TURN, OPERATION, TEXT)?;
-                turn_settlement::steer(db, RUN, TURN, OPERATION, TEXT)?;
-                assert!(turn_settlement::steer(db, RUN, TURN, OPERATION, "changed").is_err());
-                assert!(turn_settlement::steer(db, "other-run", TURN, OPERATION, TEXT).is_err());
+                turn_settlement::steer(db, RUN, TURN, OPERATION, TEXT, crate::turn_settlement::steering::Author::Owner)?;
+                turn_settlement::steer(db, RUN, TURN, OPERATION, TEXT, crate::turn_settlement::steering::Author::Owner)?;
+                assert!(turn_settlement::steer(db, RUN, TURN, OPERATION, "changed", crate::turn_settlement::steering::Author::Owner).is_err());
+                assert!(turn_settlement::steer(db, "other-run", TURN, OPERATION, TEXT, crate::turn_settlement::steering::Author::Owner).is_err());
                 if self.second_steer {
-                    turn_settlement::steer(db, RUN, TURN, "owner-second", "Check fees too.")?;
+                    turn_settlement::steer(db, RUN, TURN, "owner-second", "Check fees too.", crate::turn_settlement::steering::Author::Owner)?;
                 }
                 let tx = db.transaction()?;
                 assert!(steering::claim(&tx, RUN, TURN)?.is_none(), "old reader claimed it");
@@ -140,6 +140,9 @@ async fn provider_acknowledges_the_exact_next_step_once() -> Result<()> {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].matches(TEXT).count(), 1);
         assert!(requests[1].contains(&format!(r#""role":"user","content":"{TEXT}""#)));
+        let sent: Value = serde_json::from_str(&requests[1])?;
+        assert_eq!(sent["input"].as_array().and_then(|items| items.last()).map(|item| &item["content"]), Some(&json!(TEXT)),
+            "what the owner added is not the newest message");
         locked(&journal.db, |db| {
             assert_eq!(phase(db)?, "delivered");
             assert_eq!(count(db, "input.received")?, 1);
@@ -216,7 +219,7 @@ fn reassignment_cannot_claim_the_old_operation() -> Result<()> {
     let journal = journal("owner-reassigned")?;
     let old = reserve(&journal, DispatchProvider::Inkling, true)?;
     locked(&journal.db, |db| {
-        turn_settlement::steer(db, RUN, TURN, OPERATION, TEXT)?;
+        turn_settlement::steer(db, RUN, TURN, OPERATION, TEXT, crate::turn_settlement::steering::Author::Owner)?;
         Ok(())
     })?;
     let new = reserve(&journal, DispatchProvider::ChatGptSubscription, true)?;
@@ -237,7 +240,7 @@ fn pre_feature_journal_reopens_without_changing_legacy_phases_or_header() -> Res
     let journal = journal("owner-reopen")?;
     reserve(&journal, DispatchProvider::Inkling, false)?;
     locked(&journal.db, |db| {
-        turn_settlement::steer(db, RUN, TURN, OPERATION, TEXT)?;
+        turn_settlement::steer(db, RUN, TURN, OPERATION, TEXT, crate::turn_settlement::steering::Author::Owner)?;
         db.execute("DROP TABLE step_owner_steering", [])?;
         assert_eq!(phase(db)?, "pending");
         Ok(())
@@ -257,7 +260,7 @@ fn owner_snapshot_recovers_status_beyond_history_without_text_or_viewer_access()
     let journal = journal("owner-snapshot")?;
     reserve(&journal, DispatchProvider::Inkling, true)?;
     locked(&journal.db, |db| {
-        turn_settlement::steer(db, RUN, TURN, OPERATION, TEXT)?;
+        turn_settlement::steer(db, RUN, TURN, OPERATION, TEXT, crate::turn_settlement::steering::Author::Owner)?;
         let tx = db.transaction()?;
         for _ in 0..200 {
             append_test_fact(&tx, RUN, "qualified.test_noop", journal.cause, json!({}))?;

@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
+from .block_methods import METHODS, MethodName
 from .limits import LIMITS
 
 __all__ = [
@@ -83,6 +84,9 @@ class Source(StrEnum):
     HOOK = "hook"
     PROJECT_ACTION = "project_action"
     BLOCK = "block"
+    PAGE = "page"
+    NOTE = "note"
+    TYPED = "typed"  # no list: the person writes it
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,9 +98,11 @@ class Item:
 
 @dataclass(frozen=True, slots=True)
 class Choice:
+    """What the person has to give. Without items, it is text to write."""
+
     param: str
     title: str
-    items: tuple[Item, ...]
+    items: tuple[Item, ...] = ()
 
     def to_json(self) -> dict[str, object]:
         return {"param": self.param, "title": self.title,
@@ -113,13 +119,14 @@ class Param:
     source: Source | None = None
     minimum: float | None = None
     maximum: float | None = None
+    longest: int = LIMITS.rex_action_value_chars
 
     def schema(self) -> dict[str, object]:
         body: dict[str, object] = {"type": self.kind.value, "description": self.title}
         if self.choices:
             body["enum"] = list(self.choices)
         if self.kind is Kind.TEXT and not self.choices:
-            body["maxLength"] = LIMITS.rex_action_value_chars
+            body["maxLength"] = self.longest
         if self.minimum is not None:
             body["minimum"] = self.minimum
         if self.maximum is not None:
@@ -134,7 +141,7 @@ class Param:
                      and (self.minimum is None or value >= self.minimum)
                      and (self.maximum is None or value <= self.maximum))
         else:
-            valid = (type(value) is str and 0 < len(value) <= LIMITS.rex_action_value_chars and value.isprintable()
+            valid = (type(value) is str and 0 < len(value) <= self.longest and value.isprintable()
                      and (not self.choices or value in self.choices))
         if not valid:
             expected = ", ".join(self.choices) if self.choices else self.kind.value
@@ -223,6 +230,14 @@ CATALOGUE: tuple[Action, ...] = (
            (_PANEL,), gesture=Gesture.PERSON),
     Action("synth_code_panel_reopen", "Reopen panel", "Undoes this person's last close in Rex",
            gesture=Gesture.PERSON, needs=("client.undo_close",)),
+    Action("synth_code_notebook_capture", "Capture in notebook", "Adds a note to today's page of this folder's notebook",
+           (Param("text", "Note", required=True, source=Source.TYPED, longest=LIMITS.rex_note_chars),),
+           gesture=Gesture.PERSON),
+    Action("synth_code_notebook_search", "Search notebook", "Finds a note of this folder's notebook and opens it in the app",
+           (Param("query", "Search", required=True, source=Source.TYPED),
+            Param("target", "Note", required=True, source=Source.NOTE)), gesture=Gesture.PERSON),
+    Action("synth_code_notebook_open", "Open notebook page", "Opens a page of this folder's notebook in the app",
+           (Param("target", "Page", required=True, source=Source.PAGE),), gesture=Gesture.PERSON),
     Action("synth_code_layout_list", "List layouts", "Lists the saved layouts and the one applied here", reads_only=True),
     Action("synth_code_layout_save", "Save layout", "Saves where the panels of this session are now, their pins and their evidence",
            (Param("name", "Name", required=True), Param("replace", "Replace", Kind.FLAG))),
@@ -292,8 +307,20 @@ def editor_types() -> str:
     args = "\n".join(f"---@field {name}? {'|'.join(sorted(shapes))}" for name, shapes in sorted(fields.items()))
     return ("---@meta synth_code\n-- Written by scripts/render_rex_catalogue.py.\n\n"
             f"---@alias synth_code.Action\n{names}\n\n---@class synth_code.Args\n{args}\n\n"
+            f"{_pill_types()}\n"
             "---@class synth_code.Binding\n---@field action synth_code.Action|string\n---@field args? synth_code.Args\n\n"
             "---@class synth_code\nlocal synth_code = {}\n\nreturn synth_code\n")
+
+
+def _pill_types() -> str:
+    """What a handler in `panels.lua` may return, from the arguments of the block method `pill`."""
+    method = next(method for method in METHODS if method.name is MethodName.PILL)
+    fields = "\n".join(
+        f"---@field {param.name}{'' if param.required else '?'} "
+        f"{'|'.join(json.dumps(choice) for choice in param.choices) or param.kind.value} # {param.title}"
+        for param in method.params)
+    return (f"---@class synth_code.Pill # {method.title}\n{fields}\n\n"
+            "---@class synth_code.Returned # What a panel script's event handler may return\n---@field pill synth_code.Pill\n")
 
 
 def _lua_catalogue() -> str:

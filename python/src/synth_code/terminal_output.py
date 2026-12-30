@@ -10,16 +10,36 @@ from .approval_marks import visible
 
 __all__ = ("json_text", "print_bytes", "print_text", "visible_text")
 
+_ASCII_FALLBACK = str.maketrans({
+    "·": "-",
+    "—": "--",
+    "–": "-",
+    "…": "...",
+})
+
 
 def visible_text(text: str) -> str:
     """TEXT with its lines and tabs kept and every other control character replaced by a mark."""
     return "\n".join("\t".join(map(visible, line.split("\t"))) for line in text.split("\n"))
 
 
+def _for_stream(text: str, stream: TextIO) -> str:
+    """Keep TEXT unchanged when STREAM can encode it; otherwise degrade cleanly to STREAM's encoding."""
+    encoding = getattr(stream, "encoding", None)
+    if not encoding:
+        return text
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        return text.translate(_ASCII_FALLBACK).encode(encoding, "replace").decode(encoding)
+
+
 def print_text(text: str, *, end: str = "\n", file: TextIO | None = None) -> None:
     """Write TEXT. A terminal gets marks for control characters; a pipe or file gets the exact text."""
     stream = sys.stdout if file is None else file
-    stream.write((visible_text(text) if stream.isatty() else text) + end)
+    rendered = (visible_text(text) if stream.isatty() else text) + end
+    stream.write(_for_stream(rendered, stream))
 
 
 def print_bytes(content: bytes) -> None:

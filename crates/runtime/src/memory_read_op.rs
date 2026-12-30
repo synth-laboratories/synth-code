@@ -6,14 +6,14 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::domain_refusal::{DomainRefusalCode as Code, ValidationRefusal};
 use crate::journal::append_explicit;
 use crate::journal_reply::CommandReply;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
-use crate::turn_context::memory_index::MEMORY_READ_KIND;
+use crate::turn_context::memory_index::{MEMORY_READ_KIND, memory_root};
 
 const SLUG_CHARS_MAX: usize = 128;
 const COMMIT_HEX: [usize; 2] = [40, 64];
@@ -122,6 +122,12 @@ pub(crate) fn handle(db: &mut Connection, run: &str, request: &Request) -> Resul
             kind_version: 1,
         },
     )?;
+    if request.scope == MemoryScope::User && let Some(root) = memory_root() {
+        let workspace: Option<String> =
+            tx.query_row("SELECT target FROM binding WHERE id=1", [], |row| row.get(0)).optional()?;
+        let projects = crate::memory_origin::projects_of(&root, workspace.as_deref(), &request.sha256);
+        crate::read_projects::note(&tx, run, projects)?;
+    }
     tx.commit()?;
     CommandReply::encoded(&Receipt { seq })
 }

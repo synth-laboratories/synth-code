@@ -5,11 +5,10 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from . import slash
+from .client import Rejected, bound_workspace
 from .commands import OpenRun, RunOpening, RunRefusal, RunRefused, StatusRow, SwitchRun
 from .fault_words import notice
-from .operator import preview
 from .session import configure_new_run, starter
-from .side_agents_preference import apply_to_starter_profile, preference_state_dir_for
 
 
 def command_result(client, pending, command):
@@ -27,6 +26,8 @@ def command_result(client, pending, command):
         if isinstance(value, StatusRow):
             return None, value.text
         if isinstance(value, dict) and value.get("effect") and value.get("digest"):
+            from .operator import preview
+
             return preview(client, value["effect"]), f"Approval {value['effect']} {value['digest']}"
         return None, "" if isinstance(value, dict) else str(value)
     except Exception as error:  # noqa: BLE001 - a background provider failure must leave the composer usable.
@@ -38,9 +39,22 @@ def switch_run(opening: OpenRun, client, client_type) -> SwitchRun | RunRefused:
     names = slash.run_names(client)
     if opening.opening is RunOpening.RESUME and opening.run not in names:
         return RunRefused(RunRefusal.UNKNOWN_RUN, opening.run)
+    if opening.opening is not RunOpening.RESUME and opening.run in names:
+        return RunRefused(RunRefusal.RUN_EXISTS, opening.run)
+    if opening.opening is RunOpening.FORK:
+        from . import run_reach
+
+        try:
+            # First, so that no request of the new run goes out before its notebooks are known.
+            run_reach.inherit(run_reach.state_folder(), bound_workspace(client), client.run, opening.run)
+            client.send("fork", into=opening.run)
+        except Rejected as error:
+            if (error.refusal or {}).get("code") != "fork_history_empty":
+                raise
+            return RunRefused(RunRefusal.NOTHING_TO_FORK, opening.run)
     if opening.opening is RunOpening.NEW:
-        if opening.run in names:
-            return RunRefused(RunRefusal.RUN_EXISTS, opening.run)
+        from .side_agents_preference import apply_to_starter_profile, preference_state_dir_for
+
         with client_type(client.state, opening.run, client.version) as fresh:
             fresh.send("start")
             profile = apply_to_starter_profile(

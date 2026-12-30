@@ -14,7 +14,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from . import rex_action_file as action_file
-from . import rex_hook_watch, rex_hooks
+from . import rex_hooks
 from .companion.storage import canonical, decode, exclusive, read, replace
 from .limits import LIMITS
 from .rex_actions import RexActionRefused
@@ -131,6 +131,7 @@ def launcher() -> list[str]:
 
 def follow(place: Place, config: Path, command: Sequence[str], stop: threading.Event,
            began: Callable[[], None] = lambda: None) -> None:
+    from . import rex_hook_watch
     from .client import Client
 
     owner = Scope.at(place).owner()
@@ -151,6 +152,8 @@ def watch(place: Place, config: Path) -> None:
 
 
 def _why(error: Exception) -> Blocked:
+    from . import rex_hook_watch
+
     if isinstance(error, (RexActionRefused, RexLayerError)):
         return Blocked(error.code, error.stage, rex_hook_watch.shown(str(error)))
     return Blocked(type(error).__name__, "follow", rex_hook_watch.shown(str(error)))

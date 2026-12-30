@@ -18,6 +18,7 @@ class Part(StrEnum):
     ASSUMPTIONS = "assumptions"
     CONTEXT_ITEMS = "context items"
     EARLIER_TURNS = "earlier turns"
+    ERRORS = "errors"
     EVIDENCE = "evidence pins"
     GRANTS = "grants"
     LINKED_NOTES = "linked notes"

@@ -8,7 +8,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Final
 
-from .blocks import METHODS, BlockCode, EventName
+from .blocks import METHODS, BlockCode, EventName, MethodName
 
 __all__ = ["BLOCK_LIBRARY", "ScriptCode", "block_contract"]
 
@@ -51,6 +51,7 @@ class ScriptCode(StrEnum):
 def block_contract() -> dict[str, object]:
     return {
         "methods": [method.to_json() for method in METHODS],
+        "pill": MethodName.PILL.value,
         "events": [name.value for name in EventName],
         "codes": {
             "method_unknown": BlockCode.METHOD_UNKNOWN.value, "block_missing": BlockCode.BLOCK_MISSING.value,
@@ -165,9 +166,18 @@ return function(host, contract)
     return public
   end
 
+  -- `return { pill = {...} }` says what the pill of the handler's own block shows. It is the call `pill`, checked like any other.
+  local function show_pill(unit, pill)
+    if not unit.event then refuse(codes.argument, "pill is returned from a block's event, not from a key") end
+    block(unit.event.block):call(contract.pill, pill)
+  end
+
   local function run_one(results, index, unit, snapshots, fn, argument)
     now = { world = unit.world, snapshots = snapshots, calls = {} }
-    local failure = host.unit(fn, argument)
+    local failure = host.unit(function(given)
+      local said = fn(given)
+      if host.type(said) == "table" and said.pill ~= nil then show_pill(unit, said.pill) end
+    end, argument)
     local result = { unit = index, calls = {} }
     if failure then
       -- A handler that stops with an error changes nothing.

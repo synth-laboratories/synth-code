@@ -48,11 +48,11 @@ from .automation_times import span_text
 from .automation_wire import AutomationError
 from .cells import sanitize_text
 from .client import Rejected
-from .command_card import command_words, network_words, write_words
 from .labels import code_label
 from .runtime_refusal import RuntimeUnreachable, RuntimeUnreachableCode
 
 __all__ = [
+    "HISTORY_LABEL",
     "KIND_LABEL",
     "MISSED_LABEL",
     "OUTCOME_LABEL",
@@ -61,6 +61,7 @@ __all__ = [
     "ControlRefusal",
     "ControlStanding",
     "action_words",
+    "condition_words",
     "control_done_text",
     "control_error_code",
     "control_error_text",
@@ -80,6 +81,7 @@ __all__ = [
     "reason_words",
     "refusal_label",
     "role_name",
+    "source_words",
     "watch_words",
 ]
 
@@ -112,7 +114,7 @@ STEP_LABEL: Final[Mapping[StepState, str]] = MappingProxyType({
 })
 KIND_LABEL: Final[Mapping[AutomationKind, str]] = MappingProxyType({
     AutomationKind.PANEL: "Live panel",
-    AutomationKind.CHECK: "Check",
+    AutomationKind.CHECK: "Watcher",
     AutomationKind.SCHEDULE: "Schedule",
     AutomationKind.EVENT: "Event",
     AutomationKind.STATE_MACHINE: "Moves between states",
@@ -133,7 +135,7 @@ MISSED_LABEL: Final[Mapping[MissedPolicy, str]] = MappingProxyType({
     MissedPolicy.RUN_ONCE: "Run once",
     MissedPolicy.SKIP: "Skip",
 })
-_HISTORY_LABEL: Final[Mapping[HistoryEvent, str]] = MappingProxyType({
+HISTORY_LABEL: Final[Mapping[HistoryEvent, str]] = MappingProxyType({
     HistoryEvent.DEPLOYED: "Added",
     HistoryEvent.REVISED: "Revised",
     HistoryEvent.PAUSED: "Paused",
@@ -277,14 +279,17 @@ _REASON_BY_ID: Final = frozenset({
 _REASON_NAME_AND_CODE: Final = frozenset({StateReasonCode.TIME_ZONE_UNREADABLE, StateReasonCode.SCHEDULE_INVALID})
 _REASON_NOT_REPORTED: Final = "reason not reported"
 
-_LONG_ID: Final = re.compile(r"\b(?:[A-Za-z0-9]+[-_/:])*[0-9a-f]{16,}\b")
+_LONG_ID: Final = re.compile(r"(?<![A-Za-z0-9_])(?<![A-Za-z0-9][-_/:])(?:[A-Za-z0-9]++[-_/:])*[0-9a-f]{16,}\b")
 _CODE: Final = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:: [a-z0-9_]+)?")
+# They change the order in which a name is read.
+_CONTROL: Final = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_DIRECTION: Final = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _PANEL_ID_NOISE: Final = re.compile(r"^live-|-[0-9a-f]{16,}$")
 
 
 def plain(text: str) -> str:
     """Runtime text on one line, without the ids and digests in it."""
-    return " ".join(_LONG_ID.sub("…", sanitize_text(text)).split())
+    return " ".join(_LONG_ID.sub("…", _DIRECTION.sub("", _CONTROL.sub(" ", sanitize_text(text)))).split())
 
 
 def _sentence(words: str) -> str:
@@ -308,6 +313,8 @@ def role_name(role: str) -> str:
 
 def job_command(job: Job) -> str:
     """The exact command a job runs: `$` marks shell text, an argument list is quoted."""
+    from .command_card import command_words
+
     if job.command is not None:
         return command_words(job.command, shell=True)
     return command_words(shlex.join(job.argv or ()), shell=False)
@@ -315,7 +322,9 @@ def job_command(job: Job) -> str:
 
 def job_words(job: Job) -> str:
     """`$ python eval.py · Writes out · Network off`."""
-    return f"{job_command(job)} · {write_words(job.writes)} · {network_words(job.network)}"
+    from .command_card import write_words
+
+    return f"{job_command(job)} · {write_words(job.writes)} · {job.network.words}"
 
 
 def action_words(action: Action) -> str:
@@ -340,7 +349,7 @@ def event_words(event: Event, names: Mapping[str, str]) -> str:
             return f"Condition met · {_named(event.monitor_id or '')}"
 
 
-def _source_words(source: Source, names: Mapping[str, str]) -> str:
+def source_words(source: Source, names: Mapping[str, str]) -> str:
     match source.kind:
         case SourceKind.PANEL:
             return panel_name(source.name, names)
@@ -366,7 +375,11 @@ def _limit_words(condition: Condition, named: str, source: SourceKind) -> str:
     return f"{named} {_COMPARISON[comparison].format(value)}"
 
 
-def _condition_words(condition: Condition, field: str, source: SourceKind) -> str:
+def condition_words(condition: Condition, source: SourceKind) -> str:
+    """`depth above 3`, `finishes`: what must hold, without the source."""
+    field = condition.field or ""
+    # The runtime counts a file itself, under names of its own; any other field has the name its source gave it.
+    field = code_label(field).lower() if source is SourceKind.FILE and field else plain(field)
     match condition.kind:
         case ConditionKind.CHANGED:
             return "changes"
@@ -398,11 +411,8 @@ def _every_words(every: Every) -> str:
 
 def watch_words(check: CheckDefinition, names: Mapping[str, str]) -> str:
     """`Intake · no update for 5 min · every 30 s`."""
-    field = check.condition.field or ""
-    # The runtime counts a file itself, under names of its own; any other field has the name its source gave it.
-    named = code_label(field).lower() if check.source.kind is SourceKind.FILE and field else plain(field)
     return " · ".join((
-        _source_words(check.source, names), _condition_words(check.condition, named, check.source.kind),
+        source_words(check.source, names), condition_words(check.condition, check.source.kind),
         _every_words(check.every)))
 
 
@@ -467,7 +477,7 @@ def history_words(row: HistoryRow, definition: Definition, kind: AutomationKind)
     if row.source is not None and row.target is not None:
         parts.insert(0, f"{plain(row.source)} → {plain(row.target)}")
     elif row.event is not HistoryEvent.TRANSITIONED:
-        parts.insert(0, _HISTORY_LABEL[row.event])
+        parts.insert(0, HISTORY_LABEL[row.event])
     reason = None if row.outcome is RunOutcome.UNKNOWN else row.reason
     return parts[0], (*parts[1:], *missed_words(row.missed, reason))
 

@@ -8,7 +8,7 @@ use crate::model_routes;
 use crate::provider_session::SourceGrant;
 use crate::roles::Profile;
 use crate::topology::NodePhase;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -40,6 +40,13 @@ pub enum Provider {
     Inkling,
     #[serde(rename = "chatgpt-subscription")]
     ChatGptSubscription,
+    #[serde(rename = "morph-subscription")]
+    MorphSubscription,
+    #[serde(rename = "reflection-subscription")]
+    ReflectionSubscription,
+    /// A model that runs on this machine. Its steps go to a loopback address only.
+    #[serde(rename = "on-device")]
+    OnDevice,
 }
 
 impl Provider {
@@ -52,6 +59,9 @@ impl Provider {
             Self::Retired => "codex",
             Self::Inkling => "inkling-2-mini",
             Self::ChatGptSubscription => "chatgpt-subscription",
+            Self::MorphSubscription => "morph-subscription",
+            Self::ReflectionSubscription => "reflection-subscription",
+            Self::OnDevice => "on-device",
         }
     }
 }
@@ -62,6 +72,16 @@ impl Provider {
 pub(crate) enum SideModelScope {
     AllSideAgents,
     Role { name: String },
+}
+
+/// An explicit choice for Core on the first profile only. Never changes provider.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialCoreModel {
+    pub(crate) provider: Provider,
+    pub(crate) model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effort: Option<String>,
 }
 
 /// Persistent or runtime side-agent model choice shared across dispatch, roster, and status.
@@ -109,12 +129,8 @@ fn provider_choice(db: &Connection, run: &str, role: &str, fallback: &'static st
         "SELECT provider FROM role_providers WHERE run=? AND role=?",
         params![run, role], |row| row.get(0),
     ).optional()?;
-    match selected.as_deref() {
-        Some("chatgpt-subscription") => Ok("chatgpt-subscription"),
-        Some("inkling-2-mini") => Ok("inkling-2-mini"),
-        Some(_) => anyhow::bail!("unknown stored provider"),
-        None => Ok(fallback),
-    }
+    let Some(selected) = selected else { return Ok(fallback) };
+    model_routes::provider(&selected).map(model_routes::ProviderRoutes::id).context("unknown stored provider")
 }
 
 impl Profile {
@@ -399,6 +415,19 @@ pub(crate) fn write_selection(
     Ok(seq)
 }
 
+/// Give the new run `into` the models, efforts and tiers a person chose in `source`.
+pub(crate) fn copy_choices(tx: &rusqlite::Transaction<'_>, source: &str, into: &str) -> Result<()> {
+    for sql in [
+        "INSERT OR REPLACE INTO role_providers SELECT ?2,role,provider FROM role_providers WHERE run=?1",
+        "INSERT OR REPLACE INTO model_overrides SELECT ?2,role,provider,model FROM model_overrides WHERE run=?1",
+        "INSERT OR REPLACE INTO model_efforts SELECT ?2,role,provider,effort FROM model_efforts WHERE run=?1",
+        "INSERT OR REPLACE INTO model_service_tiers SELECT ?2,role,provider,model,tier FROM model_service_tiers WHERE run=?1",
+    ] {
+        tx.execute(sql, params![source, into])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_initial_side_models(
     tx: &rusqlite::Transaction<'_>,
     run: &str,
@@ -427,6 +456,23 @@ pub(crate) fn apply_initial_side_models(
         validate(tx, run, provider, &binding.model)?;
         validate_effort(tx, run, provider.id(), &binding.model, binding.effort.as_deref())?;
         write_selection(tx, run, role, provider.id(), Some(&binding.model), binding.effort.as_deref())?;
+    }
+    Ok(())
+}
+
+/// Validate a saved Core choice against this project's catalogue before committing the new thread.
+pub(crate) fn continue_core(
+    tx: &rusqlite::Transaction<'_>, run: &str, provider: Provider, model: &str, effort: Option<&str>,
+) -> Result<()> {
+    validate(tx, run, provider, model)?;
+    validate_effort(tx, run, provider.id(), model, effort)?;
+    write_selection(tx, run, "core", provider.id(), Some(model), effort)?;
+    // New ChatGPT subagents use Core's first model and effort. Keep later choices independent.
+    if provider == Provider::ChatGptSubscription
+        && provider_choice(tx, run, CHILDREN, provider.id())? == provider.id()
+        && explicit(tx, run, CHILDREN, provider.id())?.is_none()
+    {
+        write_selection(tx, run, CHILDREN, provider.id(), Some(model), effort)?;
     }
     Ok(())
 }
@@ -559,7 +605,7 @@ pub fn set_service_tier<'a>(
         identifier(tier),
         DomainRefusalCode::InvalidServiceTier.required(Some(run), "service_tier_identifier")
     );
-    if matches!(provider, Provider::Inkling | Provider::ChatGptSubscription) {
+    if model_routes::provider(provider.id()).is_some() {
         ensure!(
             tier == STANDARD_SERVICE_TIER,
             DomainRefusalCode::UnsupportedServiceTier.required(Some(run), "service_tier_supported")
@@ -620,7 +666,7 @@ pub fn service_tier(
     provider: &str,
     model: Option<&str>,
 ) -> Result<Option<String>> {
-    if provider == "inkling-2-mini" || provider == "chatgpt-subscription" {
+    if model_routes::provider(provider).is_some() {
         return Ok(Some(STANDARD_SERVICE_TIER.to_owned()));
     }
     Ok(db.query_row(
@@ -704,6 +750,13 @@ pub(crate) struct ModelTarget {
     /// A chosen effort the role does not use yet, and what it waits for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_effort: Option<PendingEffort>,
+}
+
+impl ModelTarget {
+    /// Its provider and model.
+    pub(crate) fn route(&self) -> (&'static str, &str) {
+        (self.provider, &self.model)
+    }
 }
 
 #[derive(Default)]

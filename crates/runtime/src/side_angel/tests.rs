@@ -4,10 +4,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 pub(super) const RUN: &str = "bound-test";
-pub(super) struct Journal(pub(super) PathBuf);
+pub(super) struct Journal {
+    pub(super) path: PathBuf,
+    _cwd: Option<std::sync::MutexGuard<'static, ()>>,
+}
 impl Drop for Journal {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -16,17 +19,23 @@ pub(super) fn fixture(cap: u64) -> Result<(Journal, Connection, Binding)> {
 }
 
 fn fixture_with_questions(cap: u64, questions: bool) -> Result<(Journal, Connection, Binding)> {
-    // Keep disposable journal fixtures in the controller's owned source checkout.
-    let dir = std::env::current_dir()?.join(format!(
-        ".advisor-test-{}-{}",
+    // Pairing and later receipt checks must see the same project directory.
+    let cwd = crate::step_loop::tests::CWD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!(
+        "advisor-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     ));
     std::fs::create_dir(&dir)?;
-    let journal = Journal(dir.canonicalize()?);
-    let mut db = crate::journal::open(&journal.0)?;
+    let journal = Journal {
+        path: dir.canonicalize()?,
+        _cwd: Some(cwd),
+    };
+    let mut db = crate::journal::open(&journal.path)?;
     let tx = db.transaction()?;
     tx.execute("INSERT INTO runs VALUES(?)", [RUN])?;
     tx.execute("INSERT INTO run_state VALUES(?,'active')", [RUN])?;
@@ -49,7 +58,7 @@ fn fixture_with_questions(cap: u64, questions: bool) -> Result<(Journal, Connect
     }
     crate::profiles::configure(&mut db, RUN, serde_json::from_value(profile)?, None)?;
     let revision = crate::profiles::load_active(&db, RUN)?.0;
-    let root = journal.0.join("scope");
+    let root = journal.path.join("scope");
     std::fs::create_dir(&root)?;
     std::fs::write(root.join("brief"), "dated brief")?;
     let metadata = root.metadata()?;
@@ -152,7 +161,7 @@ fn transaction_reopen_and_tombstone() -> Result<()> {
         .settled_output()
         .context("completed")?;
     assert!(output.contains("dated brief"));
-    std::fs::write(journal.0.join("scope/brief"), "changed")?;
+    std::fs::write(journal.path.join("scope/brief"), "changed")?;
     assert!(
         read()?
             .context("scoped")?
@@ -166,7 +175,7 @@ fn transaction_reopen_and_tombstone() -> Result<()> {
     notice(&tx, RUN, turn, "advisor", message, "one")?;
     tx.commit()?;
     drop(db);
-    let mut db = crate::journal::open(&journal.0)?;
+    let mut db = crate::journal::open(&journal.path)?;
     let tx = db.transaction()?;
     let page = delivery::messages(&tx, RUN, generation, 0)?;
     assert_eq!(page["messages"][0]["text"], "one");
@@ -193,7 +202,7 @@ fn transaction_reopen_and_tombstone() -> Result<()> {
     assert_eq!(budget::usage(&tx, RUN, 0)?["summary"]["held_micros"], 10);
     tx.commit()?;
     drop(db);
-    let mut db = crate::journal::open(&journal.0)?;
+    let mut db = crate::journal::open(&journal.path)?;
     let tx = db.transaction()?;
     assert!(bind(&tx, RUN, &b).is_err());
     assert_eq!(status(&tx, RUN)?["status"], "revoked");
@@ -504,6 +513,7 @@ fn crash_before_claim_delivers_only_the_latest_checkpoint() -> Result<()> {
     let executable = std::env::current_exe()?;
     if std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").as_deref() != Some(executable.as_os_str()) {
         let output = std::process::Command::new(&executable)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args([
                 "--exact",
                 "side_angel::tests::crash_before_claim_delivers_only_the_latest_checkpoint",
@@ -531,7 +541,7 @@ fn crash_before_claim_delivers_only_the_latest_checkpoint() -> Result<()> {
     tx.commit()?;
     drop(db);
 
-    let mut db = crate::journal::open(&journal.0)?;
+    let mut db = crate::journal::open(&journal.path)?;
     let tx = db.transaction()?;
     let retry = delivery::ingest(&tx, RUN, generation, &checkpoint(2)?)?;
     assert_eq!(retry["seq"], latest["seq"]);
@@ -784,9 +794,9 @@ fn owner_reopens_only_the_original_read_for_current_advice() -> Result<()> {
     assert_eq!(reopen(count)?["content"], json!({"bytes":11}));
     assert!(reopen(later).is_err());
     assert!(evidence::citation(&tx, RUN, "foreign", message, count).is_err());
-    std::fs::write(journal.0.join("scope/brief"), "modified")?;
+    std::fs::write(journal.path.join("scope/brief"), "modified")?;
     assert!(reopen(reference).is_err());
-    std::fs::write(journal.0.join("scope/brief"), "dated brief")?;
+    std::fs::write(journal.path.join("scope/brief"), "dated brief")?;
     assert_eq!(reopen(reference)?["content"], "dated brief");
     delivery::ingest(&tx, RUN, generation, &checkpoint(1)?)?;
     assert!(reopen(reference).is_err());
@@ -817,8 +827,11 @@ fn queued_history_depends_on_live_consent_exact_evidence_and_unchanged_grant() -
         now.as_nanos()
     ));
     fs::create_dir(&dir)?;
-    let files = Journal(dir);
-    let source = files.0.join("decision.json");
+    let files = Journal {
+        path: dir,
+        _cwd: None,
+    };
+    let source = files.path.join("decision.json");
     fs::write(&source, b"{}")?;
     let relative = source.strip_prefix(&cwd)?;
     let st = source.metadata()?;

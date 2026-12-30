@@ -1,0 +1,91 @@
+{
+ "about": "How a SECURITY.md is parted. Read by the tests of src/turn_context/security_md.rs and python/synth_code/security_preferences.py.",
+ "cases": [
+  {
+   "text": "# Mine\n\nAsk before you install a package.\n\n## This Mac only\n\n- canary-violet: the lab server is called made-up\n\n## Other\n\nPrefer small steps.\n",
+   "shared": "# Mine\n\nAsk before you install a package.\n\n## Other\n\nPrefer small steps.\n",
+   "this_mac": [
+    "canary-violet: the lab server is called made-up"
+   ]
+  },
+  {
+   "text": "# A\n## THIS MAC ONLY:\nsecret\n### Below\nsecret two\n# B\nopen\n",
+   "shared": "# A\n# B\nopen\n",
+   "this_mac": [
+    "secret",
+    "Below",
+    "secret two"
+   ]
+  },
+  {
+   "text": "open\n\n**This Mac only**\nsecret\n\nsecret two\n# B\nopen\n",
+   "shared": "open\n\n# B\nopen\n",
+   "this_mac": [
+    "secret",
+    "secret two"
+   ]
+  },
+  {
+   "text": "- open\n- secret (this Mac only)\n  and secret\n\n  also secret\n- open\n",
+   "shared": "- open\n- open\n",
+   "this_mac": [
+    "secret (this Mac only",
+    "secret",
+    "and secret",
+    "also secret"
+   ]
+  },
+  {
+   "text": "open\n\nsecret that goes on, this\nMac only.\n\nopen\n",
+   "shared": "open\n\nopen\n",
+   "this_mac": [
+    "secret that goes on, this",
+    "Mac only."
+   ]
+  },
+  {
+   "text": "## This Mac only\n````\n```\n# secret\n````\nsecret two\n# B\nopen\n",
+   "shared": "# B\nopen\n",
+   "this_mac": [
+    "secret",
+    "secret two"
+   ]
+  },
+  {
+   "text": "open\n# This Mac only\n```\nsecret\n# secret two\n",
+   "shared": "open\n",
+   "this_mac": [
+    "secret",
+    "secret two"
+   ]
+  },
+  {
+   "text": "1. open\r\n2) this Mac only: secret\r\n\r\nopen again\r\n",
+   "shared": "1. open\nopen again\n",
+   "this_mac": [
+    "this Mac only: secret",
+    "secret"
+   ]
+  },
+  {
+   "text": "#open this mac only\n\ta secret\nopen\n\nopen",
+   "shared": "open\n",
+   "this_mac": [
+    "open this mac only",
+    "open",
+    "a secret",
+    "open"
+   ]
+  },
+  {
+   "text": "",
+   "shared": "",
+   "this_mac": []
+  },
+  {
+   "text": "~~~\nopen\n~~~\n* *\n",
+   "shared": "~~~\nopen\n~~~\n* *\n",
+   "this_mac": []
+  }
+ ]
+}

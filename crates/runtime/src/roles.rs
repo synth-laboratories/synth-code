@@ -16,7 +16,7 @@ use crate::models;
 pub use crate::profiles::Profile;
 use crate::profiles::WorkspacePermissions;
 use crate::reservation::{Details, Reservation};
-use crate::turn_context::TurnCause;
+use crate::turn_context::{Delivered, TurnCause};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +45,9 @@ pub(crate) struct ProviderDispatch {
     thread: Option<String>,
     provider_thread_binding: Option<models::ThreadBinding>,
     context: String,
+    /// The byte of `context` where what the turn must do begins (`turn_context::Delivered`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ask_at: Option<usize>,
     service: Option<Box<RawValue>>,
     /// `<run>/<role>/<turn>/<revision>`: the single-shot turn address adapters parse.
     /// Stepped (Inkling) turns use `StepKey::identity` (`<journal>/<run>/<turn>`).
@@ -75,6 +78,12 @@ pub(crate) enum DispatchProvider {
     Inkling,
     #[serde(rename = "chatgpt-subscription")]
     ChatGptSubscription,
+    #[serde(rename = "morph-subscription")]
+    MorphSubscription,
+    #[serde(rename = "reflection-subscription")]
+    ReflectionSubscription,
+    #[serde(rename = "on-device")]
+    OnDevice,
     #[serde(rename = "synth-swarms")]
     Swarms,
 }
@@ -87,6 +96,9 @@ impl DispatchProvider {
                 .into()),
             "inkling-2-mini" => Ok(Self::Inkling),
             "chatgpt-subscription" => Ok(Self::ChatGptSubscription),
+            "morph-subscription" => Ok(Self::MorphSubscription),
+            "reflection-subscription" => Ok(Self::ReflectionSubscription),
+            "on-device" => Ok(Self::OnDevice),
             "synth-swarms" => {
                 crate::edition::require(None, crate::edition::EditionFeature::Swarms)?;
                 Ok(Self::Swarms)
@@ -96,7 +108,13 @@ impl DispatchProvider {
     }
 
     pub(crate) const fn is_stepped(self) -> bool {
-        matches!(self, Self::Inkling | Self::ChatGptSubscription)
+        !matches!(self, Self::Retired | Self::Swarms)
+    }
+
+    /// Whether the service finds the answer or the running call of a step by its key, so that asking
+    /// again cannot start (and charge) a second one. No subscription endpoint promises that.
+    pub(crate) const fn finds_steps_by_key(self) -> bool {
+        !matches!(self, Self::ChatGptSubscription | Self::MorphSubscription | Self::ReflectionSubscription)
     }
 
     pub(crate) const fn id(self) -> &'static str {
@@ -104,6 +122,9 @@ impl DispatchProvider {
             Self::Retired => "codex",
             Self::Inkling => "inkling-2-mini",
             Self::ChatGptSubscription => "chatgpt-subscription",
+            Self::MorphSubscription => "morph-subscription",
+            Self::ReflectionSubscription => "reflection-subscription",
+            Self::OnDevice => "on-device",
             Self::Swarms => "synth-swarms",
         }
     }
@@ -124,6 +145,9 @@ impl ProviderDispatch {
         &self.context
     }
 
+    pub(crate) const fn ask_at(&self) -> Option<usize> {
+        self.ask_at
+    }
 
     pub(crate) fn session_binding(&self) -> crate::provider_session::SessionBinding {
         crate::provider_session::SessionBinding::new(
@@ -238,6 +262,12 @@ pub(crate) fn reserve(
                 .with_turn(id)
         })?;
     let file_edit = crate::file_edit_facts::request_effect(&kind, &payload)?.is_some();
+    // Only Core works in a box. Another agent, or an edit of the Mac's own file, would work outside it.
+    let in_box = crate::agent_box::session::boxed(tx, run)?;
+    ensure!(
+        !in_box || (role == "core" && !file_edit),
+        DomainRefusalCode::BoxCoreOnly.required(Some(run), "turn_works_in_the_box").with_turn(id)
+    );
     // An advice turn's queued input carries no text: its prompt is built from the wake.
     if crate::input_queue::owns_turn(tx, run, id, cause)?
         && !crate::advice::delivery::owns_turn(tx, run, id, cause)?
@@ -251,11 +281,7 @@ pub(crate) fn reserve(
     } else { role };
     let (provider, goal) = profile.assignment(tx, run, model_role)?;
     ensure!(
-        !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM provider_pauses WHERE run=? AND provider=?)",
-            params![run, provider],
-            |row| row.get::<_, bool>(0),
-        )?,
+        !crate::accounts::holds(tx, run, role, provider, crate::accounts::StartedBy::Fact(cause))?,
         DomainRefusalCode::ProviderPaused
             .required(Some(run), "provider_available")
             .with_turn(id)
@@ -278,7 +304,8 @@ pub(crate) fn reserve(
     // Delegations and ordinary workers leave reserved slots for Core and monitor wakes (SYN-6598).
     let wake_origin = wake_origin(&kind, &payload)?;
     let slot_class = slot_class_for(role, &kind, wake_origin);
-    let worker_limit: u32 = crate::temper_config::load(tx)?.limits().worker_limit_for(slot_class);
+    let base_limits = crate::temper_config::load(tx)?.limits();
+    let worker_limit: u32 = crate::capacity::effective_worker_limits(tx, base_limits)?.worker_limit_for(slot_class);
     let active_workers: u32 = tx.query_row(
         &format!("SELECT count(*) FROM jobs WHERE phase IN ({})", crate::turn_lifecycle::WORKER_JOB_PHASES_SQL),
         [],
@@ -380,14 +407,14 @@ pub(crate) fn reserve(
     // workspace memory, recent exchanges, unrelated checkpoints or inbox data.
     let paired = direct_manager || (role == "advisor" && kind == "advisor.checkpoint"
         && crate::side_angel::owns_turn(tx, run, id)?);
-    let memory = if paired { Vec::new() } else {
+    let memory = if paired || in_box { Vec::new() } else {
         crate::documents::turn_context(tx, run, profile.plugins.as_deref())?
     };
     let node = crate::node_actor::NodeActor { run, id: role };
     let mail = if paired { Vec::new() } else { node.pending(tx)? };
     let checkpoint = if paired { None } else { crate::stream::latest_checkpoint(tx, run)? };
     let checkpoint_context = serde_json::to_string(&checkpoint)?;
-    // What the turn must do leads the context; journal state follows inline as reference data.
+    // Journal state stands inline as reference data, and what the turn must do ends the message.
     // Turns are not threaded: owner and woken turns carry the role's recent exchanges inline.
     // Timer ticks are not conversational follow-ups. Keep memory, inbox and
     // checkpoints, but do not feed a settled direct question back as an assignment.
@@ -411,12 +438,25 @@ pub(crate) fn reserve(
         }
         (None, None) => TurnCause::Event { kind: &kind, payload: &payload },
     };
-    let mut context = format!(
-        "{} Checkpoint {checkpoint_context}. Delivered messages {}. Memory documents: {}",
-        crate::turn_context::opening(role, &goal, &turn_cause)?,
+    let crate::turn_context::Opening { lead: mut context, history, ask } =
+        crate::turn_context::opening(role, &goal, &turn_cause)?;
+    // What is the same in every turn comes first: a model server reuses equal text only from the start.
+    // Core is told where its workspace is: "this workspace" in a request means it, not a
+    // directory the request happens to name (dspy-live-1209c wrote into the key's repo).
+    if role == "core" && !in_box {
+        context.push_str("\nFor monitor notifications, wait for the owner's wake and pass the owning monitor.fired journal seq as monitor_fact_seq to queue_to. Reuse prior deliveries for the same occurrence.\nA refused delegation leaves required independent review outstanding. Withhold signoff until that review succeeds. Side-agent advice cannot replace an assigned reviewer.\nTrack dependencies and approval outcomes per artifact. Complete independent work separately. Never report an unattempted write as denied or publish a dependent result with missing inputs.");
+        if let Some(root) = workspace_root() {
+            context.push_str(&format!("\n{WORKSPACE_ROOT_HEADING} {root}"));
+        }
+    }
+    context.push_str(&format!(
+        "\n\n{history} Checkpoint {checkpoint_context}. Delivered messages {}. Memory documents: {}",
         serde_json::to_string(&mail)?,
         serde_json::to_string(&memory)?
-    );
+    ));
+    if role == "core" && !paired && !file_edit && !in_box {
+        crate::agent_tools::plan::append_context(tx, run, &mut context)?;
+    }
     let core_notice = role == "core" && (queued_text.is_some() || wake_origin == Some(WakeOrigin::Monitor));
     if (owner_input || core_notice) && !paired && !file_edit
         && let Some(begun) = crate::turn_conversation::shared::before_pause::of(tx, run, role, cause)?
@@ -451,15 +491,7 @@ pub(crate) fn reserve(
         context.push_str(&supplemental.to_string());
     }
     if profile.subagents_enabled() && !paired && !file_edit {
-        crate::side_judge::research_context(tx, run, role, owner_input, &goal, &mut context)?;
-    }
-    // Core is told where its workspace is: "this workspace" in a request means it, not a
-    // directory the request happens to name (dspy-live-1209c wrote into the key's repo).
-    if role == "core" {
-        context.push_str("\nFor monitor notifications, wait for the owner's wake and pass the owning monitor.fired journal seq as monitor_fact_seq to queue_to. Reuse prior deliveries for the same occurrence.\nA refused delegation leaves required independent review outstanding. Withhold signoff until that review succeeds. Side-agent advice cannot replace an assigned reviewer.\nTrack dependencies and approval outcomes per artifact. Complete independent work separately. Never report an unattempted write as denied or publish a dependent result with missing inputs.");
-    }
-    if role == "core" && let Some(root) = workspace_root() {
-        context.push_str(&format!("\n{WORKSPACE_ROOT_HEADING} {root}"));
+        crate::side_judge::research_context(tx, run, role, owner_input, [&goal, &ask], &mut context)?;
     }
     if matches!(turn_cause, TurnCause::OwnerRequest { .. } | TurnCause::EngineInput { .. }) {
         let completed = crate::delegation::recent_completed_results(tx, run, role)?;
@@ -489,13 +521,14 @@ pub(crate) fn reserve(
     // A side-agent wake, delegated turn, or digest-bound edit cannot inherit
     // the workspace write grant from a directly requested core turn.
     // Public edition never grants workspace_write, even if a stored profile row sets YOLO.
-    let workspace_write = cfg!(not(feature = "public-edition"))
+    let workspace_write = !in_box
+        && cfg!(not(feature = "public-edition"))
         && profile.permissions == Some(WorkspacePermissions::Yolo)
         && role == "core"
         && matches!(kind.as_str(), "input.received" | "user.message");
     let mut cohort = None;
     let delivered = if paired {
-        queued_text.context("advisor_checkpoint_required")?.to_owned()
+        Delivered { text: queued_text.context("advisor_checkpoint_required")?.to_owned(), ask_at: None }
     } else if file_edit {
         ensure!(
             role == "core",
@@ -508,19 +541,21 @@ pub(crate) fn reserve(
             params![run, cause],
             |row| row.get(0),
         )?;
-        format!(
-            "{context}\nThe owner requests an edit to the one named target. Return exactly one JSON object with a string field content holding the entire new UTF-8 file. No markdown fences. Original file as a JSON string: {}",
-            serde_json::to_string(&original)?
+        Delivered::new(
+            format!("{context}\nOriginal file as a JSON string: {}", serde_json::to_string(&original)?),
+            &format!("{ask}\n\nThe owner requests an edit to the one named target. Return exactly one JSON object with a string field content holding the entire new UTF-8 file. No markdown fences."),
         )
     } else if wake_origin == Some(WakeOrigin::Advice) {
+        let begun = Delivered::new(context, &ask);
+        // It only adds to the end: what the review must do.
         let (text, snap) =
-            crate::advice::wake_delivery(tx, run, id, role, cause, &rev, &payload, &context)?;
+            crate::advice::wake_delivery(tx, run, id, role, cause, &rev, &payload, &begun.text)?;
         cohort = snap;
-        text
+        Delivered { text, ..begun }
     } else {
-        context
+        Delivered::new(context, &ask)
     };
-    let context_ref = crate::blobs::put(tx, run, delivered.as_bytes())?;
+    let context_ref = crate::blobs::put(tx, run, delivered.text.as_bytes())?;
     let active_turn = crate::turn_lifecycle::start(run, id, &context_ref.sha256)?;
     let seq = Reservation {
         run,
@@ -540,6 +575,7 @@ pub(crate) fn reserve(
             service_tier: service_tier.as_deref(),
             profile: &rev,
             context_ref: &context_ref,
+            ask_at: delivered.ask_at,
             cohort: cohort.as_ref(),
             documents: &memory,
             thread: thread.as_deref(),
@@ -595,7 +631,8 @@ pub(crate) fn reserve(
         service_tier,
         thread,
         provider_thread_binding: thread_binding,
-        context: delivered,
+        context: delivered.text,
+        ask_at: delivered.ask_at,
         service,
         request_identity: request_identity(tx, &identity)?,
         identity,

@@ -8,8 +8,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 
 from .model_capability_matrix import (
-    DOCUMENTED_MODELS,
     DOCUMENTED_MODEL_IDS,
+    DOCUMENTED_MODELS,
     MATRIX_AS_OF,
     CodeModeSupport,
     DocumentedLifecycle,
@@ -33,6 +33,7 @@ from .model_catalog import (
     ServiceTier,
     SupportState,
 )
+from .model_routes import CHATGPT, provider_routes
 
 __all__ = [
     "DOCUMENTED_MODELS",
@@ -84,6 +85,7 @@ class TransportKind(StrEnum):
 
 class ExclusionReason(StrEnum):
     ACCOUNT_REQUIRED = "account_required"
+    DEFAULT_EFFORT_UNAVAILABLE = "default_effort_unavailable"
     NO_TARGET_MODEL = "no_target_model"
     NOT_IN_ACCOUNT_CATALOG = "not_in_account_catalog"
     NON_LIVE_CATALOG_ORIGIN = "non_live_catalog_origin"
@@ -227,6 +229,9 @@ def _select_target_model(
         return historical_selection.provider_id, historical_selection.model_id
     if model_id is not None:
         return target_provider, model_id
+    if target_provider == CHATGPT:
+        # An account's preferred entry cannot silently replace the installed route.
+        return target_provider, provider_routes(CHATGPT).default_model
     candidates = sorted(
         (e for e in account_catalog if e.identity.provider_id == target_provider and not e.visibility.hidden),
         key=lambda e: e.sort_key,
@@ -301,10 +306,20 @@ def _resolve_efforts(
     observed: ObservedWireSupport | None,
     *,
     fixed_effort_omitted: bool,
+    codex_default: bool,
 ) -> tuple[tuple[ReasoningEffort, ...] | None, ReasoningEffort | None, tuple[ReasoningEffort, ...]]:
     rejected_set: set[ReasoningEffort] = set(adapter.rejected_efforts)
     if doc is not None:
-        rejected_set.update(doc.rejected_efforts)
+        # The public API matrix describes a different transport. Only the active
+        # subscription default can take NONE from its authorized runtime list.
+        documented = set(doc.rejected_efforts)
+        if (
+            codex_default and catalog_entry is not None
+            and ReasoningEffort.NONE in (catalog_entry.efforts.supported or ())
+            and ReasoningEffort.NONE in provider_routes(CHATGPT).efforts.levels
+        ):
+            documented.discard(ReasoningEffort.NONE)
+        rejected_set.update(documented)
     if catalog_entry is not None:
         rejected_set.update(catalog_entry.efforts.rejected)
     if observed is not None:
@@ -442,10 +457,10 @@ def resolve_model_capabilities(
         exclusion = ExclusionReason.ACCOUNT_REQUIRED
     elif target_provider != provider:
         exclusion = ExclusionReason.PROVIDER_MISMATCH
-    elif perms.allowed_providers is not None and target_provider not in perms.allowed_providers:
-        exclusion = ExclusionReason.ROLE_EXCLUDED
-    elif target_model_id in perms.denied_models or (
-        perms.allowed_models is not None and target_model_id not in perms.allowed_models
+    elif (
+        (perms.allowed_providers is not None and target_provider not in perms.allowed_providers)
+        or target_model_id in perms.denied_models
+        or (perms.allowed_models is not None and target_model_id not in perms.allowed_models)
     ):
         exclusion = ExclusionReason.ROLE_EXCLUDED
     elif catalog_entry is None:
@@ -470,8 +485,27 @@ def resolve_model_capabilities(
 
     fixed_effort_omitted = exec_mode is ExecutionMode.PERSISTENT and exclusion is None
     allowed_efforts, default_effort, rejected_efforts = _resolve_efforts(
-        doc, catalog_entry, adapter, observed, fixed_effort_omitted=fixed_effort_omitted
+        doc, catalog_entry, adapter, observed, fixed_effort_omitted=fixed_effort_omitted,
+        codex_default=(
+            exclusion is None and provider == CHATGPT and exec_mode is ExecutionMode.STANDARD
+            and not hidden and lifecycle is ModelLifecycle.ACTIVE
+            and transport_kind is adapter.transport is TransportKind.CHATGPT_CODEX_RESPONSES
+            and target_model_id == provider_routes(CHATGPT).default_model
+        ),
     )
+
+    if (
+        provider == CHATGPT and model_id is None and historical_selection is None
+        and not fixed_effort_omitted and exclusion is None
+    ):
+        requested = provider_routes(CHATGPT).efforts.default
+        if hidden or lifecycle is not ModelLifecycle.ACTIVE:
+            exclusion = ExclusionReason.DISPATCH_UNAUTHORIZED
+        elif requested is None or not allowed_efforts or requested not in allowed_efforts:
+            exclusion = ExclusionReason.DEFAULT_EFFORT_UNAVAILABLE
+            default_effort = None
+        else:
+            default_effort = requested
 
     raw_tiers = (
         catalog_entry.service_tiers.supported

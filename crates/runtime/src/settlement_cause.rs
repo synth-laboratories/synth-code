@@ -7,7 +7,7 @@
 use engine_core::lifecycle::CancelReason;
 use serde::{Deserialize, Serialize};
 
-use crate::fault::FaultCode;
+use crate::fault::{EngineFault, FaultCode};
 
 /// Typed terminal settlement cause projected from a node's linked `turn.finished` receipt so
 /// deadline expirations stay distinct from user cancellations while preserving `AgentStatus`.
@@ -76,17 +76,25 @@ impl SettlementCause {
 
 /// The fault that says more than the cause does. A turn that the provider broke off settles as
 /// `cancelled` too, and nobody may read that as the owner's stop.
-fn telling(cause: SettlementCause, fault: Option<FaultCode>) -> Option<FaultCode> {
+fn telling(cause: SettlementCause, fault: Option<&EngineFault>) -> Option<&EngineFault> {
     fault.filter(|fault| {
         cause == SettlementCause::Failed
-            || (cause == SettlementCause::Cancelled && *fault == FaultCode::Interrupted)
+            || (cause == SettlementCause::Cancelled && fault.detail.code == FaultCode::Interrupted)
     })
 }
 
-/// A failure in words: `fault.rs` says what went wrong, and a refusal is not a breakdown.
-fn failure(fault: FaultCode) -> String {
-    let verb = if fault.is_refusal() { "was refused" } else { "failed" };
-    format!("it {verb} ({})", fault.label())
+/// Only queue expiry has a runtime-written label with the specific local or
+/// hosted wait. A provider's own prose must never become a subagent report.
+fn words(fault: &EngineFault) -> &str {
+    if fault.detail.code == FaultCode::QueueDeadlineExceeded {
+        return &fault.label;
+    }
+    fault.detail.code.label()
+}
+
+fn failure(fault: &EngineFault) -> String {
+    let verb = if fault.detail.code.is_refusal() { "was refused" } else { "failed" };
+    format!("it {verb} ({})", words(fault))
 }
 
 /// What a settled subagent leaves behind.
@@ -96,7 +104,7 @@ pub(crate) enum Left<'a> {
     Answer(&'a str),
     /// It ended before an answer: the text it had written, and the fault that ended its turn.
     /// A node that was closed without a turn has no fault.
-    Unfinished { said: &'a str, fault: Option<FaultCode> },
+    Unfinished { said: &'a str, fault: Option<&'a EngineFault> },
 }
 
 impl<'a> Left<'a> {
@@ -110,7 +118,7 @@ impl<'a> Left<'a> {
         match self {
             Self::Answer(text) => text.to_owned(),
             Self::Unfinished { said, fault } => match telling(cause, fault) {
-                Some(fault) => format!("{}\n{}", said.trim(), fault.label()).trim().to_owned(),
+                Some(fault) => format!("{}\n{}", said.trim(), words(fault)).trim().to_owned(),
                 None => said.trim().to_owned(),
             },
         }

@@ -22,6 +22,8 @@ fn in_child(test: &str) -> Result<bool> {
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", &format!("command_wake::tests::{test}")])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
+        // Other tests move this process into folders that they remove afterwards.
+        .current_dir(std::env::temp_dir())
         .status()?;
     ensure!(status.success(), "{test} failed in its child");
     Ok(true)

@@ -48,10 +48,7 @@ enum NotebookInlineAutocomplete {
     let whole = NSRange(location: 0, length: (before as NSString).length)
     guard let found = tagged.firstMatch(in: before, range: whole) else { return nil }
     let word = before.split(whereSeparator: \.isWhitespace).last ?? ""
-    let fences = before.components(separatedBy: "```")
-    let line = fences.last?.split(separator: "\n", omittingEmptySubsequences: false).last ?? ""
-    guard !word.contains("://"), !word.contains("]("), fences.count % 2 == 1, line.filter({ $0 == "`" }).count % 2 == 0
-    else { return nil }
+    guard !word.contains("://"), !word.contains("]("), !NotebookTypedBlocks.endsInCode(before) else { return nil }
     let name = found.range(at: 1)
     return NotebookInlineAutocompleteTrigger(
       kind: "page", start: name.location, caret: whole.length, query: (before as NSString).substring(with: name),
@@ -95,18 +92,35 @@ enum NotebookInlineAutocomplete {
   }
 }
 
+/// One row of the list after `[[`, `#`, `((` or `@`.
+enum NotebookOffer: Equatable {
+  case match(NotebookMatch)
+  /// The page of this name, which is not there yet.
+  case newPage(String)
+
+  var title: String {
+    switch self {
+    case .match(let match):
+      return match.excerpt != match.title && !match.excerpt.isEmpty
+        ? match.title + " · " + String(match.excerpt.prefix(64)) : match.title
+    case .newPage(let name): return "New page “" + name + "”"
+    }
+  }
+}
+
 @MainActor
 final class NotebookAutocompletePopoverController: NSViewController {
   private let scroll = NSScrollView()
   private let stack = NSView()
   private var buttons: [NSButton] = []
-  private(set) var matches: [NotebookMatch] = []
+  private static let shown = 10
+  private(set) var offers: [NotebookOffer] = []
   private(set) var selectedIndex = 0
-  var onSelect: ((NotebookMatch) -> Void)?
+  var onSelect: ((NotebookOffer) -> Void)?
 
-  var selectedMatch: NotebookMatch? {
-    matches.indices.contains(selectedIndex) ? matches[selectedIndex] : nil
-  }
+  var selected: NotebookOffer? { offers.indices.contains(selectedIndex) ? offers[selectedIndex] : nil }
+  var selectedMatch: NotebookMatch? { if case .match(let match) = selected { match } else { nil } }
+  var matches: [NotebookMatch] { offers.compactMap { if case .match(let match) = $0 { match } else { nil } } }
 
   override func loadView() {
     let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
@@ -121,15 +135,15 @@ final class NotebookAutocompletePopoverController: NSViewController {
     view = container
   }
 
-  func update(matches next: [NotebookMatch]) {
-    matches = Array(next.prefix(10))
+  func update(matches next: [NotebookMatch], newPage: String? = nil) {
+    offers = next.prefix(Self.shown).map { .match($0) } + (newPage.map { [.newPage($0)] } ?? [])
     selectedIndex = 0
     rebuild()
   }
 
   func moveSelection(delta: Int) {
-    guard !matches.isEmpty else { return }
-    selectedIndex = (selectedIndex + delta + matches.count) % matches.count
+    guard !offers.isEmpty else { return }
+    selectedIndex = (selectedIndex + delta + offers.count) % offers.count
     rebuild()
   }
 
@@ -139,9 +153,9 @@ final class NotebookAutocompletePopoverController: NSViewController {
     stack.subviews.forEach { $0.removeFromSuperview() }
     let rowHeight: CGFloat = 34
     let width: CGFloat = 312
-    let totalHeight = max(rowHeight, CGFloat(matches.count) * rowHeight + 8)
+    let totalHeight = max(rowHeight, CGFloat(offers.count) * rowHeight + 8)
     stack.frame = NSRect(x: 0, y: 0, width: width, height: totalHeight)
-    for (idx, item) in matches.enumerated() {
+    for (idx, item) in offers.enumerated() {
       let y = totalHeight - CGFloat(idx + 1) * rowHeight - 4
       let isCurrent = idx == selectedIndex
       if isCurrent {
@@ -151,10 +165,7 @@ final class NotebookAutocompletePopoverController: NSViewController {
         bg.layer?.backgroundColor = NotebookWorkspace.ink.withAlphaComponent(0.14).cgColor
         stack.addSubview(bg)
       }
-      let title = item.excerpt != item.title && !item.excerpt.isEmpty
-        ? item.title + " · " + String(item.excerpt.prefix(64))
-        : item.title
-      let btn = NSButton(title: title, target: self, action: #selector(pick(_:)))
+      let btn = NSButton(title: item.title, target: self, action: #selector(pick(_:)))
       btn.isBordered = false
       btn.alignment = .left
       btn.lineBreakMode = .byTruncatingTail
@@ -162,7 +173,7 @@ final class NotebookAutocompletePopoverController: NSViewController {
       btn.contentTintColor = isCurrent ? NotebookWorkspace.ink : .labelColor
       btn.frame = NSRect(x: 10, y: y + 2, width: width - 20, height: rowHeight - 4)
       btn.tag = idx
-      btn.setAccessibilityLabel(title)
+      btn.setAccessibilityLabel(item.title)
       stack.addSubview(btn)
       buttons.append(btn)
     }
@@ -174,8 +185,8 @@ final class NotebookAutocompletePopoverController: NSViewController {
   }
 
   @objc private func pick(_ sender: NSButton) {
-    guard matches.indices.contains(sender.tag) else { return }
-    onSelect?(matches[sender.tag])
+    guard offers.indices.contains(sender.tag) else { return }
+    onSelect?(offers[sender.tag])
   }
 }
 
@@ -191,6 +202,8 @@ struct NotebookPowerState {
   var autocompleteController: NotebookAutocompletePopoverController?
   var pendingModeViewportRestore = false
   var layoutProfileKey = "default"
+  var layoutThread = "default"
+  var rememberThreads = true
   var layoutPrefs = NotebookLayoutPreferences()
 }
 
@@ -219,7 +232,7 @@ extension NotebookWorkspace {
       return
     }
     let range = editor.selectedRange()
-    guard range.length == 0,
+    guard range.length == 0, !NotebookTypedBlocks.inCode(editor.string, caret: range.location),
       let trigger = NotebookInlineAutocomplete.detect(in: editor.string, caret: range.location)
     else {
       dismissAutocomplete()
@@ -244,26 +257,23 @@ extension NotebookWorkspace {
           self.powerState.autocompleteGeneration == token,
           self.powerState.autocompleteTrigger == trigger
         else { return }
-        guard case .success(let value) = result,
-          let candidates = value.matches, !candidates.isEmpty
-        else {
+        let newPage = trigger.closeToken == "]]" ? (try? result.get())?.newPage : nil
+        guard case .success(let value) = result, let candidates = value.matches, !candidates.isEmpty || newPage != nil else {
           self.dismissAutocomplete()
           return
         }
-        self.presentAutocomplete(candidates, trigger: trigger)
+        self.presentAutocomplete(candidates, newPage: newPage, trigger: trigger)
       }
     }
   }
 
   private func presentAutocomplete(
-    _ candidates: [NotebookMatch], trigger: NotebookInlineAutocompleteTrigger
+    _ candidates: [NotebookMatch], newPage: String?, trigger: NotebookInlineAutocompleteTrigger
   ) {
     let controller =
       powerState.autocompleteController ?? NotebookAutocompletePopoverController()
-    controller.onSelect = { [weak self] match in
-      self?.acceptInlineAutocomplete(match)
-    }
-    controller.update(matches: candidates)
+    controller.onSelect = { [weak self] offer in self?.accept(offer) }
+    controller.update(matches: candidates, newPage: newPage)
     powerState.autocompleteController = controller
     guard let hostWindow = window, hostWindow.isVisible else { return }
     let popover: NSPopover
@@ -287,7 +297,7 @@ extension NotebookWorkspace {
   }
 
   func handleAutocompleteCommand(_ selector: Selector) -> Bool {
-    guard let controller = powerState.autocompleteController, !controller.matches.isEmpty else {
+    guard let controller = powerState.autocompleteController, !controller.offers.isEmpty else {
       return false
     }
     if selector == #selector(NSResponder.moveDown(_:)) {
@@ -307,7 +317,7 @@ extension NotebookWorkspace {
         dismissAutocomplete()
         return false
       }
-      if let match = controller.selectedMatch { acceptInlineAutocomplete(match) }
+      if let offer = controller.selected { accept(offer) }
       return true
     }
     if selector == #selector(NSResponder.cancelOperation(_:)) {
@@ -315,6 +325,14 @@ extension NotebookWorkspace {
       return true
     }
     return false
+  }
+
+  func accept(_ offer: NotebookOffer) {
+    guard !editor.hasMarkedText() else { return }
+    switch offer {
+    case .match(let match): acceptInlineAutocomplete(match)
+    case .newPage(let name): linkNewPage(name)
+    }
   }
 
   func acceptInlineAutocomplete(_ match: NotebookMatch) {
@@ -329,10 +347,9 @@ extension NotebookWorkspace {
         $0.title.caseInsensitiveCompare(match.title) == .orderedSame
       }.count
       token =
-        titleCount > 1
-        ? "[[" + match.title + "|" + match.pageID + "]]"
-        : trigger.openToken == NotebookInlineAutocomplete.tagSign && NotebookInlineAutocomplete.isBare(match.title)
-          ? match.title : "[[" + match.title + "]]"
+        titleCount <= 1 && trigger.openToken == NotebookInlineAutocomplete.tagSign
+          && NotebookInlineAutocomplete.isBare(match.title)
+        ? match.title : NotebookReferenceTokens.link(match.title, match.pageID, shared: titleCount > 1)
     }
     dismissAutocomplete()
     let text = editor.string as NSString
@@ -360,14 +377,14 @@ extension NotebookWorkspace {
     return true
   }
 
-  func formatSelectedBlocksMarkdown() -> String {
+  func formatSelectedBlocksMarkdown() -> NotebookWords {
     markdown(of: isMultiSelect ? selectedBlockIDs : state.blockID.map { [$0] } ?? [])
   }
 
   /// The blocks of TARGETSET with what is below them, as a list.
-  func markdown(of targetSet: Set<String>) -> String {
+  func markdown(of targetSet: Set<String>) -> NotebookWords {
     let allBlocks = response?.blocks ?? []
-    guard !targetSet.isEmpty else { return "" }
+    guard !targetSet.isEmpty else { return NotebookWords(typed: "") }
     let parents = Dictionary(uniqueKeysWithValues: allBlocks.map { ($0.id, $0.parentID) })
     func hasSelectedAncestor(_ id: String) -> Bool {
       var cursor = parents[id] ?? nil
@@ -399,27 +416,32 @@ extension NotebookWorkspace {
         idx += 1
       }
     }
-    guard !included.isEmpty else { return "" }
+    return markdownList(included)
+  }
+
+  func markdownList(_ included: [NotebookBlock]) -> NotebookWords {
+    guard !included.isEmpty else { return NotebookWords(typed: "") }
     let minDepth = included.map { blockDepth[$0.id] ?? 0 }.min() ?? 0
-    var lines: [String] = []
+    var whole = NotebookWords(typed: "")
     for block in included {
       let rel = max(0, (blockDepth[block.id] ?? 0) - minDepth)
-      let prefix = String(repeating: "  ", count: rel) + "- "
-      let parts = block.text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-      lines.append(prefix + (parts.first ?? ""))
-      let cont = String(repeating: "  ", count: rel + 1)
-      for part in parts.dropFirst() { lines.append(cont + part) }
+      let line = words(of: block)
+      var at = 0
+      for (number, part) in block.text.components(separatedBy: "\n").enumerated() {
+        let lead = String(repeating: "  ", count: rel) + (number == 0 ? "- " : "  ")
+        whole.append(NotebookWords(typed: (whole.text.isEmpty ? "" : "\n") + lead))
+        whole.append(line.part(NSRange(location: at, length: part.utf16.count)))
+        at += part.utf16.count + 1
+      }
     }
-    return lines.joined(separator: "\n")
+    return whole
   }
 
   @discardableResult
   func copySelectedBlocksAsMarkdown() -> Bool {
     let markdown = formatSelectedBlocksMarkdown()
-    guard !markdown.isEmpty else { return false }
-    let pb = editor.pasteboardProvider()
-    pb.clearContents()
-    pb.setString(markdown, forType: .string)
+    guard !markdown.text.isEmpty else { return false }
+    NotebookClipboard.write(markdown, to: editor.pasteboardProvider())
     status.stringValue = "Copied"
     return true
   }

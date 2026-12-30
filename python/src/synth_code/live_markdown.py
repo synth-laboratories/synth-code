@@ -17,7 +17,7 @@ from enum import Enum
 from .cells import cell_width, sanitize_text
 from .render_types import Row
 from .row_provenance import LineSource, SourcedText
-from .transcript_markdown import CODE_INDENT, parser
+from .transcript_markdown import CODE_INDENT, MATH_BLOCK, parser
 from .transcript_wrap import wrap_sourced
 
 __all__ = ["MARKDOWN_PARSER", "LiveMarkdown", "TailPart", "settled_markdown"]
@@ -65,12 +65,12 @@ def _settle_scan(text: str) -> tuple[int, bool, int]:
     tokens = [
         token
         for token in MARKDOWN_PARSER.parse(text)
-        if token.type == "fence" and token.map is not None
+        if token.type in {"fence", MATH_BLOCK} and token.map is not None
     ]
     fences = [token.map for token in tokens]
     open_fence = False
     fence_start = 0
-    if tokens and tokens[-1].level == 0:
+    if tokens and tokens[-1].level == 0 and tokens[-1].type == "fence":
         opener_line = tokens[-1].map[0]
         opener_end = _line_end(text, opener_line)
         open_fence = opener_end <= len(text) and not _has_fence_marker(text, opener_end)

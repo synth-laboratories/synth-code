@@ -90,6 +90,13 @@ def read_side(origin, *, force_refresh: bool = False, seams=None):
     return recover_side_route_credential(seams, force_refresh=force_refresh)
 
 
+def side_renewable(origin):
+    """Whether `read(origin, side=True)` hands out a side lease of ours. A side grant ends with its issuer."""
+    from . import side_grant
+
+    return renewable(origin) and side_grant.current(origin) is None
+
+
 def renewable(origin):
     """Whether `read(origin)` hands out the renewing Inkling session lease (SYN-6704).
 

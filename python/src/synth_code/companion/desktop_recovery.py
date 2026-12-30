@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Set
 from typing import Any
 
+from ..agent_incidents import resumable_providers
 from ..unanswered import UnansweredJournal
 from ..unfinished_work import resend, resume_work
 
@@ -50,7 +51,7 @@ def _identifier(value: str) -> bool:
 
 
 def _resume(client, owner: Mapping[str, Any], provider: str) -> dict[str, Any]:
-    if provider not in {pause["provider"] for pause in owner.get("provider_pauses") or ()}:
+    if provider not in resumable_providers(owner.get("provider_pauses") or ()):
         raise ValueError("provider_not_paused")
     resume_work(client, (provider,))
     return {"status": ""}

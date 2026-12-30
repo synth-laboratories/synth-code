@@ -389,13 +389,19 @@ class ProviderFrames:
     def complete_message(
         self, identity: object, text: str, *, phase: object = None
     ) -> None:
-        message = self.message(identity, phase)
+        # Text streams as an answer: that the step also calls a tool is known only at its end.
+        identity, settled = _identity(identity), None if phase is None else _phase(phase)
+        streamed = identity in self.messages
+        message = self.message(identity, MessagePhase.FINAL if streamed and settled is MessagePhase.COMMENTARY else phase)
         if message.stream_final:
             raise protocol("Provider repeated an item completion")
         prefix = "".join(message.parts)
         if not text.startswith(prefix):
             raise protocol("Completed message differs from its streamed prefix")
         self.message_delta(message.message_id, text[len(prefix) :])
+        if settled is not None and settled is not message.phase:
+            self.receipt_bytes += len(settled) - len(message.phase)
+            message.phase = settled
         self.send("message.completed", **(message.result() | {"stream_final": True}))
         message.stream_final = True
 
