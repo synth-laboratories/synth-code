@@ -34,6 +34,7 @@ use crate::step_loop::StepRole;
 use crate::turn_context::agents_md::{self, SessionAgents};
 use crate::turn_context::memory_index::{self, MemoryRead, SessionIndex};
 use crate::turn_context::research_record::{self, SessionBrief};
+use crate::turn_context::security_md;
 #[cfg(test)]
 use crate::step_loop::{SIDE_STEP_INSTRUCTIONS, STEP_INSTRUCTIONS};
 
@@ -41,7 +42,8 @@ use crate::step_loop::{SIDE_STEP_INSTRUCTIONS, STEP_INSTRUCTIONS};
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS turn_context_docs(
     run TEXT NOT NULL, turn TEXT NOT NULL, ord INTEGER NOT NULL, kind TEXT NOT NULL,
     role TEXT NOT NULL, path TEXT, origin TEXT, sha256 TEXT, state TEXT NOT NULL,
-    PRIMARY KEY(run,turn,ord));";
+    PRIMARY KEY(run,turn,ord));
+CREATE INDEX IF NOT EXISTS turn_context_docs_kind_role_path ON turn_context_docs(kind,role,path);";
 
 /// Migration step `playbook2_v1` (lane:playbook2): the playbook revision a turn used.
 pub(crate) const PLAYBOOK_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS turn_context_playbooks(
@@ -65,6 +67,8 @@ pub(crate) enum DocKind {
     /// A project `AGENTS.md` (workspace dir or an ancestor), core turns only, fixed at session
     /// start (SYN-6628).
     AgentsMd,
+    /// A `SECURITY.md` of the person or the project, every role, read again each turn (SUB-1538).
+    SecurityMd,
     /// The compact index of shipped guides ([`crate::guides::index`]), core turns only (SYN-6628).
     GuideIndex,
     /// A guide `read_guide` returned in full as a tool result; recorded `read`, never re-rendered
@@ -80,6 +84,7 @@ impl DocKind {
             Self::MemoryIndex => "memory_index",
             Self::ResearchRecord => "research_record",
             Self::AgentsMd => "agents_md",
+            Self::SecurityMd => "security_md",
             Self::GuideIndex => "guide_index",
             Self::Guide => "guide",
         }
@@ -92,6 +97,7 @@ impl DocKind {
             "memory_index" => Ok(Self::MemoryIndex),
             "research_record" => Ok(Self::ResearchRecord),
             "agents_md" => Ok(Self::AgentsMd),
+            "security_md" => Ok(Self::SecurityMd),
             "guide_index" => Ok(Self::GuideIndex),
             "guide" => Ok(Self::Guide),
             other => anyhow::bail!("turn_context_doc_kind_invalid: {other}"),
@@ -152,6 +158,8 @@ impl MissingReason {
 pub(crate) enum ReadFailure {
     /// A project file that was refused, unreadable or not text.
     ProjectFile(ProjectFileRefusal),
+    /// A `SECURITY.md` that was refused, too large, unreadable or not text.
+    SecurityFile(ProjectFileRefusal),
     /// The research-record store or file path was rejected as a symlink (SYN-6638).
     ResearchRecordSymlinkRejected,
     /// The research-record JSONL log or index failed strict schema/digest checks (SYN-6638).
@@ -165,7 +173,7 @@ impl ReadFailure {
         match self {
             Self::ProjectFile(ProjectFileRefusal::Unreadable) => "agents_md_unreadable",
             Self::ProjectFile(ProjectFileRefusal::NotUtf8) => "agents_md_not_utf8",
-            Self::ProjectFile(refusal) => refusal.as_str(),
+            Self::ProjectFile(refusal) | Self::SecurityFile(refusal) => refusal.as_str(),
             Self::ResearchRecordSymlinkRejected => "research_record_symlink_rejected",
             Self::ResearchRecordCorrupt => "research_record_corrupt",
             Self::ResearchRecordUnreadable => "research_record_unreadable",
@@ -448,6 +456,10 @@ pub(crate) fn record(tx: &Transaction, run: &str, turn: &str) -> Result<Option<M
     if crate::side_angel::owns_turn(tx, run, turn)? || crate::side_angel::manager::owns_turn(tx, run, turn)? {
         return Ok(None);
     }
+    // Nothing of the Mac but the package is in the context of a session in a box.
+    if crate::agent_box::session::boxed(tx, run)? {
+        return Ok(None);
+    }
     let recorded: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM turn_context_docs WHERE run=? AND turn=?)",
         params![run, turn],
@@ -487,9 +499,25 @@ pub(crate) fn record(tx: &Transaction, run: &str, turn: &str) -> Result<Option<M
             params![run, turn, ord as i64, doc.kind.as_str(), doc.role, path, origin, sha, state.as_str()],
         )?;
     }
+    let mut ord = docs.len() as i64;
+    // SUB-1538: every role reads them; the lines that stay on this Mac are not in what is recorded.
+    for file in security_md::read(tx, run)? {
+        let path = file.path.display().to_string();
+        let (sha, state) = match &file.read {
+            Ok(split) => (Some(crate::blobs::put(tx, run, split.shared.as_bytes())?.sha256), DocState::Used),
+            Err(refusal) => {
+                project_file_notice::record(tx, reader, &agents_md::owner_path(&file.path), *refusal)?;
+                (None, DocState::Failed(ReadFailure::SecurityFile(*refusal)))
+            }
+        };
+        tx.execute(
+            "INSERT INTO turn_context_docs VALUES(?,?,?,?,?,?,?,?,?)",
+            params![run, turn, ord, DocKind::SecurityMd.as_str(), docs[0].role, path, file.author.as_str(), sha, state.as_str()],
+        )?;
+        ord += 1;
+    }
     if role == StepRole::Side {
         if docs.first().is_some_and(|doc| doc.role == "advisor") {
-            let mut ord = docs.len() as i64;
             if record_research_record(tx, run, turn, ord)? {
                 ord += 1;
             }
@@ -500,7 +528,6 @@ pub(crate) fn record(tx: &Transaction, run: &str, turn: &str) -> Result<Option<M
     if role != StepRole::Core {
         return Ok(None);
     }
-    let mut ord = docs.len() as i64;
     let mut insert = |kind: DocKind, path: &str, origin: &str, sha: Option<&str>, state: &str| {
         let row = tx.execute(
             "INSERT INTO turn_context_docs VALUES(?,?,?,?,?,?,?,?,?)",
@@ -627,19 +654,28 @@ pub(crate) fn instructions(db: &Connection, run: &str, turn: &str, role: StepRol
     if role == StepRole::Side && crate::side_angel::owns_turn(db, run, turn)? {
         return Ok(crate::side_angel::REVIEW_INSTRUCTIONS.to_owned());
     }
+    if let Some(text) = crate::agent_box::session::instructions(db, run)? {
+        return Ok(text);
+    }
     let mut text = role.instructions().to_owned();
     let mut statement = db.prepare(
-        "SELECT d.kind,d.role,d.path,b.body FROM turn_context_docs d JOIN blobs b ON b.sha256=d.sha256
+        "SELECT d.kind,d.role,d.path,b.body,d.origin FROM turn_context_docs d JOIN blobs b ON b.sha256=d.sha256
          WHERE d.run=?1 AND d.turn=?2 AND d.state IN (?3,?4) ORDER BY d.ord",
     )?;
     let rendered = params![run, turn, DocState::Used.as_str(), DocState::Truncated.as_str()];
     let rows = statement.query_map(rendered, |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Vec<u8>>(3)?))
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Vec<u8>>(3)?, row.get::<_, Option<String>>(4)?))
     })?;
     for row in rows {
-        let (kind, role, path, body) = row?;
-        let body = String::from_utf8(body).context("turn_context_doc_utf8")?;
+        let (kind, role, path, body, origin) = row?;
+        let mut body = String::from_utf8(body).context("turn_context_doc_utf8")?;
         let kind = DocKind::from_storage(&kind)?;
+        if kind == DocKind::SecurityMd {
+            if body.trim().is_empty() {
+                continue;
+            }
+            body = security_md::render(security_md::Author::from_storage(origin.as_deref()), &body);
+        }
         let tag = kind.as_str();
         let heading = match kind {
             DocKind::AgentsMd => format!("Project instructions (AGENTS.md at {path}):\n"),
@@ -647,6 +683,7 @@ pub(crate) fn instructions(db: &Connection, run: &str, turn: &str, role: StepRol
             | DocKind::Playbook
             | DocKind::MemoryIndex
             | DocKind::ResearchRecord
+            | DocKind::SecurityMd
             | DocKind::GuideIndex
             | DocKind::Guide => {
                 String::new()
@@ -724,3 +761,6 @@ mod tests;
 
 #[cfg(test)]
 mod project_file_tests;
+
+#[cfg(test)]
+mod security_md_tests;

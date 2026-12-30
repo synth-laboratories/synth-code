@@ -9,10 +9,10 @@ from synth_code.views import PAIR_SEPARATOR, Card, Pill, Table, TableRow, pair_c
 
 __all__ = [
     "PAIR_SEPARATOR",
+    "VIEWS",
     "CaseOutcome",
     "CompareCode",
     "CompareError",
-    "VIEWS",
     "case_compare",
     "pair_key",
     "present",
@@ -229,6 +229,11 @@ def _ar_lanes(data: dict) -> Table:
 _LANE_ORDER = ("active", "settled", "failed", "abandoned")
 
 
+def _result_line(data: dict) -> str:
+    # Pre-evidence frames can contain a champion without a qualifying receipt.
+    return f"Result evidence · {data.get('result_evidence', 'unavailable')}"
+
+
 def _ar_summary(data: dict) -> Card:
     counts: dict[str, int] = {}
     for row in data.get("lanes", ()):
@@ -241,6 +246,7 @@ def _ar_summary(data: dict) -> Card:
         "Lanes: " + (" · ".join(f"{counts[state]} {said_words(state)}" for state in _LANE_ORDER if state in counts) or "none"),
         f"Critic verdicts: {len(data.get('verdicts', ()))} · replies applied: {len(data.get('replies', ()))}",
         "Budget: " + (f"paused ({data.get('pause_reason')})" if pause == "paused" else "running"),
+        _result_line(data),
     )
     return Card("AR run", lines)
 
@@ -258,6 +264,7 @@ def _ar_single(data: dict) -> Card:
     lines.extend(f"Blocker: {blocker}" for blocker in _run_blockers(data))
     champion = data.get("champion")
     lines.append("Champion: " + (f"{champion} ({data.get('champion_score')})" if champion else "none promoted"))
+    lines.append(_result_line(data))
     return Card(f"{data.get('mode', 'AR')} · {said_words(data.get('status') or 'no status')}", tuple(lines))
 
 

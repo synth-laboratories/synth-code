@@ -63,6 +63,69 @@ struct ReviewLine: Equatable {
   }
 }
 
+/// A rate-based bound from the exact proposed job, separate from any amount the provider later reports.
+struct ComputeBudget: Equatable {
+  enum Unit: String {
+    case cents = "usd_cents", credits = "compute_units", flat = "flat_rate"
+
+    func amount(_ value: Int) -> String {
+      switch self {
+      case .cents: return "$\(value / 100)." + String(format: "%02d", value % 100)
+      case .credits: return "\(value) compute units"
+      case .flat: return "Flat rate"
+      }
+    }
+  }
+
+  let host, name: String
+  let unit: Unit
+  let maximum, limit, rate: Int?
+  let seconds, billed, inputs, outputs: Int
+
+  init?(_ raw: Any?) {
+    guard let quote = raw as? Object, let unit = Unit(rawValue: str(quote, "unit")),
+          let host = quote["host"] as? String, let name = quote["name"] as? String,
+          [host, name].allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 && !$0.contains(where: \.isNewline) }),
+          let inputs = strictInt(quote["inputs"]), (0...64).contains(inputs),
+          let outputs = strictInt(quote["outputs"]), (0...32).contains(outputs),
+          let seconds = strictInt(quote["time_limit_seconds"]), (1...86_400).contains(seconds),
+          let billed = strictInt(quote["billed_seconds"]), (seconds...87_000).contains(billed) else { return nil }
+    if unit == .flat {
+      guard quote["cost_limit"] is NSNull, quote["cost_at_most"] is NSNull,
+            quote["rate_per_hour"] is NSNull else { return nil }
+      maximum = nil
+      limit = nil
+      rate = nil
+    } else {
+      guard let rate = strictInt(quote["rate_per_hour"]), (1...1_000_000).contains(rate),
+            let limit = strictInt(quote["cost_limit"]), (1...1_000_000).contains(limit),
+            let maximum = strictInt(quote["cost_at_most"]), maximum <= limit,
+            maximum == (rate * billed + 3599) / 3600 else { return nil }
+      self.maximum = maximum
+      self.limit = limit
+      self.rate = rate
+    }
+    self.host = host
+    self.name = name
+    self.unit = unit
+    self.seconds = seconds
+    self.billed = billed
+    self.inputs = inputs
+    self.outputs = outputs
+  }
+
+  var cap: String { limit.map { "Cost limit · " + unit.amount($0) } ?? "Flat rate · No per-job charge" }
+
+  var review: String {
+    var rows = [cap]
+    if let rate, let maximum {
+      rows.append("At most \(unit.amount(maximum)) at \(unit.amount(rate))/h · \(billed.formatted()) s billed allowance")
+    }
+    rows.append("Time limit \(seconds.formatted()) s · \(inputs) inputs · \(outputs) outputs")
+    return rows.joined(separator: "\n")
+  }
+}
+
 /// The request under review, as the bridge sends it.
 @MainActor
 struct ApprovalRequest {
@@ -81,6 +144,8 @@ struct ApprovalRequest {
   let title, access: String
   let path: String?
   let spendCap: String?
+  let paid: Bool
+  let compute: ComputeBudget?
   let others: Int
   let controlCharacters: Bool
   let form: ReviewLine.Form
@@ -91,6 +156,16 @@ struct ApprovalRequest {
   let details: [String]
   /// Whether Later answers this request, as it does the open offer of a pack. On any other it only closes the sheet.
   let takesLater: Bool
+  /// `Auto-approve Create file 1h`, where the runtime lets one approval stand for later requests of the same tool.
+  let standingLabel: String?
+  /// Whether one answer may approve this and every later request until the runtime stops.
+  let offersAll: Bool
+  /// `scout, Core, side agents`: whom that approval covers, the asking agent first. Nil when the runtime did not say.
+  let standingCovers: String?
+
+  static func needsPaidReview(_ card: Object) -> Bool {
+    str(card, "decision_kind") == "paid_proposal" || card["spend_cap"] != nil
+  }
 
   init?(_ card: Object) {
     guard let effect = card["effect"] as? String, let digest = card["digest"] as? String,
@@ -107,20 +182,36 @@ struct ApprovalRequest {
     path = named && target.contains("/") ? target : nil
     access = headline.access
     spendCap = card["spend_cap"] as? String
+    paid = Self.needsPaidReview(card)
+    compute = ComputeBudget(card["compute_quote"])
     others = card["others"] as? Int ?? 0
     controlCharacters = flag(card, "control_characters")
     var (count, ends) = (0, [(page: Int, end: Int)]())
+    var invalidPages = false
     for (part, own) in zip(parts, lines) {
-      guard let page = part["page"] as? Int else { return nil }
+      let page = strictInt(part["page"]) ?? 0
+      if page == 0 && !paid { return nil }
+      if page != ends.count + 1 || own.isEmpty { invalidPages = true }
       count += own.count
       ends.append((page, count == 0 ? 0 : read.after[count - 1]))
     }
     pages = ends
-    let cut = parts.contains { flag($0, "truncated") } || parts.count != card["total_pages"] as? Int
-    block = card["fault"] is String ? .unreadable : cut ? .cut(count) : str(card, "phase", "proposed") == "proposed" ? nil : .settled
+    let cut = parts.contains { flag($0, "truncated") } || parts.count != strictInt(card["total_pages"])
+    let invalidCharge = paid && (invalidPages || rows.isEmpty || spendCap?.isEmpty != false || spendCap == "Max charge unavailable")
+    let invalid = invalidCharge || card["fault"] is String || (card["compute_quote"] != nil && compute == nil)
+    block = invalid ? .unreadable : cut ? .cut(count) : str(card, "phase", "proposed") == "proposed" ? nil : .settled
     takesLater = strs(card, "allowed_choices").contains(ApprovalReviewSheet.Choice.later.rawValue)
+    standingLabel = !paid && compute == nil && strs(card, "allowed_choices").contains(ApprovalReviewSheet.Choice.standing.rawValue)
+      ? card["standing_label"] as? String : nil
+    standingCovers = standingLabel == nil ? nil : card["standing_covers"] as? String
+    offersAll = !paid && compute == nil && flag(card, "offers_all")
     details = [str(card, "action_summary"), "Request " + effect, "Run " + str(card, "run_id"), "SHA-256 " + digest]
   }
+
+  /// READ is how many rows, from the first on, have been on screen.
+  func canApprove(read: Int) -> Bool { block == nil && read == rows.count }
+  /// The pages whose last line is among them.
+  func pages(read: Int) -> [Int] { pages.filter { $0.end <= read }.map(\.page) }
 
   /// `Write · 51 added · 51 removed`: what it reaches and how much of it there is.
   var facts: String {
@@ -145,6 +236,8 @@ final class ReviewText: NSTextView {
   private static let margin = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
   private(set) var rows: [ReviewLine] = []
   private var starts: [Int] = []
+  /// The first unseen UTF-16 offset stays attached to the same text when the sheet reflows.
+  private var nextCharacter = 0
   private var gutter: CGFloat = 0
 
   static func make(_ rows: [ReviewLine]) -> ReviewText {
@@ -192,6 +285,11 @@ final class ReviewText: NSTextView {
       }
       let apart = style.mutableCopy() as! NSMutableParagraphStyle
       var font = Self.code
+      // A plain line has no sign. It goes on further in than any line starts, so that its end does not pass for a line.
+      if row.kind == .plain {
+        let space = row.text.prefix { $0 == " " }.count + 4
+        apart.headIndent = gutter + ceil((String(repeating: " ", count: space) as NSString).size(withAttributes: [.font: Self.code]).width)
+      }
       if case .skipped = row.kind {
         apart.paragraphSpacingBefore = index == 0 ? 0 : 8
         apart.paragraphSpacing = 8
@@ -260,22 +358,50 @@ final class ReviewText: NSTextView {
     if frame.origin != .zero { setFrameOrigin(.zero) }
   }
 
-  /// How many rows stand whole above Y.
-  func rows(above y: CGFloat) -> Int {
-    guard let last = rows.indices.last else { return 0 }
-    if frame(ofRow: last).maxY <= y + 1 { return rows.count }
-    return firstRow(at: y)
+  /// Its own height at the width it has. A scroll view makes the view itself at least as high as its window.
+  var textHeight: CGFloat { rows.isEmpty ? 34 : frame(ofRow: rows.count - 1).maxY + textContainerInset.height }
+
+  /// Follow consecutive, fully visible TextKit fragments, including wraps within a single row.
+  func read(after read: Int) -> Int {
+    let shown = visibleRect
+    guard shown.height > 20, let layoutManager, let textStorage, read < rows.count else { return read }
+    let origin = textContainerOrigin
+    while nextCharacter < textStorage.length {
+      let glyph = layoutManager.glyphIndexForCharacter(at: nextCharacter)
+      var range = NSRange()
+      let fragment = layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: &range)
+        .offsetBy(dx: origin.x, dy: origin.y)
+      guard fragment.height > 0, fragment.minY >= shown.minY, fragment.maxY <= shown.maxY,
+            fragment.minX >= shown.minX, fragment.maxX <= shown.maxX else { break }
+      let end = NSMaxRange(layoutManager.characterRange(forGlyphRange: range, actualGlyphRange: nil))
+      guard end > nextCharacter else { break }
+      nextCharacter = end
+    }
+    var completed = read
+    while completed < rows.count {
+      let end = completed + 1 < starts.count ? starts[completed + 1] : textStorage.length
+      guard end <= nextCharacter else { break }
+      if starts[completed] == end, !shown.contains(frame(ofRow: completed)) { break }
+      completed += 1
+    }
+    return completed
   }
 }
 
-/// Escape and ⌘. close the sheet and answer nothing, whatever its buttons do.
+/// Escape and ⌘. close the sheet and answer nothing, whatever its buttons do. ⌘Return approves and ⌘D denies, each as
+/// its button does and only while that button can be pressed; the wider approval has no key.
 @MainActor
 private final class ReviewPanel: NSPanel {
   var leave: () -> Void = {}
+  var approve: () -> Void = {}
+  var deny: () -> Void = {}
   override func sendEvent(_ event: NSEvent) {
     guard event.type == .keyDown else { return super.sendEvent(event) }
     switch (event.charactersIgnoringModifiers, event.modifierFlags.intersection([.command, .option, .control])) {
     case ("\u{1b}", []), (".", .command): leave()
+    // A key held down since before the sheet opened decides nothing.
+    case ("\r", .command) where !event.isARepeat: approve()
+    case ("d", .command) where !event.isARepeat: deny()
     default: super.sendEvent(event)
     }
   }
@@ -285,19 +411,31 @@ private final class ReviewPanel: NSPanel {
 /// after every page of them has been on screen; the runtime checks the digest and the pages again.
 @MainActor
 final class ApprovalReviewSheet: NSObject {
-  enum Choice: String { case deny, approve, later }
+  enum Choice: String { case deny, approve, later, standing = "grant_tool" }
   static let size = NSSize(width: 720, height: 560)
   static let least = NSSize(width: 420, height: 340)
-  static let moment: TimeInterval = 0.35
+  static let moment: TimeInterval = 0.05
 
   let panel: NSPanel
   let request: ApprovalRequest
   private let text: ReviewText
   let viewport = NSScrollView()
-  private let standing = label("", secondary: true)
+  private let progress = label("", secondary: true)
   private(set) lazy var later = Button("Later") { [weak self] in self?.finish(.later) }
   private(set) lazy var deny = Button("Deny") { [weak self] in self?.finish(.deny) }
   private(set) lazy var approve = Button("Approve") { [weak self] in self?.finish(.approve) }
+  private(set) lazy var always = request.standingLabel.map { name in Button(name) { [weak self] in self?.finish(.standing) } }
+  private(set) lazy var covers = request.standingCovers.map { names -> NSTextField in
+    let field = NSTextField(wrappingLabelWithString: names)
+    field.font = .systemFont(ofSize: 12)
+    field.textColor = WorkspaceType.muted
+    field.alignment = .right
+    field.maximumNumberOfLines = 2
+    field.toolTip = names
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    field.setContentHuggingPriority(.init(1), for: .horizontal)
+    return field
+  }
   private var ready = false
   private(set) var choice: Choice?
   private(set) var closings = 0
@@ -311,6 +449,8 @@ final class ApprovalReviewSheet: NSObject {
     self.panel = panel
     super.init()
     panel.leave = { [weak self] in self?.finish(nil) }
+    panel.approve = { [weak self] in self?.approve.performClick(nil) }
+    panel.deny = { [weak self] in self?.deny.performClick(nil) }
     panel.title = "Review"
     panel.isReleasedWhenClosed = false
     panel.autorecalculatesKeyViewLoop = true
@@ -319,9 +459,9 @@ final class ApprovalReviewSheet: NSObject {
     build()
   }
 
-  /// The pages whose last line has been on screen.
-  var pagesRead: [Int] { request.pages.filter { $0.end <= read }.map(\.page) }
-  var canApprove: Bool { request.block == nil && read == request.rows.count }
+  /// A purchase must show its complete terms, including the last line of the final page.
+  var pagesRead: [Int] { request.paid ? request.pages(read: read) : request.pages.map(\.page) }
+  var canApprove: Bool { request.paid ? request.canApprove(read: read) : request.block == nil }
 
   private func build() {
     guard let content = panel.contentView else { return }
@@ -346,6 +486,14 @@ final class ApprovalReviewSheet: NSObject {
       facts.textColor = WorkspaceType.muted
       rows.append(facts)
     }
+    if let quote = request.compute {
+      let budget = NSTextField(wrappingLabelWithString: quote.review)
+      budget.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+      budget.textColor = WorkspaceType.body
+      budget.setAccessibilityIdentifier("approval.compute.budget")
+      budget.isSelectable = true
+      rows.append(budget)
+    }
     if request.controlCharacters {
       let warning = NSTextField(wrappingLabelWithString: "Control characters, shown as symbols")
       warning.font = .systemFont(ofSize: 12)
@@ -369,8 +517,16 @@ final class ApprovalReviewSheet: NSObject {
     rows.append(viewport)
     rows.append(DetailsDisclosure(request.details))
     approve.isMain = true
-    standing.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-    let actions = stack([standing, NSView(), later, deny, approve], spacing: 8)
+    approve.toolTip = "Approve · ⌘↩"
+    deny.toolTip = "Deny · ⌘D"
+    progress.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    if let always {
+      always.setAccessibilityHelp(request.standingCovers)
+      always.setContentCompressionResistancePriority(.required, for: .horizontal)
+      let names: NSView = covers ?? NSView()
+      rows.append(stack([names, always], spacing: 8))
+    }
+    let actions = stack([progress, NSView(), later, deny, approve], spacing: 8)
     for button in [later, deny, approve] { button.setContentCompressionResistancePriority(.required, for: .horizontal) }
     rows.append(actions)
     let column = stack(rows, vertical: true, spacing: 4)
@@ -378,7 +534,8 @@ final class ApprovalReviewSheet: NSObject {
     column.translatesAutoresizingMaskIntoConstraints = false
     column.setCustomSpacing(12, after: rows[rows.firstIndex(of: viewport)! - 1])
     column.setCustomSpacing(8, after: viewport)
-    column.setCustomSpacing(12, after: rows[rows.count - 2])
+    column.setCustomSpacing(12, after: rows[rows.firstIndex(of: viewport)! + 1])
+    column.setCustomSpacing(always == nil ? 12 : 8, after: rows[rows.count - 2])
     content.addSubview(column)
     rows.forEach { $0.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true }
     NSLayoutConstraint.activate([
@@ -399,6 +556,7 @@ final class ApprovalReviewSheet: NSObject {
   /// No key or click counts until the request has been on screen for a moment.
   func open() {
     ready = true
+    moved()
     face()
   }
 
@@ -406,11 +564,8 @@ final class ApprovalReviewSheet: NSObject {
     // Before the first layout the text has no width and no line of it was seen.
     guard viewport.contentView.bounds.height > 20, viewport.contentView.bounds.width > 100 else { return }
     text.fit(viewport.contentView.bounds.width)
-    let shown = text.visibleRect
-    guard shown.height > 20 else { return }
-    let seen = text.rows(above: shown.maxY)
-    // A jump over lines that were never on screen does not count as reading them.
-    if seen > read, text.rows(above: shown.minY) <= read { read = seen }
+    guard text.visibleRect.height > 20 else { return }
+    if !request.paid || ready { read = text.read(after: read) }
     face()
   }
 
@@ -418,14 +573,14 @@ final class ApprovalReviewSheet: NSObject {
     deny.isEnabled = ready
     later.isEnabled = ready || !request.takesLater
     approve.isEnabled = ready && canApprove
-    let left = request.rows.count - read
-    standing.stringValue = request.block?.words ?? (left == 0 ? "" : left == 1 ? "1 line left" : "\(left.formatted()) lines left")
-    standing.textColor = request.block == nil ? WorkspaceType.muted : StateTone.warn.color
-    standing.toolTip = standing.stringValue
+    always?.isEnabled = ready && canApprove
+    progress.stringValue = request.block?.words ?? (request.paid ? "\(read) / \(request.rows.count)" : "")
+    progress.textColor = request.block == nil ? WorkspaceType.muted : StateTone.warn.color
+    progress.toolTip = progress.stringValue
   }
 
   private func finish(_ choice: Choice?) {
-    guard choice != .approve || canApprove else { return }
+    guard ![.approve, .standing].contains(choice) || canApprove else { return }
     self.choice = choice == .later && !request.takesLater ? nil : choice
     closings += 1
     NSApp.stopModal()

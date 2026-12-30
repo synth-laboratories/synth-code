@@ -1,5 +1,17 @@
 import AppKit
 
+/// Horizontal-only nested scroll view that forwards vertical trackpad/wheel scrolling to the outer transcript.
+final class HorizontalPassThroughScrollView: NSScrollView {
+  override func scrollWheel(with event: NSEvent) {
+    let dx = abs(event.scrollingDeltaX), dy = abs(event.scrollingDeltaY)
+    if dy > dx || !hasHorizontalScroller {
+      nextResponder?.scrollWheel(with: event)
+    } else {
+      super.scrollWheel(with: event)
+    }
+  }
+}
+
 /// How wide the columns of a table stand. Every number is in points and holds the cell's padding.
 enum ColumnFit {
   /// The widest a column gets while the table scrolls: longer text wraps.
@@ -82,7 +94,7 @@ final class ConversationTable: NSView {
   }
 
   private func scroll(width: CGFloat, total: CGFloat, height: CGFloat) {
-    let box = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: height + Self.scrollerRoom))
+    let box = HorizontalPassThroughScrollView(frame: NSRect(x: 0, y: 0, width: width, height: height + Self.scrollerRoom))
     box.drawsBackground = false
     box.hasHorizontalScroller = true
     // An overlay scroller is gone until the box is scrolled, and then nothing says that there is more.

@@ -8,26 +8,34 @@ from __future__ import annotations
 import curses
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .cells import wrap_cells
-from .context_transparency import short_digest
-from .panel_script_sources import decide, project_script
-from .panel_script_types import Choice, ProjectScript
 from .render_types import Row
-from .surface_lua import SurfaceLuaError
+
+if TYPE_CHECKING:
+    from .panel_script_types import ProjectScript
 
 __all__ = ("PanelScript", "entry", "waiting")
 
-_ANSWERS = ((Choice.OFF, "Keep off"), (Choice.ALLOWED, "Allow"))
-_STATES = {Choice.WAITING: "waiting", Choice.ALLOWED: "allowed", Choice.OFF: "off"}
+_STATES = {"waiting": "waiting", "allowed": "allowed", "off": "off"}
 
 
 def _title(script: ProjectScript) -> str:
-    return f"Project panel script · {_STATES[script.choice]}"
+    return f"Project panel script · {_STATES[script.choice.value]}"
 
 
 def entry(workspace: Path) -> ProjectScript | None:
     """The project's script for `/permissions`. One that cannot be read never runs, and `/blocks` says why."""
+    if not (workspace / ".synth-code" / "panels.lua").exists():
+        # Fast path when no project script exists: avoids importing panel_script_sources/surface_lua at attach.
+        try:
+            (workspace / ".synth-code" / "panels.lua").lstat()
+        except OSError:
+            return None
+    from .panel_script_sources import project_script
+    from .surface_lua import SurfaceLuaError
+
     try:
         return project_script(workspace)
     except SurfaceLuaError:
@@ -37,7 +45,11 @@ def entry(workspace: Path) -> ProjectScript | None:
 def waiting(workspace: Path) -> PanelScript | None:
     """The question the person has not answered for these bytes."""
     script = entry(workspace)
-    return PanelScript(script) if script is not None and script.choice is Choice.WAITING else None
+    if script is None:
+        return None
+    from .panel_script_types import Choice
+
+    return PanelScript(script) if script.choice is Choice.WAITING else None
 
 
 @dataclass(slots=True)
@@ -56,12 +68,14 @@ class PanelScript:
         return _title(self.script)
 
     def rows(self, width: int, height: int) -> list[Row]:
+        from .context_transparency import short_digest
+
         shown = [piece for line in self.script.source.source.expandtabs(2).split("\n")
                  for piece in (wrap_cells(_plain(line), max(1, width - 4)) or [""])]
         head = [Row("brand", self.label),
                 Row("muted", f"{self.script.source.name} · {short_digest(self.script.source.sha256)}")]
         answers = [Row("selection" if place == self.answer else "detail", text)
-                   for place, (_, text) in enumerate(_ANSWERS)]
+                   for place, text in enumerate(("Keep off", "Allow"))]
         position = 1
         self._page = max(1, height - len(head) - len(answers) - position)
         self.top = max(0, min(self.top, len(shown) - self._page))
@@ -79,7 +93,11 @@ class PanelScript:
             case curses.KEY_LEFT | curses.KEY_RIGHT | 9:
                 self.answer = 1 - self.answer
             case 10 | 13:
-                self.script = decide(self.script, _ANSWERS[self.answer][0])
+                from .panel_script_sources import decide
+                from .panel_script_types import Choice
+
+                choices = (Choice.OFF, Choice.ALLOWED)
+                self.script = decide(self.script, choices[self.answer])
                 return True
         self.top = max(0, self.top)
         return False

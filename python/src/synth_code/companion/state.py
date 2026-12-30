@@ -4,6 +4,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+from ..agent_accounts import Connection, by_provider
+from ..agent_labels import SIGN_IN_REQUIRED
 from .storage import Local, canonical, decode, key
 
 
@@ -80,6 +82,8 @@ class Session:
 # Project reason, journal receipt and next action without echoing provider payloads.
 _REASONS = {
     "provider.paused": ("inference_paused", "inspect_access"),
+    "provider.signed_out": ("signed_out", "inspect_access"),
+    "provider.not_connected": ("not_connected", "inspect_access"),
     "provider.refused": ("provider_denied", "inspect_access"),
     "provider.failed": ("inference_failed", "inspect_receipt"),
     "effect.in_doubt": ("effect_unconfirmed", "reconcile"),
@@ -137,6 +141,15 @@ def _checkpoint_reason(outcome):
     return "review_blocked", "inspect_checkpoint"
 
 
+def _pause_reason(pause):
+    """Only a resume ends a pause for a used allowance, and only the account ends a wait for its sign-in."""
+    if pause.get("reason") != SIGN_IN_REQUIRED:
+        return _REASONS["provider.paused"]
+    account = by_provider(str(pause.get("provider")))
+    by_key = account is not None and account.connection is Connection.API_KEY
+    return _REASONS["provider.not_connected" if by_key else "provider.signed_out"]
+
+
 def recovery(events, *, healthy=False, current=None):
     """Only an incident's own resolution or a superseding review can retire it."""
     resolved = set()
@@ -159,7 +172,7 @@ def recovery(events, *, healthy=False, current=None):
             continue
         if ref in resolved:
             continue
-        info = _REASONS.get(kind)
+        info = _pause_reason(body) if kind == "provider.paused" else _REASONS.get(kind)
         if kind == "advisor.checkpoint":
             info = _checkpoint_reason(body.get("outcome"))
         if kind == "advisor.refused" and isinstance(body.get("reason"), str):
@@ -238,7 +251,8 @@ def summarize(client, owner, bound):
         reason = ("review_not_queued", checkpoint, "inspect_checkpoint")
     elif paused:
         pause = max(paused, key=lambda p: p["seq"])
-        reason = ("inference_paused", pause["seq"], "inspect_access")
+        word, action = _pause_reason(pause)
+        reason = (word, pause["seq"], action)
     elif any(n.get("state") == "blocked" for n in owner.get("nodes", ())):
         reason = ("child_blocked", cursor, "inspect_child")
     elif any(a["phase"] in {"unknown", "refused"} for a in activity):

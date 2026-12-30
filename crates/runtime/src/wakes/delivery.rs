@@ -64,7 +64,7 @@ pub(super) struct NewDelivery<'a> {
 pub(super) fn trigger_identity(trigger: &Trigger, fallback_seq: i64) -> (i64, &str) {
     match trigger {
         Trigger::Signal { kind, seq } => (*seq, kind.as_str()),
-        Trigger::Deadline { at_ms } => (*at_ms, "deadline"),
+        Trigger::Deadline { at_ms, .. } => (*at_ms, "deadline"),
         Trigger::Monitor(_) => (fallback_seq, "monitor"),
     }
 }
@@ -422,7 +422,7 @@ pub(super) fn mark_role_removed(
             ],
         )?;
         let trigger = if trigger_kind == "deadline" {
-            Trigger::Deadline { at_ms: trigger_seq }
+            Trigger::Deadline { at_ms: trigger_seq, by: None }
         } else {
             Trigger::Signal { kind: trigger_kind, seq: trigger_seq }
         };

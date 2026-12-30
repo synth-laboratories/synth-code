@@ -1,12 +1,12 @@
-# Synth Code 0.0.7 · Unified local research workspace
+# Synth Code 0.0.8 · Unified local research workspace
 
-Synth Code 0.0.7 unifies coding agents and the local research notebook in one accountless-safe macOS app. A personal workspace opens on first launch without a Synth account, and the floating pill stays hidden until you open it. Once you have used a coding session, the app connects to it at launch, looks for updates and reads your usage limits. Run with `--offline` or `SYNTH_CODE_OFFLINE=1` to keep background account refresh, update checks, and global shortcut registration disabled while using all local notebook, agent, proof, experiment, and manuscript workflows. Pass `--standalone-notebook` to launch the notebook shell without the unified coding host. The sharing site, feed, hosted agents, and Index are separate projects.
+Synth Code 0.0.8 unifies coding agents and the local research notebook in one accountless-safe macOS app. A personal workspace opens on first launch without a Synth account, and the floating pill stays hidden until you open it. Once you have used a coding session, the app connects to it at launch, looks for updates and reads your usage limits. Run with `--offline` or `SYNTH_CODE_OFFLINE=1` to keep background account refresh, update checks, and global shortcut registration disabled while using all local notebook, agent, proof, experiment, and manuscript workflows. Pass `--standalone-notebook` to launch the notebook shell without the unified coding host. The sharing site, feed, hosted agents, and Index are separate projects.
 
-## What's new in 0.0.7
+## What's new in 0.0.8
 
 - **Unified desktop shell:** Switch between **Agents**, **Notebook**, and **Split** in one window with workspace sync that defers switching when a notebook draft is unsaved and combines coding approvals, waiting questions, and notebook reviews into one pending count.
 - **Codex / GPT, Inkling, live agents, scoped MCP tools, and loopback models:** Run reviewed turns with **Codex / GPT** (`gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-5.4`, `gpt-5.3-codex`, etc. via ChatGPT OAuth) or **Inkling** (`inkling-2-mini` via Shoal / Synth), dispatch to an active coding agent with fail-closed grant-scoped notebook MCP tools, or run offline against local loopback servers (**Ollama**, **MLX**, **llama.cpp**) inside an isolated ephemeral child subprocess.
-- **Research actions & investigation history:** Run **Find counterexample**, **Formalize in Lean**, **Design experiment**, **Explain result**, and **Draft manuscript section** from saved selections in **⌘K**, and browse the cross-object Investigation History Timeline (`research/history`).
+- **Research actions & investigation history:** Run **Find counterexample**, **Formalize in Lean**, **Design experiment**, **Explain result**, and **Draft manuscript section** from saved selections in **Jump to…**, and browse the cross-object Investigation History Timeline (`research/history`).
 - **Editor, graph, and layout ergonomics:** Persistent local stdio worker, structured Markdown/Roam paste (`outline/paste_blocks`) with 1-step Undo, 1,000-block windowed outline, unlinked mention discovery and 1-click `[[Page]]` promotion, resizable persisted Sidebar/Split/Inspector panels (compact `960px` to wide `2560px+`), and unified light/dark semantic tokens.
 - **Research inspectors:** Experiment parameter widgets, static AST DAG, reactive re-run plan, passive `.ipynb` bridge, and multi-run comparison; 4-state Theory epistemic strip, dependency graph, and staleness cascade; Paper reverse evidence traceability (`paper/trace_evidence`), offline inline KaTeX diagnostics, `.bib` picker, consistency audit, and allowlisted `pdflatex`/`xelatex`/`lualatex` builds; Roam JSON/EDN dry-run previews, local revision history, and pre-import portable package verification.
 - **Portable runtime discovery:** Owner-only `tools/configure` resolution for Python, Lean, TeX Live, model providers (`SYNTH_NOTEBOOK_PROVIDER`), and optional local runtimes, saved in the owner profile (see [storage](#portable-runtime-discovery-storage-and-recovery)), with zero hardcoded machine paths.
@@ -28,10 +28,11 @@ Synth Code 0.0.7 unifies coding agents and the local research notebook in one ac
 | Keys | Action |
 | --- | --- |
 | ⌥⌘1, ⌥⌘2, ⌥⌘3 | Agents, Notebook, Split |
-| ⌘O, ⇧⌘N | Open a project, create a notebook |
+| ⌘O, ⇧⌘N | Open a project or open a new window. In the standalone notebook, ⇧⌘N creates a notebook. |
 | ⌘0, ⌥⌘0 | Toggle the sidebar, focus its current item |
 | ↑, ↓, Return, Escape in the sidebar | Move, activate, or return to the previous editing position |
-| ⌘K | Jump to a local object or run a selection/research command. Return opens the result. Shift-Return opens a notebook reference beside the editor. Escape returns to the draft. |
+| ⌘K | Search the workspace for threads, projects, files, pages and saved views. |
+| ⇧⌘K | Open **Jump to…** for a local object or a research command. The standalone notebook uses ⌘K for this menu. Return opens the result. Shift-Return opens a notebook reference beside the editor. Escape returns to the draft. |
 | ⌥⌘I, ⌥⌘R | Toggle the inspector, open reading view |
 | ⌘E, ⌥⌘T | Files and changes, open Terminal for the selected folder |
 | ⇧⌘D | Quick capture |
@@ -55,7 +56,7 @@ Promote a block in place to keep its identity, date, and author. Record assumpti
 
 ### Research command palette actions
 
-Select a saved block or passage, then press **⌘K** to run **Ask**, **Fork**, **Pin**, or **Review**, or choose a specialized research action bound to the exact selection and project revision:
+Select a saved block or passage and open **Jump to…**. The menu offers **Ask**, **Fork**, **Pin** and **Review**, along with research actions tied to the selection and project revision.
 
 - **Find counterexample** — probe assumptions and boundary cases against the selected claim.
 - **Formalize in Lean** — draft a scoped Lean declaration and hypotheses from the selected passage.
@@ -82,7 +83,7 @@ The preview displays the exact selection, revision, and inputs before dispatch. 
 
 ## Research workflows
 
-**Proof.** In the example notebook, open **Two reports** and use **⌘K** to find `TwoReport.two_type_advantage`. In **Proof**, a 4-state epistemic strip tracks four distinct facts: (1) formal Lean check status, (2) axiom and assumption scope, (3) separate human correspondence review (`agrees`, `disagrees`, `uncertain`), and (4) open question resolution. Review the statement, dependencies, and toolchain before running Lean, inspect the axiom report, and record correspondence independently. The restricted example has two equally likely types, on-support constraints, and doubled monetary units. Its randomized revenue is 9/4 and its deterministic upper bound is 2. The general question remains open.
+**Proof.** In the example notebook, open **Two reports** and use **Jump to…** to find `TwoReport.two_type_advantage`. In **Proof**, a 4-state epistemic strip tracks four distinct facts: (1) formal Lean check status, (2) axiom and assumption scope, (3) separate human correspondence review (`agrees`, `disagrees`, `uncertain`), and (4) open question resolution. Review the statement, dependencies, and toolchain before running Lean, inspect the axiom report, and record correspondence independently. The restricted example has two equally likely types, on-support constraints, and doubled monetary units. Its randomized revenue is 9/4 and its deterministic upper bound is 2. The general question remains open.
 
 **Experiment.** In **Craftax R1**, open `craftax-r1.json`. Inspect the denominator, matched worlds, losses, and ties, and compare the constructed `false-gain.json` and `failed.json` controls. Before running a Python cell, inspect the inline parameter diff preview alongside inputs, timeout, and output bounds; compare outputs across multiple saved runs using multi-run comparison. Select plotted rows, ask about that subset, or save a linked question. Review the output and caption before pinning a vector PDF figure. The 29 retained pairs share one evaluation seed and do not measure variation across seeds.
 

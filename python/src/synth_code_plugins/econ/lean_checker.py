@@ -74,6 +74,7 @@ _REFUSALS: Mapping[str, LeanCode] = {
     CheckRefusal.KERNEL_GAVE_UP: LeanCode.KERNEL_GAVE_UP,
     CheckRefusal.NO_DIAGNOSTIC: LeanCode.NO_DIAGNOSTIC,
     CheckRefusal.NO_TARGET: LeanCode.TARGET_MISSING,
+    CheckRefusal.SECOND_KERNEL: LeanCode.SECOND_KERNEL_REFUSED,
     CheckRefusal.UNFINISHED: LeanCode.UNFINISHED,
     StopReason.KILLED: LeanCode.LEAN_KILLED,
     StopReason.DID_NOT_RUN: LeanCode.LEAN_DID_NOT_RUN,

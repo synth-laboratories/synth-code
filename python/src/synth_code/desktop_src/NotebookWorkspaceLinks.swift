@@ -48,6 +48,10 @@ struct NotebookLink: Codable, Equatable {
     }
   }
 
+  func moved(by offset: Int) -> NotebookLink {
+    NotebookLink(start: start + offset, end: end + offset, kind: kind, state: state, label: label, pageID: pageID, blockID: blockID)
+  }
+
   /// The link as it was typed in TEXT, or nil when the text is another one.
   func token(in text: String) -> String? {
     let source = text as NSString
@@ -77,14 +81,46 @@ extension NSAttributedString.Key {
 /// Lies over the words of a link. The words are drawn by the row, and the click never reaches the row.
 @MainActor
 final class NotebookLinkButton: NSButton {
+  private var hovered = false
+
   convenience init(_ link: NotebookLink, number: Int, target: AnyObject, action: Selector) {
     self.init(title: "", target: target, action: action)
     isBordered = false
     isTransparent = true
+    wantsLayer = true
+    layer?.cornerRadius = 4
     tag = number
     toolTip = link.lead == .create ? "New page" : nil
     setAccessibilityRole(.link)
     setAccessibilityLabel(link.action)
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    trackingAreas.forEach(removeTrackingArea)
+    addTrackingArea(NSTrackingArea(
+      rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+      owner: self, userInfo: nil))
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    hovered = true
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.backgroundColor = NotebookWorkspace.ink.withAlphaComponent(0.11).cgColor
+    }
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    hovered = false
+    layer?.backgroundColor = nil
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    guard hovered else { return }
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.backgroundColor = NotebookWorkspace.ink.withAlphaComponent(0.11).cgColor
+    }
   }
 
   override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
@@ -110,6 +146,24 @@ struct NotebookRowLines {
   var drop: CGFloat {
     guard storage.length > 0 else { return 0 }
     return max(0, manager.location(forGlyphAt: 0).y - manager.defaultBaselineOffset(for: .systemFont(ofSize: 14)))
+  }
+
+  /// With the boxes around code and cells.
+  @MainActor var height: CGFloat {
+    var bottom = manager.usedRect(for: container).maxY
+    storage.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+      let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+      for box in (value as? NSParagraphStyle)?.textBlocks ?? [] {
+        bottom = max(bottom, manager.boundsRect(for: box, glyphRange: glyphs).maxY)
+      }
+    }
+    return bottom
+  }
+
+  @MainActor func draw(in area: NSRect) {
+    let glyphs = manager.glyphRange(forBoundingRect: area, in: container)
+    manager.drawBackground(forGlyphRange: glyphs, at: .zero)
+    manager.drawGlyphs(forGlyphRange: glyphs, at: .zero)
   }
 
   /// The character that starts nearest to POINT.
@@ -177,6 +231,22 @@ extension NotebookWorkspace {
     request("page-from-link", pageID: pageID, blockID: blockID, text: token, suffix: beside ? "beside" : nil)
   }
 
+  /// Makes the page NAME and the link to it from the words typed after `[[`, as one change. The line is saved first as it
+  /// was typed, so that undo goes back to it. The person stays in the line.
+  func linkNewPage(_ name: String) {
+    guard let trigger = powerState.autocompleteTrigger, !busy, draftConflict == nil else { return }
+    dismissAutocomplete()
+    let (project, page, typed) = (generation, state.pageID, editor.string)
+    afterSave { [weak self] in
+      guard let self, self.generation == project, page == nil || self.state.pageID == page, self.editor.string == typed,
+        let block = self.state.blockID
+      else { return }
+      let place = NotebookInlineAutocomplete.replacementRange(in: typed, for: trigger)
+      self.editor.insertText(trigger.openToken + name + trigger.closeToken, replacementRange: place)
+      self.request("link-new-page", pageID: self.state.pageID, blockID: block, text: self.editor.string, suffix: name)
+    }
+  }
+
   /// Goes on with a link that had to wait for a saved draft or for its new page.
   func followPendingLink() -> Bool {
     guard let waiting = pendingLink else { return false }
@@ -211,39 +281,206 @@ struct NotebookPendingLink: Equatable {
   let creates: Bool
 }
 
-/// Under the blocks of a page: the blocks elsewhere that link to it.
+/// Under the blocks of a page: the blocks elsewhere that link to it, grouped by source page.
 @MainActor
 final class NotebookReferencesRow: NSTableCellView {
-  static let headingHeight: CGFloat = 44
+  private struct PageGroup {
+    let pageID: String
+    let title: String
+    let matchIndices: [Int]
+  }
+
+  static let headingHeight: CGFloat = 68
   static let rowHeight: CGFloat = 52
+  private let toggleButton = NSButton()
   private let title = NSTextField(labelWithString: "Linked references")
+  private let countBadge = NSTextField(labelWithString: "")
+  private let countCapsule = NSView()
+  private var groups: [PageGroup] = []
+  private var groupButtons: [NSButton] = []
+  private var collapsedGroups = Set<String>()
+  private var sectionCollapsed = false
+  private var matches: [NotebookMatch] = []
   private var results: [NotebookResultRow] = []
+  private var openHandler: ((NotebookMatch, Bool) -> Void)?
   override var isFlipped: Bool { true }
 
   static func height(_ count: Int) -> CGFloat { headingHeight + CGFloat(count) * rowHeight + 12 }
 
   init(_ matches: [NotebookMatch], open: @escaping (NotebookMatch, Bool) -> Void) {
+    self.matches = matches
+    self.openHandler = open
     super.init(frame: .zero)
+
+    toggleButton.isBordered = false
+    toggleButton.target = self
+    toggleButton.action = #selector(toggleSection)
+    toggleButton.contentTintColor = NotebookWorkspace.quiet
+    toggleButton.setAccessibilityLabel("Collapse linked references")
+    addSubview(toggleButton)
+
     title.font = .systemFont(ofSize: 12, weight: .semibold)
     title.textColor = NotebookWorkspace.quiet
     addSubview(title)
+
+    countCapsule.wantsLayer = true
+    countCapsule.layer?.cornerRadius = 8
+    countBadge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+    countBadge.textColor = NotebookWorkspace.ink
+    countBadge.alignment = .center
+    countBadge.stringValue = String(matches.count)
+    countCapsule.addSubview(countBadge)
+    addSubview(countCapsule)
+
+    // Group matches by source page while preserving first-seen order.
+    var order: [String] = []
+    var byPage: [String: (title: String, indices: [Int])] = [:]
+    for (idx, match) in matches.enumerated() {
+      let key = match.pageID.isEmpty ? match.title : match.pageID
+      if byPage[key] == nil {
+        order.append(key)
+        byPage[key] = (match.title, [idx])
+      } else {
+        byPage[key]?.indices.append(idx)
+      }
+    }
+    groups = order.compactMap { key in
+      byPage[key].map { PageGroup(pageID: key, title: $0.title, matchIndices: $0.indices) }
+    }
+
+    groupButtons = groups.enumerated().map { index, group in
+      let btn = NSButton(title: "", target: self, action: #selector(toggleGroup(_:)))
+      btn.isBordered = false
+      btn.bezelStyle = .accessoryBarAction
+      btn.wantsLayer = true
+      btn.layer?.cornerRadius = 6
+      btn.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+      btn.lineBreakMode = .byTruncatingTail
+      btn.tag = index
+      btn.toolTip = NotebookDay.shown(group.title, .long)
+      addSubview(btn)
+      return btn
+    }
+
     results = matches.map { match in
       let row = NotebookResultRow(match: match)
       row.activate = { beside in open(match, beside) }
       addSubview(row)
       return row
     }
+    refreshToggleVisuals()
   }
 
   required init?(coder: NSCoder) { fatalError("Reference rows are built in code") }
 
+  private func refreshToggleVisuals() {
+    toggleButton.image = NSImage(
+      systemSymbolName: sectionCollapsed ? "chevron.right" : "chevron.down",
+      accessibilityDescription: nil
+    )?.withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
+    toggleButton.setAccessibilityLabel(sectionCollapsed ? "Expand linked references" : "Collapse linked references")
+
+    let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      countCapsule.layer?.backgroundColor = NotebookWorkspace.chosenGround.cgColor
+    }
+    for (idx, group) in groups.enumerated() where groupButtons.indices.contains(idx) {
+      let btn = groupButtons[idx]
+      let collapsed = collapsedGroups.contains(group.pageID)
+      let shown = NotebookDay.shown(group.title, .short)
+      let label = shown.count > 24 ? String(shown.prefix(23)) + "…" : shown
+      btn.title = " \(collapsed ? "▸" : "▾") \(label) · \(group.matchIndices.count) "
+      btn.contentTintColor = collapsed ? NotebookWorkspace.quiet : NotebookWorkspace.ink
+      btn.setAccessibilityLabel("\(collapsed ? "Expand" : "Collapse") \(shown), \(group.matchIndices.count)")
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        btn.layer?.backgroundColor = (collapsed
+          ? NotebookWorkspace.softSurfaceColor(dark: dark)
+          : NotebookWorkspace.chosenGround).cgColor
+      }
+      btn.isHidden = sectionCollapsed
+    }
+    for (idx, row) in results.enumerated() {
+      let match = matches[idx]
+      let key = match.pageID.isEmpty ? match.title : match.pageID
+      row.isHidden = sectionCollapsed || collapsedGroups.contains(key)
+    }
+    needsLayout = true
+    needsDisplay = true
+  }
+
+  @objc private func toggleSection() {
+    sectionCollapsed.toggle()
+    refreshToggleVisuals()
+  }
+
+  @objc private func toggleGroup(_ sender: NSButton) {
+    guard groups.indices.contains(sender.tag) else { return }
+    let group = groups[sender.tag]
+    if NSApp.currentEvent?.modifierFlags.contains(.shift) == true,
+      let firstIdx = group.matchIndices.first, matches.indices.contains(firstIdx)
+    {
+      openHandler?(matches[firstIdx], true)
+      return
+    }
+    if !collapsedGroups.insert(group.pageID).inserted { collapsedGroups.remove(group.pageID) }
+    refreshToggleVisuals()
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    refreshToggleVisuals()
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    super.draw(dirtyRect)
+    let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    NotebookWorkspace.hairlineColor(dark: dark).setFill()
+    NSRect(x: 26, y: 10, width: max(0, bounds.width - 34), height: 1).fill()
+
+    guard !sectionCollapsed else { return }
+    // Subtle vertical Roam guide rails connecting visible reference rows per source page.
+    let guideColor = NotebookWorkspace.ink.withAlphaComponent(dark ? 0.32 : 0.24)
+    guideColor.setFill()
+    for group in groups where !collapsedGroups.contains(group.pageID) {
+      let frames = group.matchIndices.compactMap { idx -> NSRect? in
+        guard results.indices.contains(idx), !results[idx].isHidden else { return nil }
+        return results[idx].frame
+      }
+      guard let first = frames.first, let last = frames.last else { continue }
+      NSRect(x: 27, y: first.minY + 6, width: 1.5, height: max(0, last.maxY - first.minY - 12)).fill()
+    }
+  }
+
   override func layout() {
     super.layout()
-    title.frame = NSRect(x: 33, y: 20, width: max(0, bounds.width - 41), height: 17)
-    for (index, row) in results.enumerated() {
-      row.frame = NSRect(
-        x: 26.5, y: Self.headingHeight + CGFloat(index) * Self.rowHeight, width: max(0, bounds.width - 33),
-        height: Self.rowHeight)
+    toggleButton.frame = NSRect(x: 16, y: 18, width: 16, height: 18)
+    title.sizeToFit()
+    title.frame = NSRect(x: 33, y: 19, width: min(ceil(title.frame.width), max(0, bounds.width - 80)), height: 17)
+    let badgeWidth = max(20, ceil(countBadge.fittingSize.width) + 10)
+    countCapsule.frame = NSRect(x: title.frame.maxX + 8, y: 19, width: badgeWidth, height: 17)
+    countBadge.frame = NSRect(x: 0, y: 1, width: badgeWidth, height: 15)
+
+    var chipX: CGFloat = 33
+    let maxChipX = max(33, bounds.width - 12)
+    for btn in groupButtons {
+      let width = min(ceil(btn.fittingSize.width) + 4, max(0, maxChipX - chipX))
+      if width < 28 || sectionCollapsed {
+        btn.isHidden = true
+      } else {
+        btn.isHidden = false
+        btn.frame = NSRect(x: chipX, y: 41, width: width, height: 21)
+        chipX += width + 6
+      }
+    }
+
+    var rowY = Self.headingHeight
+    for group in groups {
+      for idx in group.matchIndices where results.indices.contains(idx) {
+        let row = results[idx]
+        guard !row.isHidden else { continue }
+        row.frame = NSRect(x: 33, y: rowY, width: max(0, bounds.width - 41), height: Self.rowHeight)
+        rowY += Self.rowHeight
+      }
     }
   }
 }

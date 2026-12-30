@@ -174,7 +174,7 @@ def plan_update(
     thread = get_thread(params.get("thread_id"))
     if params.get("project_revision") is not None and params["project_revision"] != snapshot.revision:
         raise _err("stale_project_revision", "project revision changed")
-    db.executescript(_PLAN_TABLE_SQL)
+    db.execute(_PLAN_TABLE_SQL)
     existing = db.execute("SELECT * FROM thread_plan WHERE thread_id=? AND project_id=?", (thread["id"], snapshot.project_id)).fetchone()
     if "expected_revision" in params:
         expected = params["expected_revision"]

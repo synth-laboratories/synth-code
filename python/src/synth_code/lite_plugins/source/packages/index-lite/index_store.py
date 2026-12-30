@@ -10,13 +10,22 @@ from typing import Any
 from core import Workspace, check, digest, encode
 from index_files import ApprovedFile, Skip, Skipped, approved_files, is_granted
 from index_limits import CHECKPOINT_BYTES, FILE_BYTES_MAX, TRACES_MAX
-from index_text import passages, title_of
+from index_text import Lines, passages, title_of, whole_lines
 import model_step
 
-__all__ = ["Kind", "Original", "Refusal", "prepare", "read_original", "reconcile", "report"]
+__all__ = [
+    "Kind",
+    "Original",
+    "Refusal",
+    "found_lines",
+    "prepare",
+    "read_original",
+    "reconcile",
+    "report",
+]
 
 # Part of every stamp, so changing how documents are split indexes them again.
-SPLIT = "p1"
+SPLIT = "p2"
 
 
 class Kind(StrEnum):
@@ -37,6 +46,7 @@ class Refusal(StrEnum):
     INVALID_READER = "invalid_reader"
     INVALID_SOURCE = "invalid_source"
     MISSING = "missing"
+    MOVED = "moved"
     NO_READER = "no_reader"
     UNVERIFIED_ANSWER = "unverified_answer"
     WITHDRAWN = "withdrawn"
@@ -220,6 +230,23 @@ def report(w: Workspace, skipped: Skipped) -> dict[str, Any]:
         "skipped": dict(sorted(skipped.counts.items())),
         "skipped_examples": skipped.examples,
     }
+
+
+def found_lines(w: Workspace, ref: str, sha: str, offset: int) -> Lines | None:
+    """The lines of the passage at `offset`, as they were in version `sha`.
+
+    None once a search has indexed a newer version, because no text of an older one is kept.
+    """
+    rows = w.rows(
+        """SELECT p.start, t.body FROM index_passages p JOIN index_text t ON t.rowid=p.id
+           JOIN index_docs d ON d.ref=p.ref WHERE p.ref=? AND d.sha=? ORDER BY p.start""",
+        (ref, sha),
+    )
+    found = next((row for row in reversed(rows) if row["start"] <= offset), None)
+    if found is None:
+        return None
+    body = "".join(row["body"] for row in rows)
+    return whole_lines(body, found["start"], found["start"] + len(found["body"]))
 
 
 def read_file(w: Workspace, name: str) -> Original:

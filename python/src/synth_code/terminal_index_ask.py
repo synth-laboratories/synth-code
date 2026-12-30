@@ -7,7 +7,7 @@ from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
-from .commands import AskFiles
+from .commands import INDEX_OPERATIONS, AskFiles
 from .research_ask import (
     AskOutcome,
     AskRefusal,
@@ -19,15 +19,27 @@ from .research_ask import (
     place,
     refusal_text,
 )
+from .research_index_text import shows
 from .research_lite import ResearchLiteClient, ResearchLiteError
 from .research_process import RESEARCH_STOP_SECONDS, CallStopped, StoppableCall
 from .terminal_automations import _append_wrapped, _fit_ellipsis
 
-__all__ = ["IndexAskView"]
+__all__ = ["IndexAskView", "typed_command"]
 
 _BUSY = "Index is still reading your files for the last question"
 # `run` gives up after RESEARCH_STOP_SECONDS and says so. Leaving waits a little longer to hear it.
 _LEAVE_SECONDS = RESEARCH_STOP_SECONDS + 5
+
+
+def typed_command(text: str) -> str | None:
+    """The `/index` command in TEXT, the text of the panel's search; None for words to search for.
+
+    `/` opens the search, so a person who types `/index ask Why?` over the panel leaves `index ask Why?` here.
+    """
+    words = text.strip().removeprefix("/").split(maxsplit=2)
+    if len(words) < 2 or words[0] != "index" or words[1] not in INDEX_OPERATIONS:
+        return None
+    return f"/{' '.join(words)}"
 
 
 def _ask_files(workspace: Path, environ: Mapping[str, str], request: AskFiles, call: StoppableCall) -> AskResult:
@@ -124,8 +136,8 @@ class IndexAskView:
                 _append_wrapped(rows, "detail", result.answer or "", width)
                 _append_wrapped(rows, "muted", "Quotes from your files", width)
             case AskOutcome.NO_ANSWER:
-                _append_wrapped(rows, "task-done", "Your files do not state this.", width)
-                read = f"{result.passages_read} passage{'' if result.passages_read == 1 else 's'} read."
+                _append_wrapped(rows, "task-done", "The passages read do not state this." if result.passages_unread else "Your files do not state this.", width)
+                read = f"{result.passages_read} passage{'' if result.passages_read == 1 else 's'} read{f', {result.passages_unread} more not read' if result.passages_unread else ''}."
                 _append_wrapped(rows, "muted", f"{read} Closest:" if result.closest else read, width)
             case AskOutcome.NO_MATCH:
                 _append_wrapped(rows, "task-done", "No shared file has words from this question, so nothing was read.", width)
@@ -135,5 +147,6 @@ class IndexAskView:
             style = "selection" if chosen and focused else "detail"
             _append_wrapped(rows, style, f"{'› ' if chosen else '  '}{place(cited.ref, cited.line)}", width)
             text = f"“{' '.join(cited.quote.split())}”" if isinstance(cited, Quote) else cited.heading
-            if text:
-                _append_wrapped(rows, "muted", text, width, indent="    ")
+            for line in (text, shows(cited.shows)):
+                if line:
+                    _append_wrapped(rows, "muted", line, width, indent="    ")

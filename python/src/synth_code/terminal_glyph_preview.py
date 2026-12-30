@@ -6,20 +6,8 @@ import curses
 from dataclasses import dataclass
 
 from .limits import LIMITS
-from .source_view import (
-    _EVIDENCE_VIEW_ID,
-    SELECTION_MARKER,
-    _has_evidence_view,
-    _selected_index,
-    apply_input,
-    load_view_state,
-    render_frame,
-    save_view_state,
-)
 from .terminal_agent_ui import PanelCaption
 from .view import InputEventKind, fit_cells
-from .views import Health, Style
-from .views.engine import health_badge
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +35,11 @@ class GlyphPreview:
         if self.client.viewer is not None:
             return None
         binding = self.agent.panels.get(panel)
-        if binding is None or binding["view"] not in ("glyph-job", _EVIDENCE_VIEW_ID):
+        if binding is None:
+            return None
+        from .source_view import _EVIDENCE_VIEW_ID
+
+        if binding["view"] not in ("glyph-job", _EVIDENCE_VIEW_ID):
             return None
         # Legacy history has no stable per-panel revision. It can be inspected,
         # but a subsequent presentation change invalidates its saved selection.
@@ -75,6 +67,10 @@ class GlyphPreview:
         grant = self._grant(panel)
         if grant is None or limit <= 0 or width <= 0:
             return None
+        from .source_view import SELECTION_MARKER, _selected_index, load_view_state
+        from .views import Health, Style
+        from .views.engine import health_badge
+
         state = load_view_state(
             self.client.state, self.client.run, grant.source, grant.view, grant.state_key,
         )
@@ -161,6 +157,8 @@ class GlyphPreview:
         decorated = []
         for style, text in rows:
             if isinstance(text, PanelCaption) and self._grant(text.panel_id) is not None:
+                from .source_view import SELECTION_MARKER
+
                 focused = self.focus is not None and self.focus.panel == text.panel_id
                 shortcut = f"Enter  {SELECTION_MARKER}" if focused else "Tab"
                 text = PanelCaption(f"{shortcut} {text}", text.panel_id)
@@ -186,8 +184,12 @@ class GlyphPreview:
             self.focus = order[(order.index(self.focus) + 1) % len(order)]
             return self.focus is not None
         focus, self.focus = self.focus, None
+        if focus is None:
+            return False
+        from .source_view import _has_evidence_view, load_view_state
+
         if (
-            focus is None or not (
+            not (
                 kind == InputEventKind.KEY and key in (10, 13, "\n", "\r", curses.KEY_ENTER)
                 or kind == InputEventKind.EDIT and key == "newline"
             )
@@ -202,6 +204,8 @@ class GlyphPreview:
         return True
 
     def rows(self, capacity, width):
+        from .source_view import SELECTION_MARKER, render_frame
+
         grant = self.opened
         show_actions = capacity >= 3
         self.frame = frame = render_frame(
@@ -220,6 +224,8 @@ class GlyphPreview:
         return rows[:capacity]
 
     def _input(self, kind, key):
+        from .source_view import _selected_index, apply_input, save_view_state
+
         grant, frame, state = self.opened, self.frame, self.state
         if frame is None:
             return

@@ -7,18 +7,29 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use engine_core::limits::ACCOUNT_ANSWER_BYTES_MAX;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     task::JoinHandle,
     time,
 };
 
-use crate::{fault::FaultCode, pidfile::Group, turn_actor::Turn};
+use crate::{accounts::Standing, fault::FaultCode, pidfile::Group, turn_actor::Turn};
 
 const STDERR_BYTES_MAX: usize = 16 * 1024;
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+const ASK_STANDING: &[u8] = b"{\"version\":3,\"kind\":\"accounts\"}\n";
+
+/// The adapter's answer to [`ASK_STANDING`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandingFrame {
+    version: u64,
+    kind: String,
+    standing: Standing,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialOrd, Ord, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +92,7 @@ impl ProviderSession {
             .map_err(|error| turn.fault(FaultCode::AdapterStart, error.to_string()))?;
         let mut command = Command::new(python);
         command
-            .args(["-I", "-m", "synth_code.provider"])
+            .args(["-I", "-B", "-m", "synth_code.provider"])
             .process_group(0)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -116,34 +127,14 @@ impl ProviderSession {
         })
     }
 
-    /// Spawn one step-protocol adapter (`python -I -m synth_code.provider`)
-    /// with the same process-group custody, pipes and stderr capture as
-    /// [`Self::spawn`], without a provider `Turn`. `stderr_log` is relative to the
+    /// The session of one step on a started adapter. `stderr_log` is relative to the
     /// parent of `directory`.
-    #[cfg_attr(not(test), allow(dead_code, reason = "wired by the L1 turn_actor lane"))]
-    pub(crate) fn spawn_step(
-        program: &std::ffi::OsStr,
-        directory: &Path,
-        stderr_log: String,
-    ) -> Result<Self> {
-        let mut command = Command::new(program);
-        command
-            .args(["-I", "-m", "synth_code.provider"])
-            .process_group(0)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let (mut child, group, custody_fd) =
-            Group::spawn(directory, &mut command).context("adapter_start")?;
-        let pid = child.id().context("missing_provider_pid")?;
-        let input = child.stdin.take().context("adapter_input")?;
-        let output = BufReader::new(child.stdout.take().context("adapter_output")?);
+    pub(crate) fn of_step(process: StepProcess, directory: &Path, stderr_log: String) -> Result<Self> {
         let path = directory
             .parent()
             .context("missing_state_directory")?
             .join(&stderr_log);
-        let stderr = child.stderr.take().context("adapter_stderr")?;
+        let StepProcess { group, child, input, output, stderr, custody_fd, pid } = process;
         let logger = tokio::spawn(async move { capture_stderr(stderr, &path).await });
         Ok(Self {
             group,
@@ -169,6 +160,80 @@ impl ProviderSession {
                 Err(error).context("adapter_log_drain_timeout")
             }
         }
+    }
+}
+
+/// One started step-protocol adapter (`python -I -m synth_code.provider`), with the same process-group
+/// custody and pipes as every provider process. It waits for its request line.
+pub(crate) struct StepProcess {
+    // First, so that a dropped process group ends before its child handle goes.
+    group: Group,
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    stderr: ChildStderr,
+    custody_fd: i32,
+    pid: u32,
+}
+
+/// What a process does before its step comes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Ahead {
+    /// It loads its modules.
+    Modules,
+    /// It also opens the connection to Shoal, because the step before it went there.
+    Connection,
+}
+
+impl Ahead {
+    /// What the process after this step should do: the next step mostly goes where this one goes.
+    pub(crate) fn after(request: &serde_json::value::RawValue) -> Self {
+        #[derive(serde::Deserialize)]
+        struct Route<'a> {
+            #[serde(borrow)]
+            provider: Option<std::borrow::Cow<'a, str>>,
+        }
+        match serde_json::from_str::<Route<'_>>(request.get()) {
+            Ok(Route { provider: Some(provider) }) if provider == "inkling-2-mini" => Self::Connection,
+            _ => Self::Modules,
+        }
+    }
+}
+
+impl StepProcess {
+    pub(crate) fn start(program: &std::ffi::OsStr, directory: &Path, ahead: Ahead) -> Result<Self> {
+        let mut command = Command::new(program);
+        command
+            .args(["-I", "-B", "-m", "synth_code.provider"])
+            .args((ahead == Ahead::Connection).then_some("--connect"))
+            .process_group(0)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, group, custody_fd) =
+            Group::spawn(directory, &mut command).context("adapter_start")?;
+        let pid = child.id().context("missing_provider_pid")?;
+        let input = child.stdin.take().context("adapter_input")?;
+        let output = BufReader::new(child.stdout.take().context("adapter_output")?);
+        let stderr = child.stderr.take().context("adapter_stderr")?;
+        Ok(Self { group, child, input, output, stderr, custody_fd, pid })
+    }
+
+    /// Ask who is signed in. The process reads its next request afterwards.
+    pub(crate) async fn ask_standing(&mut self) -> Result<Standing> {
+        self.input.write_all(ASK_STANDING).await.context("account_question")?;
+        let mut line = Vec::new();
+        let bound = u64::try_from(ACCOUNT_ANSWER_BYTES_MAX)?;
+        (&mut self.output).take(bound).read_until(b'\n', &mut line).await.context("account_answer")?;
+        let frame: StandingFrame = serde_json::from_slice(&line).context("account_answer_frame")?;
+        anyhow::ensure!(frame.kind == "accounts" && frame.version == 2, "account_answer_kind");
+        Ok(frame.standing)
+    }
+
+    /// Whether the process still runs, which before its request means that it waits for one.
+    pub(crate) fn waits(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 }
 

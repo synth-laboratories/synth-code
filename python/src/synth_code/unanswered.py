@@ -11,7 +11,6 @@ from .agent_labels import RECOVERY_LABELS, Recovery
 from .client import Client, Rejected
 from .commands import StatusRow
 from .limits import LIMITS
-from .turn_failure import may_ask_again
 from .unfinished_work import send_again
 
 __all__ = ["Unanswered", "UnansweredJournal", "UnansweredView", "ask_again"]
@@ -68,7 +67,14 @@ def _last_unanswered(newest_first: Iterable[Mapping], *, known: _Read | None = N
             return None  # A newer message is on its way.
         elif data.get("role") == _CORE and kind in _STARTS | {"turn.finished"}:
             turn = event.get("turn") or data.get("id")
-            if kind in _STARTS or not may_ask_again(data) or not isinstance(turn, str):
+            if kind in _STARTS or not isinstance(turn, str):
+                return None
+            outcome = data.get("outcome")
+            if not (isinstance(outcome, Mapping) and outcome.get("kind") == "failed"):
+                return None
+            from .turn_failure import may_ask_again
+
+            if not may_ask_again(data):
                 return None
     return None
 

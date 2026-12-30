@@ -13,6 +13,8 @@ fn in_child(name: &str) -> Result<bool> {
     let output = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", &test])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
+        // Other tests move this process into folders that they remove afterwards.
+        .current_dir(std::env::temp_dir())
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     anyhow::ensure!(output.status.success() && stdout.contains("1 passed"), "{test}: {stdout}");

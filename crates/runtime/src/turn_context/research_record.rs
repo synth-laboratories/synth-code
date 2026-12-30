@@ -1016,7 +1016,50 @@ fn read_store_bytes(record_dir: &Path) -> Result<Option<(PathBuf, Vec<u8>, PathB
         Some(index_file) => Some(read_bounded(&index_path, index_file, MAX_INDEX_BYTES)?),
         None => None,
     };
+    let raw_log = committed_lines(raw_log, raw_index.as_deref(), &log_path)?;
     Ok(Some((log_path, raw_log, index_path, raw_index)))
+}
+
+/// Only the writer may truncate the file. Here, use the complete bytes the private
+/// index commits to, then validate every entry and index mapping as usual.
+fn committed_lines(
+    mut log: Vec<u8>,
+    raw_index: Option<&[u8]>,
+    path: &Path,
+) -> Result<Vec<u8>, StoreError> {
+    if log.is_empty() || log.ends_with(b"\n") {
+        return Ok(log);
+    }
+    let torn = || {
+        StoreError::new(
+            StoreErrorKind::Corrupt,
+            Some(path),
+            "unterminated_jsonl_line",
+        )
+    };
+    let index: StoredIndex =
+        serde_json::from_slice(raw_index.ok_or_else(torn)?).map_err(|_| torn())?;
+    let length = log
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |last| last + 1);
+    // A complete value missing only the delimiter may be a real entry. Keep it visible as an error.
+    let tail = &log[length..];
+    let start = br#"{"author_role":"#;
+    if !(tail.starts_with(start) || start.starts_with(tail))
+        || !serde_json::from_slice::<&serde_json::value::RawValue>(tail).is_err_and(|error| error.is_eof())
+    {
+        return Err(torn());
+    }
+    let prefix = &log[..length];
+    if index.schema != INDEX_SCHEMA
+        || index.entry_count != prefix.iter().filter(|&&byte| byte == b'\n').count()
+        || !digest_eq(&index.log_sha256, &format!("{:x}", Sha256::digest(prefix)))
+    {
+        return Err(torn());
+    }
+    log.truncate(length);
+    Ok(log)
 }
 
 fn failed_brief(error: StoreError) -> SessionBrief {
@@ -1124,4 +1167,44 @@ pub(crate) fn session_brief(tx: &Transaction, run: &str) -> Result<SessionBrief>
         }
         Err(error) => failed_brief(error),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn a_torn_line_needs_an_exact_committed_prefix() -> anyhow::Result<()> {
+    let prefix = b"record\n";
+    let raw = b"record\n{\"author_role\":\"ad".to_vec();
+    let path = Path::new(LOG_FILE);
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schema": INDEX_SCHEMA,
+        "log_sha256": format!("{:x}", Sha256::digest(prefix)),
+        "entry_count": 1,
+        "by_id": {}, "by_digest": {}, "by_idempotency_key": {},
+        "withdrawn_by": {}, "superseded_by": {}
+    }))?;
+    assert_eq!(
+        committed_lines(raw.clone(), Some(&index), path).as_deref(),
+        Ok(prefix.as_slice())
+    );
+    assert!(committed_lines(raw, None, path).is_err());
+    assert!(committed_lines(b"other\n{\"author_role\":\"ad".to_vec(), Some(&index), path).is_err());
+    assert!(committed_lines(b"record\nother\n{\"author_role\":\"ad".to_vec(), Some(&index), path).is_err());
+    for tail in [b"other".as_slice(), br#"{"author_role":"core"}"#, br#"{"author_role":!}"#] {
+        let bytes = [prefix.as_slice(), tail].concat();
+        assert!(committed_lines(bytes, Some(&index), path).is_err());
+    }
+    let empty_index = serde_json::to_vec(&serde_json::json!({
+        "schema": INDEX_SCHEMA,
+        "log_sha256": format!("{:x}", Sha256::digest(b"")),
+        "entry_count": 0,
+        "by_id": {}, "by_digest": {}, "by_idempotency_key": {},
+        "withdrawn_by": {}, "superseded_by": {}
+    }))?;
+    let first = committed_lines(b"{".to_vec(), Some(&empty_index), path);
+    assert_eq!(first.as_deref(), Ok(b"".as_slice()));
+    let brief = read_brief_from_raw(path, b"", Path::new(INDEX_FILE), Some(&empty_index), "");
+    assert_eq!(brief, Ok((0, None)));
+    // Matching the byte boundary does not waive the entry-level and mapping checks.
+    assert!(read_brief_from_raw(path, prefix, Path::new(INDEX_FILE), Some(&index), "").is_err());
+    Ok(())
 }

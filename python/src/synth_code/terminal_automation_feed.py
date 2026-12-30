@@ -39,6 +39,8 @@ class AutomationFeed:
         self._clock = clock
         self._reading: Future[AutomationsView] | None = None
         self._shown: tuple[DetailView, ...] | None = None
+        # The last view that was read, and the journal event that it has seen.
+        self.latest: tuple[AutomationsView, int] | None = None
         self._next_read = clock()
         self._cursor = self._reading_at = 0
         self._changed = self._changed_read = 0  # The newest event about an automation, and the one last read for.
@@ -69,6 +71,7 @@ class AutomationFeed:
             self._next_read = self._clock() + _READ_SECONDS
             try:
                 view = finished.result()
+                self.latest = view, self._reading_at
                 self._empty_at = None if view.details else self._reading_at
                 self._present(view)
             except READ_ERRORS as error:

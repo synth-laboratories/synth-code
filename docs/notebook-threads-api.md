@@ -63,6 +63,48 @@ processes and unsupported timers continue. Resume only reverses the matching
 pause receipt, preserving prior and subsequent manual pauses. The owner-wide
 view is for the trusted UI and does not grant an agent cross-project access.
 
+## Reviewed evidence in a fresh thread
+
+From a kept question, **Fresh thread** lists active readers of the exact
+question and source. **Review local access** lists the proposed blocks,
+evidence revision and whole files. **Create grant** gives the local researcher
+read access to those targets for 15 minutes through the existing notebook
+grant system. Grant scope can exceed the excerpts. The selected-context
+guarantee applies to this notebook thread and its bundled answer only.
+Other tools retain their own permissions.
+
+These requests use the trusted Studio bridge under `question/`.
+
+| Action | Inputs | Result |
+| --- | --- | --- |
+| `question_handoff_recipients` | citation_id | Eligible agent and grant pairs |
+| `question_handoff_preview` | citation_id, agent_id, grant_id | Exact excerpts, expiry and approval_digest |
+| `question_handoff_deliver` | Preview inputs and approval_digest | A private, parentless thread_id, stable across retries |
+| `question_handoff_read` | thread_id | Revalidated owner view including any private answer |
+| `question_handoff_answer_preview` | thread_id, instruction | Two exact messages, bundled model, token ceiling and a separate approval_digest |
+| `question_handoff_answer` | Answer preview inputs and its approval_digest | One local answer, available on later authorized reads |
+
+The trusted local router can retrieve the approved excerpts through
+`access/agent/question` using its bound agent_id and grant_id plus thread_id.
+The router must supply the recipient identities. Project, owner directory,
+grant, source and citation checks apply on every read. A pause, withdrawal or
+changed review can remove access. Expiry clears the active display. There is
+no way to recall text a recipient already saw.
+
+Only one complete saved comparison file or a pin with every dependency
+readable is eligible. Delivery creates no grant, job or ordinary turn.
+`threads/list` and `threads/get` identify these threads with
+`reviewed_question`. Ordinary queuing, forking, context assembly and plan
+updates refuse them. Their binding and optional reply live in the private
+thread database. Grant expiry hides the reply and leaves the record in place.
+
+Only the local researcher can request **Run locally**. It needs configured
+sandboxed weights on this Mac. It has no network fallback, tools or prior
+conversation. Model identity, pause state, messages and evidence are checked
+again before execution and before revealing the result. A lost acknowledgement
+can be recovered by reopening the thread. After an interrupted worker, only
+an explicit retry can replace a claim more than three minutes old.
+
 ## Desktop dispatch
 
 The table describes the trusted local service. The renderer uses `threads/` actions and cannot call `claim`, `ack`, `complete` or `fail`. The owner router handles delivery. Queue records retain the reviewed intent, history choice and output limit. They contain no durable authority to run a model.
@@ -93,7 +135,7 @@ Without tools, the prompt says so and the turn is one completion.
 
 **Grants.** Reads use a grant of their own, for `tool_scope` and nothing else. It ends with the turn, on `agent/stop`, or after 180 seconds. The edit grant names only the selected target and stays while its proposal is open. A model never sees a grant, and no argument can name one.
 
-**Revision.** Block reads and searches return the approved revision even if you keep editing. Other tools refuse once the project changes. The selected file must still match its approved digest.
+**Revision.** Block reads and searches return the approved revision even if you keep editing. A block that you delete can no longer be read, at any revision. Other tools refuse once the project changes. The selected file must still match its approved digest.
 
 **Record.** `threads/get` returns `tool_calls` for each turn: tool, outcome (`read`, `proposed` or `refused`), targets, query, revision, result size and digest, and a refusal code. Each call is recorded before its result leaves the Mac, so a stopped or failed turn still shows what it read. The renderer cannot write this record.
 

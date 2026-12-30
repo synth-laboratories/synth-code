@@ -14,16 +14,18 @@ from pathlib import Path
 from typing import Any
 
 from .limits import LIMITS
+from .notebook_authorship import AUTHORSHIP_KEY
 from .notebook_history import (
     history_diff,
     history_list,
-    history_restore_preview,
     roam_import_preview,
 )
 from .notebook_limited import cut_text
 from .notebook_line_marks import line_task
 from .notebook_links import LinkState, NotebookLinks
 from .notebook_lock import let_go
+from .notebook_page_blocks import code_spans, in_fence
+from .notebook_page_restore import restore_page, restore_preview
 from .notebook_project import Block, NotebookProject, Page, ProjectSnapshot, new_id
 from .notebook_workspace import source_project
 
@@ -157,8 +159,11 @@ def _page_payload(page: Page) -> dict[str, Any]:
 def _block_text(text: str) -> str:
     if "((" not in text:
         return text
+    code = code_spans(text)
 
     def rewrite(match):
+        if in_fence(code, match.start()):
+            return match.group()
         embed, macro, block = match.groups()
         if macro is not None:
             return macro
@@ -174,10 +179,11 @@ def _block_text(text: str) -> str:
 
 
 def _imported(page: Page) -> Page:
-    """PAGE without the bindings of its tags and keys, which an earlier import did not write."""
+    """PAGE without the bindings of its tags and keys and without its writers, which an import does not write."""
     blocks = []
     for block in page.blocks:
         metadata = json.loads(block.metadata) if block.metadata else {}
+        metadata.pop(AUTHORSHIP_KEY, None)
         bindings = metadata.pop("notebook_links", None) or {}
         kept = {token: target for token, target in bindings.items() if token.startswith("[[")}
         if kept:
@@ -252,8 +258,9 @@ def _build(snapshot: ProjectSnapshot, raw: bytes) -> _Plan:
                 warn("unsupported_field", uid, name)
             if "{{" in text:
                 task = line_task(text)
+                code = code_spans(text)
                 for macro in _MACRO.finditer(text, 0 if task is None else task.end):
-                    if not _EMBED_BLOCK.fullmatch(macro.group()):
+                    if not _EMBED_BLOCK.fullmatch(macro.group()) and not in_fence(code, macro.start()):
                         warn("unsupported_macro", uid, cut_text(macro.group(), LIMITS.notebook_title_chars))
             if ("![" in text or "://" in text) and _MEDIA.search(text):
                 warn("unsupported_media", uid, "media reference retained as text")
@@ -470,7 +477,9 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
     if action == "history_diff":
         return history_diff(project, params)
     if action == "history_restore_preview":
-        return history_restore_preview(project, params)
+        return restore_preview(project, owner, params)
+    if action == "history_restore":
+        return restore_page(project, owner, params)
     try:
         with _owner_state(owner, project) as state:
             snapshot = project.read()

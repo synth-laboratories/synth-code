@@ -11,9 +11,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [
-    str(ROOT / p) for p in ("packages/research-core", "mcp", "adapters/orchestra", "adapters/model", "adapters")
+    str(ROOT / p)
+    for p in ("packages/research-core", "mcp", "adapters/orchestra", "adapters/model", "adapters")
 ]
 from core import Workspace, check, encode
+import guidance
 from server import ERRORS, refusal, serve
 
 COMMAND = "synth-research"
@@ -52,7 +54,12 @@ def run(args):
             importlib.import_module(name + "_lite")
         return serve(w, args.plugin)
     body = json.loads(sys.stdin.read(262145) if args.payload == "-" else args.payload)
-    print(encode(w.call(args.plugin, args.operation, body, owner=True)))
+    result = w.call(args.plugin, args.operation, body, owner=True)
+    print(encode(result))
+    # A rollback during startup can supply the older guidance without notes.
+    advice = guidance.note(args.plugin, args.operation, result) if hasattr(guidance, "note") else None
+    if advice:  # Not in stdout, which clients read as JSON.
+        print(advice, file=sys.stderr)
 
 
 def main():

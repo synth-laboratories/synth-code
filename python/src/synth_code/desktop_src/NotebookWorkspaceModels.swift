@@ -24,6 +24,10 @@ struct NotebookRequest: Codable {
   var asked: String? = nil
   /// A copied list, for the levels that TEXT may not have.
   var html: String? = nil
+  /// What of TEXT was copied, and from where, as docs/notebook-authorship.md has it.
+  var copied: String? = nil
+  /// What of TEXT a person typed since the line was saved.
+  var typed: String? = nil
 }
 
 /// A change that was sent and not answered yet.
@@ -34,6 +38,8 @@ struct NotebookSentChange: Codable {
   let text: String?
   /// The line that a joined one goes into.
   let into: String?
+  /// The words of a captured note.
+  var note: String? = nil
 }
 
 /// What the store says of a change whose answer was lost.
@@ -55,6 +61,15 @@ struct NotebookBlock: Codable, Equatable {
   var questionDetails: NotebookQuestionDetails? = nil
   /// How many lines of the notebook refer to this one.
   var referenceCount: Int? = nil
+  /// What the records say of the claim. Nil for a line without a record.
+  var standing: NotebookStanding? = nil
+  /// What stands where, when the block holds code, a table or an image.
+  var parts: [NotebookPart]? = nil
+  /// The earlier lines of the page that define a macro of this one.
+  var macros: [String]? = nil
+  /// Who wrote the line, and each part of it when an agent wrote in it. Nil when that is not recorded.
+  var author: NotebookLineAuthor? = nil
+  var authors: [NotebookAuthorRun]? = nil
 }
 
 struct NotebookQuestionDetails: Codable, Equatable {
@@ -80,6 +95,8 @@ struct NotebookBesideTarget: Codable {
 struct NotebookPage: Codable, Equatable {
   let id: String
   let title: String
+  /// No line of it has words. Left out when there are some.
+  var empty: Bool?
 }
 
 struct NotebookSelection: Equatable, Codable {
@@ -114,6 +131,8 @@ struct NotebookResponse: Codable {
   let pageTitle: String?
   let blocks: [NotebookBlock]
   let matches: [NotebookMatch]?
+  /// The page that the words after `[[` can make. Nil when a page has that name.
+  var newPage: String? = nil
   var focusBlockID: String? = nil
   var projectTitle: String? = nil
   var pages: [NotebookPage]? = nil
@@ -123,6 +142,11 @@ struct NotebookResponse: Codable {
   var references: [NotebookMatch]? = nil
   var templates: [NotebookTemplate]? = nil
   var outcomes: [NotebookOutcome]? = nil
+  /// How many claims of the notebook are not settled. Only Today says it.
+  var openClaims: Int? = nil
+  var claimsUnreadable: Bool? = nil
+  /// Only the answer to `authors` has it.
+  var authorship: NotebookAuthorship? = nil
 }
 
 enum NotebookSplitGeometry {
@@ -207,6 +231,7 @@ struct NotebookViewState: Codable {
   /// The texts put aside as 0.0.6 has them, in one, and each with its page. Read and set `putAside`.
   var recoveredDraft: String?
   var recoveredDrafts: [NotebookKeptText]?
+  var deletedPages: [NotebookDeletedPage]?
   var sidebarHidden: Bool?
   var foldedGroups: [String]?
   var expandedTasks: Set<String>?
@@ -216,6 +241,8 @@ struct NotebookViewState: Codable {
   var besidePages: [NotebookBesideTarget]?
   var captureDraft: String?
   var questionDraft: NotebookQuestionDraft?
+  /// What of the draft was copied, and from where.
+  var copied: NotebookDraftWords?
   /// The text of a save that has not answered yet.
   var saving: String?
   /// The line that a new line of that save goes under.
@@ -224,7 +251,9 @@ struct NotebookViewState: Codable {
   var sent: NotebookSentChange?
   /// The text of keys that wait for an answer of the store.
   var waiting: String?
-  var dirty: Bool { original != draft || saving.map { $0 != draft } ?? false }
+  /// The words of the draft are those of the line, and not all of the same writers.
+  var rewritten: Bool?
+  var dirty: Bool { original != draft || rewritten == true || saving.map { $0 != draft } ?? false }
 }
 
 

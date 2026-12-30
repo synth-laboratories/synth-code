@@ -26,7 +26,17 @@ from typing import Any
 from uuid import uuid4
 
 from .limits import LIMITS
+from .loopback_url import (
+    LOOPBACK_HOSTS,
+    LocalRuntimeError,
+    LocalRuntimeErrorCode,
+    ValidatedLoopbackEndpoint,
+    refuse_non_loopback,
+    runs_at_ollama,
+    validate_loopback_url,
+)
 from .notebook_limited import cut_text
+from .outgoing import SECRETS_REMOVED, StripFailed, strip
 
 __all__ = (
     "DEFAULT_PROBE_TIMEOUT_SECONDS", "DEFAULT_STREAM_TIMEOUT_SECONDS", "LOOPBACK_HOSTS", "RUNTIME_PRESETS",
@@ -39,15 +49,12 @@ __all__ = (
 DEFAULT_PROBE_TIMEOUT_SECONDS = LIMITS.notebook_local_runtime_default_probe_timeout_seconds
 DEFAULT_STREAM_TIMEOUT_SECONDS = LIMITS.notebook_local_runtime_default_stream_timeout_seconds
 _POLL_INTERVAL_SECONDS = LIMITS.notebook_local_runtime_poll_interval_seconds
-_MAX_URL_CHARS = LIMITS.notebook_local_runtime_max_url_chars
 _MAX_REQUEST_BYTES = LIMITS.notebook_local_runtime_max_request_bytes
 OUTPUT_TOKENS_MAX = LIMITS.notebook_local_runtime_output_tokens_max
 _MAX_OUTPUT_BYTES = LIMITS.notebook_local_runtime_max_output_bytes
 _MAX_PROBE_BYTES = LIMITS.notebook_local_runtime_max_probe_bytes
 _MAX_SSE_LINE_BYTES = LIMITS.notebook_local_runtime_max_sse_line_bytes
 _MAX_STEERS, STEER_CHARS_MAX = LIMITS.notebook_local_runtime_max_steers, 8192
-
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 class LocalRuntimeKind(StrEnum):
@@ -63,35 +70,6 @@ RUNTIME_PRESETS: dict[str, str] = {
     LocalRuntimeKind.MLX.value: "http://127.0.0.1:8080/v1",
     LocalRuntimeKind.LLAMACPP.value: "http://127.0.0.1:8080/v1",
 }
-
-
-class LocalRuntimeErrorCode(StrEnum):
-    NON_LOOPBACK_REFUSED = "local_runtime_non_loopback_refused"
-    INVALID_CONFIG = "local_runtime_invalid_config"
-    UNAVAILABLE = "local_runtime_unavailable"
-    TIMEOUT = "local_runtime_timeout"
-    PROTOCOL_ERROR = "local_runtime_protocol_error"
-    CANCELLED = "local_runtime_cancelled"
-    LIMIT_EXCEEDED = "local_runtime_limit_exceeded"
-
-
-class LocalRuntimeError(ValueError):
-    """Typed fail-closed error for loopback-only local model runtimes."""
-
-    def __init__(self, code: LocalRuntimeErrorCode, detail: str) -> None:
-        self.code = code
-        self.detail = detail
-        super().__init__(f"{code}: {detail}")
-
-
-@dataclass(frozen=True, slots=True)
-class ValidatedLoopbackEndpoint:
-    """Normalized, strictly loopback-only HTTP endpoint."""
-
-    host: str
-    port: int
-    base_path: str
-    base_url: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,80 +109,6 @@ class LocalRuntimeProbe:
             "supports_streaming": self.supports_streaming, "supports_live_steering": self.supports_live_steering,
             "loopback_only": self.loopback_only, "network": False, "error": self.error_code,
         }
-
-
-def _refuse_non_loopback(detail: str) -> None:
-    raise LocalRuntimeError(LocalRuntimeErrorCode.NON_LOOPBACK_REFUSED, detail)
-
-
-def _extract_authority_host(netloc: str) -> str:
-    if "@" in netloc:
-        _refuse_non_loopback("credentials in URL authority refused")
-    if netloc.startswith("["):
-        end = netloc.find("]")
-        if end < 0:
-            _refuse_non_loopback("malformed IPv6 host refused")
-        return netloc[1:end].lower()
-    return netloc.partition(":")[0].lower()
-
-
-def validate_loopback_url(raw_url: str) -> ValidatedLoopbackEndpoint:
-    """Validate that ``raw_url`` targets ONLY a strict loopback HTTP endpoint.
-
-    Refuses any non-loopback IP/hostname, credentials, backslash tricks, DNS aliases,
-    encoded IPv4 representations, or non-loopback HTTPS hosts with
-    ``local_runtime_non_loopback_refused``.
-    """
-    if (
-        not isinstance(raw_url, str)
-        or not raw_url
-        or len(raw_url) > _MAX_URL_CHARS
-        or any(ch in raw_url for ch in ("\x00", "\r", "\n", " ", "\t"))
-    ):
-        raise LocalRuntimeError(LocalRuntimeErrorCode.INVALID_CONFIG, "malformed runtime URL")
-    if "\\" in raw_url:
-        _refuse_non_loopback("backslash authority escape in runtime URL refused")
-    parsed = urllib.parse.urlsplit(raw_url)
-    if parsed.username is not None or parsed.password is not None:
-        _refuse_non_loopback("credentials in runtime URL refused")
-    if not parsed.netloc:
-        _refuse_non_loopback("missing host in runtime URL")
-    authority_host = _extract_authority_host(parsed.netloc)
-    parsed_host = (parsed.hostname or "").lower()
-    if authority_host not in LOOPBACK_HOSTS or parsed_host not in LOOPBACK_HOSTS or authority_host != parsed_host:
-        _refuse_non_loopback(f"non-loopback host {authority_host or parsed_host!r} refused")
-    scheme = parsed.scheme.lower()
-    if scheme == "https":
-        _refuse_non_loopback("external/TLS endpoints refused; only plaintext loopback http:// is allowed")
-    if scheme != "http":
-        raise LocalRuntimeError(LocalRuntimeErrorCode.INVALID_CONFIG, f"unsupported runtime URL scheme {scheme!r}")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise LocalRuntimeError(LocalRuntimeErrorCode.INVALID_CONFIG, "invalid port") from exc
-    if port is None or not 1 <= port <= 65535:
-        raise LocalRuntimeError(LocalRuntimeErrorCode.INVALID_CONFIG, "explicit port 1..65535 required")
-    if parsed.query or parsed.fragment:
-        raise LocalRuntimeError(LocalRuntimeErrorCode.INVALID_CONFIG, "runtime base URL must not carry query or fragment")
-    raw_path = parsed.path or "/v1"
-    lower_path = raw_path.lower()
-    decoded_once = urllib.parse.unquote(raw_path)
-    decoded_twice = urllib.parse.unquote(decoded_once)
-    if any(tok in lower_path for tok in ("%2e", "%2f", "%5c", "%0d", "%0a", "%00")) or any(
-        "//" in cand
-        or "\\" in cand
-        or ".." in cand.split("/")
-        or any(ch in cand for ch in ("\x00", "\r", "\n"))
-        for cand in (raw_path, decoded_once, decoded_twice)
-    ):
-        raise LocalRuntimeError(LocalRuntimeErrorCode.INVALID_CONFIG, "invalid runtime URL path")
-    base_path = raw_path.rstrip("/") or "/v1"
-    if not base_path.startswith("/"):
-        base_path = "/" + base_path
-    host_display = f"[{parsed_host}]" if ":" in parsed_host else parsed_host
-    return ValidatedLoopbackEndpoint(
-        host=parsed_host, port=port, base_path=base_path, base_url=f"http://{host_display}:{port}{base_path}"
-    )
 
 
 def validate_runtime_config(
@@ -298,7 +202,7 @@ def _resolve_loopback_connect_addr(endpoint: ValidatedLoopbackEndpoint) -> tuple
     except OSError as exc:
         raise LocalRuntimeError(LocalRuntimeErrorCode.UNAVAILABLE, "unable to resolve localhost loopback") from exc
     if not infos:
-        _refuse_non_loopback("localhost resolved to no addresses")
+        refuse_non_loopback("localhost resolved to no addresses")
     verified: list[tuple[int, str]] = []
     for family, _st, _pr, _cn, sockaddr in infos:
         raw_ip = str(sockaddr[0]).split("%", 1)[0]
@@ -307,7 +211,7 @@ def _resolve_loopback_connect_addr(endpoint: ValidatedLoopbackEndpoint) -> tuple
         except ValueError as exc:
             raise LocalRuntimeError(LocalRuntimeErrorCode.NON_LOOPBACK_REFUSED, "localhost invalid IP") from exc
         if not parsed_ip.is_loopback:
-            _refuse_non_loopback(f"localhost resolved to non-loopback IP {raw_ip!r}")
+            refuse_non_loopback(f"localhost resolved to non-loopback IP {raw_ip!r}")
         verified.append((family, raw_ip))
     for fam, ip_str in verified:
         if fam == socket.AF_INET and ip_str == "127.0.0.1":
@@ -330,7 +234,7 @@ class _LoopbackHTTPConnection(http.client.HTTPConnection):
             sock.connect((connect_ip, self._endpoint.port))
             peer_ip = str(sock.getpeername()[0]).split("%", 1)[0]
             if not ipaddress.ip_address(peer_ip).is_loopback:
-                _refuse_non_loopback(f"connected socket peer {peer_ip!r} is not loopback")
+                refuse_non_loopback(f"connected socket peer {peer_ip!r} is not loopback")
         except BaseException:
             sock.close()
             raise
@@ -352,7 +256,7 @@ def _close_connection_now(conn: http.client.HTTPConnection) -> None:
 def _refuse_redirect(endpoint: ValidatedLoopbackEndpoint, response: http.client.HTTPResponse) -> None:
     location = (response.getheader("Location") or "").strip()
     if not location:
-        _refuse_non_loopback(f"HTTP {response.status} redirect without Location refused")
+        refuse_non_loopback(f"HTTP {response.status} redirect without Location refused")
     validate_loopback_url(urllib.parse.urljoin(endpoint.base_url + "/", location))
     raise LocalRuntimeError(LocalRuntimeErrorCode.PROTOCOL_ERROR, f"unexpected HTTP {response.status} redirect")
 
@@ -600,6 +504,7 @@ def stream_chat_completions(
     """
     if config.kind == LocalRuntimeKind.BUNDLED or config.base_url is None:
         raise LocalRuntimeError(LocalRuntimeErrorCode.INVALID_CONFIG, "loopback config required")
+
     timeout = _validate_timeout(timeout_seconds, minimum=0.1, maximum=600.0)
     if isinstance(limit, bool) or type(limit) is not int or not 1 <= limit <= OUTPUT_TOKENS_MAX:
         raise LocalRuntimeError(LocalRuntimeErrorCode.INVALID_CONFIG, f"limit must be 1..{OUTPUT_TOKENS_MAX}")
@@ -624,6 +529,14 @@ def stream_chat_completions(
             {"model": model_name, "messages": active_messages, "max_tokens": limit, "temperature": 0, "stream": True},
             ensure_ascii=False,
         ).encode("utf-8")
+        if runs_at_ollama(model_name):
+            try:
+                clean = strip(req_bytes)
+            except StripFailed as failed:
+                raise LocalRuntimeError(LocalRuntimeErrorCode.SECRETS_UNCHECKED, str(failed)) from failed
+            req_bytes = clean.body
+            if clean.count:
+                yield {"event": SECRETS_REMOVED, "count": clean.count}
         if len(req_bytes) > _MAX_REQUEST_BYTES:
             raise LocalRuntimeError(LocalRuntimeErrorCode.LIMIT_EXCEEDED, "request exceeds byte limit")
         remaining = deadline - time.monotonic()

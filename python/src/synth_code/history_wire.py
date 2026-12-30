@@ -8,14 +8,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cache
-from importlib.resources import files
+from pathlib import Path
 from typing import Final, cast
 
-from jsonschema import Draft7Validator, ValidationError
-
-from .limits import LIMITS
 from .blobs import read_blob
 from .history_generated import SCHEMA_SHA256, DurableEvent, HistorySnapshot, InputPart
+from .limits import LIMITS
+from .schema_check import Check, compile_check
 
 __all__ = [
     "PANEL_READER",
@@ -33,6 +32,7 @@ __all__ = [
     "received_text",
     "shown_input",
     "turn_steps",
+    "whole_input",
     "written_parts",
 ]
 
@@ -78,6 +78,20 @@ def written_parts(block: Mapping) -> list[InputPart]:
 def shown_input(block: Mapping) -> str:
     """The words of an input as every client draws them."""
     return input_text(written_parts(block))
+
+
+def _stored_text(client, part: Mapping) -> str:
+    try:
+        return read_blob(client, part).decode("utf-8")
+    except ValueError:  # Refused, damaged or no text. A lost connection is no fault of this part.
+        return f"[Text attachment: {part['bytes']} bytes could not be read]"
+
+
+def whole_input(client, block: Mapping) -> str:
+    """The words of an input with its stored parts, joined as the model reads them (`resolve_parts` in src/input_queue.rs).
+
+    A stored part that cannot be read is said in its place."""
+    return "\n".join(part["text"] if part["type"] == "text" else _stored_text(client, part) for part in written_parts(block))
 
 
 def received_text(event: Mapping) -> str:
@@ -147,11 +161,31 @@ def read_event(raw: object, run: str) -> DurableEvent:
 
 
 @cache
-def _snapshot_schema() -> Draft7Validator:
-    data = files("synth_code").joinpath("schema/history-v2.json").read_bytes()
+def _snapshot_schema() -> Mapping:
+    data = (Path(__file__).with_name("schema") / "history-v2.json").read_bytes()
     if hashlib.sha256(data).hexdigest() != SCHEMA_SHA256:
         raise ConnectionError("Engine v2 history schema and models disagree")
-    return Draft7Validator(json.loads(data))
+    return json.loads(data)
+
+
+@cache
+def _snapshot_check() -> Check:
+    return compile_check(_snapshot_schema())
+
+
+def _validate(raw: object, run: str) -> None:
+    """Every row of every page is checked. What the compiled schema refuses, `jsonschema` judges and explains."""
+    if _snapshot_check()(raw):
+        return
+    from jsonschema import Draft7Validator, ValidationError
+
+    try:
+        Draft7Validator(_snapshot_schema()).validate(raw)
+    except ValidationError as error:
+        location = ".".join(map(str, error.absolute_path))
+        raise ConnectionError(
+            f"Invalid Engine v2 history snapshot for run {run} at {location}"
+        ) from error
 
 
 def read_history(
@@ -161,13 +195,7 @@ def read_history(
     at: int | None = None,
     before: int | None = None,
 ) -> HistorySnapshot:
-    try:
-        _snapshot_schema().validate(raw)
-    except ValidationError as error:
-        location = ".".join(map(str, error.absolute_path))
-        raise ConnectionError(
-            f"Invalid Engine v2 history snapshot for run {run} at {location}"
-        ) from error
+    _validate(raw, run)
     if not isinstance(raw, dict) or raw["run"] != run:
         raise ConnectionError(f"Engine v2 history snapshot belongs to a different run than {run}")
     cursor = raw.get("cursor")
@@ -233,8 +261,14 @@ class OwnerSteerStatus(StrEnum):
     CLAIMED = "claimed"
     DELIVERED = "delivered"
     NOT_DELIVERED = "not_delivered"
+    REJECTED = "rejected"
     WITHDRAWN = "withdrawn"
     UNKNOWN = "unknown"
+
+    @property
+    def desktop_value(self) -> str:
+        """The desktop has a single non-delivery state for refusals and turns that ended."""
+        return OwnerSteerStatus.NOT_DELIVERED.value if self is OwnerSteerStatus.REJECTED else self.value
 
 
 _OWNER_STEER_EVENTS = {
@@ -256,7 +290,7 @@ class OwnerSteerRecord:
     status: OwnerSteerStatus
 
     def to_dict(self) -> dict[str, str]:
-        return {"turn": self.turn, "operation": self.operation, "status": self.status.value}
+        return {"turn": self.turn, "operation": self.operation, "status": self.status.desktop_value}
 
 
 def owner_steer_record(event: Mapping[str, object]) -> OwnerSteerRecord | None:
@@ -274,6 +308,10 @@ def owner_steer_record(event: Mapping[str, object]) -> OwnerSteerRecord | None:
         return None
     if status is OwnerSteerStatus.DELIVERED and payload.get("outcome") != "delivered":
         return None
+    # A refused steer may have a separate replacement input. Only the original
+    # operation was rejected. An interrupted claim alone stays unconfirmed.
+    if kind == "input.quarantined" and payload.get("outcome") == "rejected":
+        status = OwnerSteerStatus.REJECTED
     return OwnerSteerRecord(turn, operation, status)
 
 

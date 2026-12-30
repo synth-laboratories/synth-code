@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import sqlite3
@@ -13,11 +14,17 @@ from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 
+from . import notebook_chautauqua_cli as chautauqua_cli
+from . import notebook_provider_cli as provider_cli
+from . import notebook_workflow_cli as workflow_cli
 from .limits import LIMITS
+from .notebook_commands import DOORS, dispatch_door, local_parsers, parsers
+from .notebook_key_folders import folder_in_force
 from .notebook_limited import cut_text
 from .notebook_links import NotebookLinks
 from .notebook_outline import block_metadata, today_title
 from .notebook_project import Block, NotebookProject, Page, ProjectError
+from .notebook_runtime import ensure_private_dir
 
 __all__ = [
     "SELECTION_COMMANDS",
@@ -33,6 +40,7 @@ __all__ = [
     "run_cli",
     "run_slash",
 ]
+_INDEX_COMMANDS = ("ask-index", "index-account", "index-pins", "index-sources")
 _KINDS = {"threads", "agents", "experiments", "figures", "lean", "manuscript", "evidence", "files"}
 
 
@@ -286,6 +294,8 @@ def handle(
                 if action == "capture":
                     return _capture(project, conn, current, params)
                 with conn:
+                    if action == "ack_open":
+                        conn.execute("BEGIN IMMEDIATE")
                     row = conn.execute(
                         "SELECT request FROM navigation WHERE project_id=?", (current.project_id,)
                     ).fetchone()
@@ -645,70 +655,76 @@ def _owner(root: Path):
     return directory
 
 
-def parsers(parser):
-    commands = parser.add_subparsers(dest="notebook_action", required=True)
-    search = commands.add_parser("search")
-    search.add_argument("query")
-    opened = commands.add_parser("open")
-    opened.add_argument("target_id")
-    opened.add_argument("--revision")
-    opened.add_argument("--beside", action="store_true")
-    opened.add_argument("--text-only", action="store_true")
-    capture = commands.add_parser("capture")
-    capture.add_argument("text")
-    capture.add_argument("--revision", required=True)
-    capture.add_argument("--thread-id", required=True)
-    capture.add_argument("--capture-id", required=True)
-    capture.add_argument("--page-id")
-    capture.add_argument("--question-id")
+def _open_project(root):
+    path = Path(root).absolute()
+    if os.path.lexists(path / ".synth-notebook") or not os.environ.get("SYNTH_NOTEBOOK_STATE"):
+        return NotebookProject.open(path)
+    from .notebook_workspace import linked_notes
+
+    if (project := linked_notes(path, _owner(path))) is None:
+        raise NavigationError("missing_project")
+    return project
+
+
+def _index_command(args):
+    try:
+        # By name: a public build ships this file without the pack.
+        commands = importlib.import_module("synth_code_plugins.synth_index.notebook_cli")
+    except ModuleNotFoundError as error:
+        if not (error.name or "").startswith("synth_code_plugins"):
+            raise
+        print("The Synth Index pack is not installed in this build. Nothing was sent.")
+        return 1
+    if args["notebook_action"] == "index-account":
+        return commands.run_account(args)  # It is about the machine, not about a notebook.
+    if args["notebook_action"] == "index-sources":
+        return commands.run_sources(args)  # It is about the folder. An agent asks there without any notebook.
+    try:
+        project = _open_project(args["workspace"])
+    except (ProjectError, NavigationError) as error:
+        print(f"The notebook did not open: {error}. Nothing was sent.")
+        return 1
+    return commands.run(project, args)
 
 
 def _run(root, action, params):
     try:
-        path = Path(root).absolute()
-        if not os.path.lexists(path / ".synth-notebook") and os.environ.get("SYNTH_NOTEBOOK_STATE"):
-            from .notebook_workspace import linked_notes
-
-            project = linked_notes(path, _owner(path))
-            if project is None:
-                return {"error": "missing_project"}
-        else:
-            project = NotebookProject.open(path)
+        project = _open_project(root)
         snapshot = project.read()
-        return handle(
-            project,
-            _owner(project.root.resolve()),
-            action,
-            {"project_id": snapshot.project_id, **params},
-        )
+        owner_dir = _owner(project.root.resolve())
+        if action == "chautauqua":
+            return chautauqua_cli.dispatch(project, owner_dir, params)
+        if action == "workflow":
+            return workflow_cli.dispatch(project, owner_dir, params)
+        if action in DOORS:
+            return dispatch_door(project, owner_dir, action, params)
+        return handle(project, owner_dir, action, {"project_id": snapshot.project_id, **params})
     except ProjectError as error:
         return {"error": str(error.code)}
     except NavigationError as error:
         return {"error": str(error)}
-    except ValueError:
-        return {"error": "invalid_code_binding"}
+    except ValueError as error:
+        return {"error": str(error) if action in {"chautauqua", "workflow", *DOORS} else "invalid_code_binding"}
     except OSError:
         return {"error": "local_state_unavailable"}
 
 
 def run_cli(args):
     action = args["notebook_action"]
-    params = {
-        key: args[key]
-        for key in (
-            "query",
-            "target_id",
-            "revision",
-            "beside",
-            "text",
-            "thread_id",
-            "capture_id",
-            "page_id",
-            "question_id",
-        )
-        if key in args
-    }
-    params["desktop_available"] = not args.get("text_only", False)
+    if action in _INDEX_COMMANDS:
+        return _index_command(args)
+    if action == "providers":
+        # The folder of `/login` and of the app: a terminal's own would hold keys that no screen shows.
+        return provider_cli.run_provider_cli(ensure_private_dir(folder_in_force()), args)
+    if action == "chautauqua":
+        params = chautauqua_cli.extract_params(args)
+    elif action == "workflow":
+        params = workflow_cli.extract_params(args)
+    elif action in DOORS:
+        params = {"op": args.get("op"), "params": args.get("params", "{}")}
+    else:
+        params = {k: args[k] for k in ("query", "target_id", "revision", "beside", "text", "thread_id", "capture_id", "page_id", "question_id") if k in args}
+        params["desktop_available"] = not args.get("text_only", False)
     result = _run(args["workspace"], action, params)
     if "error" in result:
         raise NavigationError(result["error"])
@@ -725,7 +741,7 @@ def run_slash(root, thread_id, rest):
             raise NavigationError("invalid_command")
 
     parser = PrivateParser(prog="/notebook", exit_on_error=False, add_help=False)
-    parsers(parser)
+    local_parsers(parser)
     try:
         words = shlex.split(rest)
         if words and words[0] == "capture":
@@ -734,7 +750,7 @@ def run_slash(root, thread_id, rest):
             words = ["search", " ".join(words[1:])]
         args = vars(parser.parse_args(words))
     except (argparse.ArgumentError, ValueError, SystemExit):
-        return "/notebook search TEXT\n/notebook open ID\n/notebook capture TEXT"
+        return "/notebook search TEXT\n/notebook open ID\n/notebook capture TEXT\n/notebook chautauqua|workflow|paper|lean|experiment|decisions|local-store [OP]"
     action = args.pop("notebook_action")
     args["desktop_available"] = not args.pop("text_only", False)
     report = _run(root, action, args)
@@ -750,4 +766,10 @@ def run_slash(root, thread_id, rest):
         )
     if action == "capture":
         return f"Captured {report['anchor']['block_id']}"
+    if action == "chautauqua":
+        return chautauqua_cli.format_slash(report)
+    if action == "workflow":
+        return workflow_cli.format_slash(report)
+    if action in DOORS:
+        return json.dumps(report, ensure_ascii=True, indent=2)
     return report["excerpt"]

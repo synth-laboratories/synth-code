@@ -18,9 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from ..cli_refusal import refusal_sentence
-from ..edition import BUILD_EDITION, MCP_APPROVALS, McpApprovals
+from ..edition import BUILD_EDITION, MCP_APPROVALS, Feature, McpApprovals, feature_available
+from ..redact import redact as synth_redact
 from ..terminal_output import print_text
-from .refusal import Code, McpRefusal, Stage
+from .bundled import INDEX, MAY_CHANGE, shipped
+from .refusal import Code, McpRefusal, Stage, redact, redact_tree
 from .registry import Home, ServerDef, all_servers, curated, load, remove, save
 
 MAX_ID_CHARS = 64
@@ -28,6 +30,9 @@ MAX_ID_CHARS = 64
 
 def parsers(sub) -> None:
     actions = sub.add_subparsers(dest="mcp_action", required=True)
+    results = actions.add_parser("results", help="Read a page of connected tool results from the journal")
+    results.add_argument("--limit", type=int, default=40, help="Results per page (1–40)")
+    results.add_argument("--before", help="Return older calls using the previous page's next_before")
     serve = actions.add_parser("serve", help="Expose the selected Synth Code session over MCP stdio")
     serve.add_argument(
         "--glyph-panel", action="append", default=[], metavar="PANEL_ID=SOCKET",
@@ -49,7 +54,8 @@ def parsers(sub) -> None:
     add.add_argument("--callback-port", type=int)
     add.add_argument("--account", help="Default named OAuth account label for this server")
     add.add_argument("--no-auth", action="store_true", help="Connect without OAuth (for public/unauthenticated HTTP MCP servers)")
-    actions.add_parser("list", help="List servers and sign-in state")
+    listing = actions.add_parser("list", help="List servers, their sign-in state, and which are on in this workspace")
+    listing.add_argument("--workspace", dest="mcp_workspace", type=Path, default=None, help="Workspace directory (default: the current one)")
     login_p = actions.add_parser("login", help="Interactive OAuth sign-in for an HTTP MCP server")
     login_p.add_argument("server_id")
     login_p.add_argument("--account", help="Named account label to sign in / update")
@@ -96,10 +102,75 @@ def parsers(sub) -> None:
     broker_p = actions.add_parser("broker", help="Run the optional long-lived Unix-socket MCP host broker")
     broker_p.add_argument("--socket", dest="broker_socket", type=Path, required=True, help="Private Unix socket path")
     broker_p.add_argument("--idle-seconds", type=float, default=None, help="Idle shutdown timeout in seconds")
+    if feature_available(Feature.SIDE_AGENTS_MCP):
+        app = actions.add_parser("app-open", help="Open one granted ui:// resource in the paired desktop")
+        app.add_argument("--socket", dest="broker_socket", type=Path, required=True)
+        app.add_argument("--applications-dir", type=Path, required=True)
+        app.add_argument("--workspace", dest="mcp_workspace", type=Path, required=True)
+        app.add_argument("--role", required=True)
+        app.add_argument("--run")
+        app.add_argument("--turn")
+        app.add_argument("--server", required=True)
+        app.add_argument("--profile-id", required=True)
+        app.add_argument("--account-label")
+        app.add_argument("--uri", required=True)
+    disc_p = actions.add_parser("discover", help="Negotiate 2026-07-28 Server Card and server/discover (with 2025-11-25 fallback)")
+    disc_p.add_argument("server_id")
+    disc_p.add_argument("--account", help="Named account label")
+    task_p = actions.add_parser("task", help="Inspect, update, or cancel 2026-07-28 MCP tasks (refuses legacy tasks/result)")
+    task_actions = task_p.add_subparsers(dest="task_action", required=True)
+    t_get = task_actions.add_parser("get", help="Fetch a task snapshot via tasks/get")
+    t_get.add_argument("server_id")
+    t_get.add_argument("task_id")
+    t_get.add_argument("--attempt", type=int, default=None)
+    t_get.add_argument("--generation", type=int, default=None)
+    t_get.add_argument("--account", default=None)
+    t_upd = task_actions.add_parser("update", help="Send a fenced tasks/update request")
+    t_upd.add_argument("server_id")
+    t_upd.add_argument("task_id")
+    t_upd.add_argument("--attempt", type=int, required=True)
+    t_upd.add_argument("--generation", type=int, required=True)
+    t_upd.add_argument("--idempotency-key", required=True)
+    t_upd.add_argument("--update-json", required=True, help="JSON object payload for tasks/update")
+    t_upd.add_argument("--account", default=None)
+    t_can = task_actions.add_parser("cancel", help="Send a fenced tasks/cancel request")
+    t_can.add_argument("server_id")
+    t_can.add_argument("task_id")
+    t_can.add_argument("--attempt", type=int, required=True)
+    t_can.add_argument("--generation", type=int, required=True)
+    t_can.add_argument("--idempotency-key", required=True)
+    t_can.add_argument("--reason", required=True)
+    t_can.add_argument("--account", default=None)
+    t_res = task_actions.add_parser("result", help="Legacy tasks/result (refused fail-closed in MCP 2026-07-28)")
+    t_res.add_argument("server_id")
+    t_res.add_argument("task_id")
+    chq_p = actions.add_parser("chq", help="Dry-run CHQ contribution preview and human-gated public_chq promotion")
+    chq_parsers(chq_p)
     for verb, text in (("enable", "Enable and trust a server in this workspace"), ("disable", "Disable it and drop the trust")):
         action = actions.add_parser(verb, help=text)
         action.add_argument("server_id")
         action.add_argument("--workspace", dest="mcp_workspace", type=Path, default=None, help="Workspace directory (default: the current one)")
+
+
+def chq_parsers(sub) -> None:
+    """Subparsers for `synth-code chq ...` and `synth-code mcp chq ...` (imports zero `mcp` SDK modules)."""
+    actions = sub.add_subparsers(dest="chq_action", required=True)
+    prop = actions.add_parser("propose", help="Build a dry-run redacted CHQ contribution preview and MRTR payload")
+    prop.add_argument("--input", dest="chq_input", type=Path, required=True, help="Path to JSON proposal payload")
+    prop.add_argument("--request-state", default=None, help="Optional MRTR requestState token")
+    prom = actions.add_parser("promote", help="Promote a CHQ preview to public_chq with an explicit human Decision")
+    prom.add_argument("--preview", dest="chq_preview", type=Path, required=True, help="Path to preview JSON from `chq propose`")
+    prom.add_argument("--decision-id", required=True, help="Durable human decision ID (dec_<ULID>)")
+    prom.add_argument("--decided-by", required=True, help="Human decider identifier")
+    prom.add_argument("--decided-by-kind", default="human", help="Decider kind (must be 'human' for public_chq)")
+    prom.add_argument("--verdict", default="publish", help="Decision verdict (must be 'publish')")
+    prom.add_argument("--rationale", required=True, help="Human publication rationale")
+    prom.add_argument(
+        "--explicit-visibility-promotion",
+        action="store_true",
+        default=False,
+        help="Explicitly authorize promotion to public_chq",
+    )
 
 
 def login(
@@ -129,6 +200,8 @@ def login(
 
     if server.transport == "stdio":
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.AUTH, f"stdio server {server.id!r} does not use OAuth login")
+    if server.auth != "oauth":
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.AUTH, f"server {server.id!r} does not use OAuth login")
     label = server.account if account_label is None else validate_account_label(account_label)
     client_id_url = client_id_url or CLIENT_ID_URL
     if not (cimd_published or cimd_document_published)(client_id_url):
@@ -201,11 +274,15 @@ def _add(home: Home, args: dict[str, Any]) -> dict[str, Any]:
             raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "give a catalog id (linear), --url, or --stdio")
         entry = curated(args["catalog_id"])
         server = ServerDef(
-            args.get("server_id") or entry.id, entry.url, catalog=entry.id, scopes=entry.scopes,
-            client_id=args.get("client_id"), callback_port=args.get("callback_port"),
-            account=args.get("account"),
+            args.get("server_id") or entry.id, entry.url, transport=entry.transport, catalog=entry.id,
+            scopes=entry.scopes or None, client_id=args.get("client_id"), callback_port=args.get("callback_port"),
+            account=args.get("account"), auth=entry.auth, auth_token_env=entry.auth_token_env,
         )
-        next_step = f"synth-code mcp login {server.id} && synth-code mcp enable {server.id}"
+        next_step = (
+            f"synth-code mcp enable {server.id}"
+            if entry.auth != "oauth"
+            else f"synth-code mcp login {server.id} && synth-code mcp enable {server.id}"
+        )
     policy.check(home, server)
     path = save(home, server)
     return {"ok": True, "server": server.id, "identity": server.identity, "path": str(path), "next": next_step} | _reach(server)
@@ -215,6 +292,8 @@ def _reach(server: ServerDef) -> dict[str, object]:
     """What a local server may change, said where a person adds, lists and trusts it."""
     if server.transport != "stdio":
         return {}
+    if server.bundled:
+        return {"may_change": list(MAY_CHANGE[server.id]), "network": not server.sandbox}
     return {"may_change": ["its own temporary folder", *server.writes] if server.sandbox else ["everything you can"],
             "network": not server.sandbox}
 
@@ -236,13 +315,89 @@ def enablement(home: Home, server: ServerDef, action: str, directory: Path) -> d
             "untrusted": trust.revoke(home, directory, server.id)}
 
 
+def _listed(home: Home, directory: Path) -> dict[str, Any]:
+    """Every server this person can use, and whether DIRECTORY has it on: enabled there, and trusted by this user."""
+    from ..terminal_mcp import WorkspaceGrants
+    from . import trust
+    from .auth import has_tokens
+
+    enabled = WorkspaceGrants(directory).enabled()
+    servers = []
+    for s in (*all_servers(home), *shipped(home)):
+        # The Index server reads the Synth sign-in, which this list does not open, so it does not say "signed in".
+        sign_in = ({"auth": "synth"} if s.bundled and s.id == INDEX
+                   else {"auth": s.auth, "signed_in": s.auth == "none" or has_tokens(home, s)})
+        servers.append({
+            "id": s.id, "identity": s.identity, "transport": s.transport, "catalog": s.catalog, **sign_in,
+            "bundled": s.bundled, "on": s.id in enabled and trust.is_trusted(home, directory, s), **_reach(s),
+        })
+    return {"ok": True, "workspace": str(directory), "servers": servers}
+
+
+def _directory(args: Mapping[str, Any]) -> Path:
+    return args.get("mcp_workspace") or args.get("workspace") or Path.cwd()
+
+
+def _load_json_file(path: Path, label: str) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"{label} could not be parsed as JSON: {exc}") from None
+    if not isinstance(raw, dict):
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"{label} must decode to a JSON object")
+    return raw
+
+
+def dispatch_chq(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
+    import anyio
+
+    from .ops import Context, op_chq_promote, op_chq_propose
+
+    resolved_home = home or Home()
+    action = args["chq_action"]
+    if action == "propose":
+        payload = _load_json_file(Path(args["chq_input"]), "--input")
+        if args.get("request_state") is not None:
+            payload["request_state"] = args["request_state"]
+        return anyio.run(op_chq_propose, Context(resolved_home), payload)
+    if action == "promote":
+        loaded = _load_json_file(Path(args["chq_preview"]), "--preview")
+        preview_obj = loaded.get("preview") if isinstance(loaded.get("preview"), dict) else loaded
+        req = {
+            "preview": preview_obj,
+            "explicit_visibility_promotion": bool(args.get("explicit_visibility_promotion", False)),
+            "decision": {
+                "decision_id": args["decision_id"],
+                "verdict": args.get("verdict", "publish"),
+                "decided_by_kind": args.get("decided_by_kind", "human"),
+                "decided_by_id": args["decided_by"],
+                "approved_preview_digest_sha256": str(preview_obj.get("preview_digest_sha256") or ""),
+                "approved_bundle_digest_sha256": str(preview_obj.get("bundle_digest_sha256") or ""),
+                "rationale": args["rationale"],
+            },
+        }
+        return anyio.run(op_chq_promote, Context(resolved_home), req)
+    raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"unknown chq action {action!r}")
+
+
+def run_chq_cli(args: dict[str, Any], home: Home | None = None) -> int:
+    try:
+        result = dispatch_chq(args, home=home)
+    except McpRefusal as refusal:
+        _print_refusal(refusal.payload())
+        return 1
+    print(json.dumps(redact_tree(result), indent=2))
+    return 0
+
+
 def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
     import anyio
 
-    from .auth import FileTokenStorage, has_tokens
+    from .auth import FileTokenStorage
     from .ops import (
         Context,
         op_catalog,
+        op_discover,
         op_events,
         op_events_ack,
         op_events_list,
@@ -251,10 +406,57 @@ def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
         op_events_subscriptions,
         op_events_unsubscribe,
         op_events_watch,
+        op_task_cancel,
+        op_task_get,
+        op_task_result,
+        op_task_update,
     )
 
     home = home or Home()
     action = args["mcp_action"]
+    if action == "app-open":
+        from .app_session import run_desktop_session
+
+        return run_desktop_session(args)
+    if action == "chq":
+        return dispatch_chq(args, home=home)
+    if action == "task":
+        t_action = args["task_action"]
+        server = load(home, args["server_id"])
+        req_t: dict[str, Any] = {"server": server.id, "task_id": args["task_id"]}
+        if args.get("account") is not None:
+            req_t["account"] = args["account"]
+        if t_action == "get":
+            if args.get("attempt") is not None:
+                req_t["expected_attempt"] = args["attempt"]
+            if args.get("generation") is not None:
+                req_t["expected_generation"] = args["generation"]
+            return anyio.run(op_task_get, Context(home), req_t)
+        if t_action == "update":
+            try:
+                upd = json.loads(args["update_json"])
+            except ValueError as err:
+                raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"--update-json invalid JSON: {err}") from None
+            if not isinstance(upd, dict):
+                raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "--update-json must be a JSON object")
+            req_t.update(
+                attempt=args["attempt"],
+                generation=args["generation"],
+                idempotency_key=args["idempotency_key"],
+                update=upd,
+            )
+            return anyio.run(op_task_update, Context(home), req_t)
+        if t_action == "cancel":
+            req_t.update(
+                attempt=args["attempt"],
+                generation=args["generation"],
+                idempotency_key=args["idempotency_key"],
+                reason=args["reason"],
+            )
+            return anyio.run(op_task_cancel, Context(home), req_t)
+        if t_action == "result":
+            return anyio.run(op_task_result, Context(home), req_t)
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"unknown task action {t_action!r}")
     if action == "add":
         return _add(home, args)
     if action == "events-subs":
@@ -291,10 +493,7 @@ def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
         asyncio.run(serve_broker(args["broker_socket"], home=home, idle_timeout=args.get("idle_seconds")))
         return {"ok": True, "socket": str(args["broker_socket"]), "stopped": True}
     if action == "list":
-        return {"ok": True, "servers": [
-            {"id": s.id, "identity": s.identity, "transport": s.transport, "auth": s.auth, "catalog": s.catalog, "signed_in": s.auth == "none" or has_tokens(home, s)} | _reach(s)
-            for s in all_servers(home)
-        ]}
+        return _listed(home, _directory(args))
     server = load(home, args["server_id"])
     if action == "events-list":
         return anyio.run(op_events_list, Context(home), {"server": server.id})
@@ -313,7 +512,7 @@ def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
             {"server": server.id, "name": args["event_name"], "arguments": parsed_args, "mode": mode},
         )
     if action in ("enable", "disable"):
-        return enablement(home, server, action, args.get("mcp_workspace") or args.get("workspace") or Path.cwd())
+        return enablement(home, server, action, _directory(args))
     if action == "login":
         return login(home, server, account_label=args.get("account"))
     if action == "logout":
@@ -324,6 +523,11 @@ def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
             selected = store.select_account(args["use_account"])
             return {"ok": True, "server": server.id, "active": selected}
         return {"ok": True, "server": server.id, "accounts": store.list_accounts()}
+    if action == "discover":
+        req_d: dict[str, Any] = {"server": server.id, "refresh": True}
+        if args.get("account") is not None:
+            req_d["account"] = args["account"]
+        return anyio.run(op_discover, Context(home), req_d)
     if action == "tools":
         catalog = anyio.run(op_catalog, Context(home), {"server": server.id, "refresh": True})
         return {"ok": True, "server": server.id, "digest": catalog["digest"],
@@ -341,12 +545,19 @@ def dispatch(args: dict[str, Any], home: Home | None = None) -> dict[str, Any]:
     return {"ok": True, "server": server.id, "removed": remove(home, server.id)}
 
 
+def _redact_output(text: str) -> str:
+    return synth_redact(redact(text))[0]
+
+
 def _print_refusal(payload: Mapping[str, object]) -> None:
     """The typed refusal on a pipe; on a terminal its cause as a sentence."""
+    safe_cause = _redact_output(str(payload.get("cause", "")))
+    safe_payload = dict(payload)
+    safe_payload["cause"] = safe_cause
     if sys.stdout.isatty() and "--json" not in sys.argv[1:]:
-        print_text(refusal_sentence({"code": payload["code"], "detail": payload["cause"]}), file=sys.stderr)
+        print_text(refusal_sentence({"code": safe_payload["code"], "detail": safe_cause}), file=sys.stderr)
     else:
-        print(json.dumps(payload))
+        print(json.dumps(redact_tree(safe_payload)))
 
 
 def run_cli(args: dict[str, Any]) -> int:
@@ -360,5 +571,11 @@ def run_cli(args: dict[str, Any]) -> int:
     except McpRefused as refused:  # the workspace table edit refused typed
         _print_refusal({"ok": False, "code": refused.code, "stage": refused.stage, "cause": refused.cause, "retryable": False})
         return 1
-    print(json.dumps(result, indent=2))
+    except Exception as error:
+        if isinstance(error, MemoryError):
+            raise
+        cause = _redact_output(f"{type(error).__name__}: {error}")[:512]
+        _print_refusal(McpRefusal(Code.TRANSPORT_FAILED, Stage.CALL, cause).payload())
+        return 1
+    print(json.dumps(redact_tree(result), indent=2))
     return 0

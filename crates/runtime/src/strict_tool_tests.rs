@@ -107,6 +107,7 @@ fn schemas() -> Result<Vec<(String, String)>> {
     tools.extend(crate::research_actions::definitions()?);
     tools.push(crate::campaign_read::tool()?);
     tools.push(crate::automations::tool::definition()?);
+    tools.push(crate::tool_groups::definition()?);
     tools.extend(crate::side_angel::advertised()?);
     for policy in [Policy::On, Policy::MacPanels] {
         let added = terminal_tools(policy)?;

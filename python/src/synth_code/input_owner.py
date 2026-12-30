@@ -9,8 +9,9 @@ overlay to a more destructive owner (detach, turn cancel, approval decision).
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
+from math import ceil
 
 from .limits import LIMITS
 
@@ -56,6 +57,8 @@ _INTERRUPT_UNWINDS = frozenset({
     InputOwner.OVERLAY, InputOwner.GLYPH_PREVIEW, InputOwner.TURN, InputOwner.DRAFT,
 })
 APPROVAL_KEYS = frozenset({"a", "d", "l", "v", "t", "!"})  # t/! approve with a session grant (SYN-6659)
+# These allow more than the act on the card, so they also need Enter.
+WIDER_KEYS = frozenset({"t", "!"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +128,53 @@ class ApprovalGrace:
             card is not None and card == self._card
             and self._clock() - self._painted_at >= APPROVAL_GRACE_SECONDS
         )
+
+
+@dataclass(frozen=True, slots=True)
+class HeldAnswer:
+    """A key that answers QUESTION once it stood alone; until then it may be the first letter of a message."""
+
+    key: str
+    question: object
+    at: float
+    # A key that allows more than this one act also needs Enter.
+    needs_enter: bool = False
+
+
+class AnswerKeys:
+    """A key answers a question only when it stands alone and nobody was typing.
+
+    Text typed in one go never answers and is never lost: the key that was held becomes its first letter.
+    """
+
+    def __init__(self, clock: Callable[[], float]):
+        self._clock = clock
+        self._typed_at = float("-inf")
+        self.held: HeldAnswer | None = None
+
+    def typed(self) -> None:
+        self._typed_at = self._clock()
+
+    @property
+    def typing(self) -> bool:
+        return self._clock() - self._typed_at < LIMITS.answer_after_typing_seconds
+
+    def hold(self, key: str, question: object) -> None:
+        self.held, self._typed_at = HeldAnswer(key, question, self._clock()), float("-inf")
+
+    def ask_enter(self, held: HeldAnswer) -> None:
+        self.held = replace(held, needs_enter=True)
+
+    def take(self) -> HeldAnswer | None:
+        held, self.held = self.held, None
+        return held
+
+    def timeout_ms(self) -> int | None:
+        """How long until the held key stood alone."""
+        if self.held is None or self.held.needs_enter:
+            return None
+        left = self.held.at + LIMITS.answer_alone_seconds - self._clock()
+        return max(0, ceil(left * 1000))
 
 
 # Long enough for a deliberate second press, short enough that a stray Ctrl+C much later

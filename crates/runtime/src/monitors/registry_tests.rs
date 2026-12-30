@@ -276,6 +276,8 @@ fn core_receives_and_dispatches_monitor_tools_on_every_surface_even_with_subagen
         let profile = r#"{"protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"}"#;
         tx.execute("INSERT INTO profiles(run,seq,rev,config) VALUES(?,1,'p1',?)", params![RUN, profile])?;
         let key = crate::turn_steps::StepKey { run: RUN, turn: TURN, step: 0 };
+        tx.execute("INSERT INTO turn_steps(run,turn,step,request_digest,idempotency_key,state,requested_seq,answered_seq) VALUES(?1,?2,0,'d','k','closed',?3,?3)", params![RUN, TURN, cause])?;
+        tx.execute("INSERT INTO turn_step_calls(run,turn,step,ordinal,call_id,name,arguments,state) VALUES(?1,?2,0,0,'open',?3,'{\"groups\":[\"monitors\"]}','settled')", params![RUN, TURN, crate::tool_groups::TOOL])?;
         let hillclimb_spec = r#"{"source":{"type":"hillclimb","run":"craftax-abc"},"condition":{"type":"finished"},
             "every":{"type":"on_commit"},"debounce_ms":0,"cooldown_ms":0,"on_fire":{"badge":{"type":"none"}},
             "expires":{"type":"after_fire"},"retention":"run_scoped"}"#;
@@ -285,11 +287,9 @@ fn core_receives_and_dispatches_monitor_tools_on_every_surface_even_with_subagen
             ("for_edition", ToolRegistry::for_edition()),
             ("workspace_only", ToolRegistry::new(ToolSurface::Workspace)),
         ] {
-            let offered: Vec<&str> = registry
-                .step_definitions(&tx, &key, "core")?
-                .into_iter()
-                .map(|tool| tool.name)
-                .collect();
+            let first = registry.step_definitions(&tx, &key, "core")?;
+            assert!(first.iter().any(|tool| tool.name == crate::tool_groups::TOOL), "{label}: nothing opens the monitors");
+            let offered: Vec<&str> = registry.step_definitions(&tx, &crate::turn_steps::StepKey { step: 1, ..key }, "core")?.into_iter().map(|tool| tool.name).collect();
             for tool in ["monitor_create", "monitor_update", "monitor_delete", "monitor_list"] {
                 assert!(offered.contains(&tool), "{label}: core missing {tool} in {offered:?}");
             }

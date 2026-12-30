@@ -7,6 +7,7 @@ import re
 import sqlite3
 
 from .notebook_access_refusal import AccessError
+from .share_check import ShareRefused
 
 __all__ = ("refusal_body", "system_code")
 
@@ -26,6 +27,8 @@ def refusal_body(error: Exception) -> dict[str, str]:
     """Source paths, user prose and parser input never enter it. An access refusal's sentence is constant."""
     if isinstance(error, AccessError):
         return {"error": error.code.value, "detail": error.explanation}
+    if isinstance(error, ShareRefused):  # It names a file and a line, and never what stands there.
+        return {"error": error.code.value, "detail": str(error)}
     # Notebook errors have no shared base class yet, so their code is read by name.
     if code := getattr(error, "code", None):
         return {"error": str(code)}

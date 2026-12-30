@@ -11,13 +11,13 @@ from typing import Any
 from synth_code.notebook_evidence import EvidenceStore
 from synth_code.notebook_outline import block_metadata
 from synth_code.notebook_project import NotebookProject, ProjectSnapshot
-from synth_code.notebook_theory_epistemic import source_freshness
+from synth_code.notebook_theory_epistemic import claim_changed, latest_receipt, source_freshness
 from synth_code.notebook_theory_source import TheoryError
 
 from .limits import LIMITS
 from .notebook_limited import cut_text
 
-__all__ = ["cascade_preview", "collect_obligations"]
+__all__ = ["cascade_preview", "collect_obligations", "open_obligations"]
 
 _MAX_TEX_FILES = LIMITS.notebook_theory_cascade_max_tex_files
 _NAME = r"[A-Za-z_][A-Za-z_0-9']*(?:\.[A-Za-z_][A-Za-z_0-9']*)*"
@@ -59,6 +59,13 @@ def _parse_obligation_lines(raw_text: str) -> list[tuple[str, str]]:
     return items
 
 
+def open_obligations(raw_text: object) -> tuple[str, ...]:
+    """The lines of a proof plan that are not ticked."""
+    if not isinstance(raw_text, str):
+        return ()
+    return tuple(label for status, label in _parse_obligation_lines(raw_text) if status == "open")
+
+
 def _named_open(label: str, links: list[Any], graph: dict[str, Any]) -> dict[str, Any] | None:
     """The declaration a ticked line names that the Lean source still leaves open. The source decides."""
     words = set(_WORD_RE.findall(label))
@@ -68,19 +75,6 @@ def _named_open(label: str, links: list[Any], graph: dict[str, Any]) -> dict[str
         if named and node["proof_state"] in ("open", "rests_on_open"):
             return node
     return None
-
-
-def _latest_receipt_for(
-    records: list[dict[str, Any]], *, file: str, name: str, block_id: str | None
-) -> dict[str, Any] | None:
-    matched = [
-        rec
-        for rec in records
-        if rec["preview"]["target"]["file"] == file
-        and rec["preview"]["target"]["name"] == name
-        and (block_id is None or rec["preview"]["block_id"] == block_id)
-    ]
-    return max(matched, key=lambda r: str(r.get("created_at") or "")) if matched else None
 
 
 def _obligation_id(*parts: str) -> str:
@@ -217,7 +211,7 @@ def collect_obligations(
                             )
                         )
 
-                latest = _latest_receipt_for(receipts, file=lfile, name=lname, block_id=block.id)
+                latest = latest_receipt(receipts, file=lfile, name=lname, block_id=block.id)
                 if latest is None:
                     continue
                 if latest.get("status") == "checked":
@@ -225,8 +219,7 @@ def collect_obligations(
                 src_state, changed, _, missing = source_freshness(
                     project, latest["preview"]["source_digests"], lfile, source_cache
                 )
-                proj_changed = latest["preview"]["project_revision"] != snapshot.revision
-                if src_state != "current" or changed or missing or proj_changed:
+                if src_state != "current" or changed or missing or claim_changed(snapshot, latest["preview"]):
                     block_open += 1
                     items.append(
                         _make_item(
@@ -244,7 +237,9 @@ def collect_obligations(
                     )
                 review = latest.get("review") if isinstance(latest.get("review"), dict) else None
                 judgment = review.get("correspondence") if review else None
-                if latest.get("status") == "checked" and judgment != "agrees":
+                # The check of a witness compares it with its theorem, so there is nothing to review.
+                is_witness = bool(latest["preview"].get("witness_of"))
+                if latest.get("status") == "checked" and judgment != "agrees" and not is_witness:
                     block_open += 1
                     lbl = (
                         f"Correspondence review ({judgment}) · {lname}"

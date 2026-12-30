@@ -1,0 +1,30 @@
+# Curated catalog entry: Synth Docs & Public Front Door MCP (ADR-001 §4.1, §8.4).
+# Anonymous-safe discovery, documentation, skills, deterministic cost estimation, and feedback.
+id = "synth-docs"
+title = "Synth Docs"
+url = "https://mcp.usesynth.ai/mcp?toolset=public"
+transport = "streamable_http"
+auth = "none"
+scopes = ""
+instructions = "server"
+always_show = [
+    "discover_research_capabilities",
+    "code_mode_inspect",
+    "estimate_cost",
+    "report_feedback",
+]
+
+[policy]
+# Newly discovered tools require approval until independently vetted for reads.
+read_prefixes = [
+    "discover_",
+    "estimate_"
+]
+read_names = [
+    "discover_research_capabilities",
+    "estimate_cost"
+]
+write_names = [
+    "code_mode_inspect",
+    "report_feedback"
+]

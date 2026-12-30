@@ -78,6 +78,7 @@ fn an_effect_that_only_a_turn_asks_for_leaves_no_card() -> Result<()> {
     for action in [
         "automation", "agent_profile", "monitor_probe", "mcp_call", "plugin_read", "read_external",
         "hillclimb_launch", "glyph_mount", "workspace_evaluate", "enable_pack", "script_launch",
+        "box_agent_launch",
     ] {
         let Err(error) = propose(&mut db, action) else {
             anyhow::bail!("{action}: a client's proposal was accepted");

@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from synth_code.plugin_runtime.confined import ConfinedPluginHost
+from synth_code.plugin_sdk.approvals import ApprovalBook, approves
 from synth_code.plugin_sdk.bundle import verify_bundle
 from synth_code.plugin_sdk.bundle_models import (
     InstalledPackageRecord,
@@ -28,7 +30,6 @@ from synth_code.plugin_sdk.contracts import (
 )
 from synth_code.plugin_sdk.packaging import PackageManager
 from synth_code.plugin_sdk.runtime import (
-    LocalPluginHost,
     PluginLoadReceipt,
     compute_plugin_tree_digest,
 )
@@ -601,8 +602,9 @@ class MarketplaceClient:
             )
         rev_digests, rev_releases = self._effective_revocation_sets()
         try:
+            install_dir = self.package_manager.layout.confined(Path(rec.install_dir))
             return verify_bundle(
-                Path(rec.install_dir),
+                install_dir,
                 expected_digest=rec.content_digest,
                 revoked_digests=rev_digests,
                 revoked_releases=rev_releases,
@@ -617,7 +619,11 @@ class MarketplaceClient:
                     f"{rec.plugin_id}@{rec.version}",
                     "installed release has been withdrawn and cannot run",
                 ) from exc
-            if exc.code in (PackageErrorCode.DIGEST_MISMATCH, PackageErrorCode.BUNDLE_INVALID):
+            if exc.code in (
+                PackageErrorCode.DIGEST_MISMATCH,
+                PackageErrorCode.BUNDLE_INVALID,
+                PackageErrorCode.UNSAFE_PATH,
+            ):
                 raise MarketplaceError(
                     MarketplaceErrorCode.ARTIFACT_TAMPERED,
                     f"{rec.plugin_id}@{rec.version}",
@@ -632,12 +638,38 @@ class MarketplaceClient:
             ) from exc
 
     def load_installed_into_host(
-        self, package_id: str, *, host: LocalPluginHost | None = None
-    ) -> tuple[LocalPluginHost, PluginLoadReceipt]:
-        """Verify integrity offline and load an installed package into a LocalPluginHost."""
-        self.verify_installed_offline(package_id)
+        self, package_id: str, *, host: ConfinedPluginHost | None = None
+    ) -> tuple[ConfinedPluginHost, PluginLoadReceipt]:
+        """Pin a local install and its personal approval for every sandbox crossing."""
+        if host is not None and not isinstance(host, ConfinedPluginHost):
+            raise MarketplaceError(
+                MarketplaceErrorCode.ARTIFACT_NOT_APPROVED, package_id, "installed packages require confinement"
+            )
+        authority = self.package_manager.approvals.capture(self.store_root)
+        verified = self.verify_installed_offline(package_id)
         rec = self.get_installed(package_id)
-        assert rec is not None
-        target_host = host or LocalPluginHost()
-        receipt = target_host.load(Path(rec.install_dir), approved_grants=rec.approved_grants)
+        if (
+            rec is None or rec.content_digest != verified.metadata.content_digest
+            or not approves(rec, *verified.metadata.requested_grants.capabilities)
+        ):
+            raise MarketplaceError(
+                MarketplaceErrorCode.ARTIFACT_NOT_APPROVED, package_id, "installed package needs a fresh review"
+            )
+
+        def current() -> bool:
+            try:
+                return (
+                    self.get_installed(package_id) == rec
+                    and self.verify_installed_offline(package_id).metadata.content_digest == rec.content_digest
+                    and ApprovalBook.of_person().capture(self.store_root) == authority
+                )
+            except (ValueError, OSError):
+                return False
+
+        target_host = host or ConfinedPluginHost()
+        install_dir = self.package_manager.layout.confined(Path(rec.install_dir))
+        receipt = target_host.load_installed(
+            install_dir, plugin_id=package_id, approved_grants=rec.approved_grants,
+            expected_digest=rec.content_digest, current=current,
+        )
         return target_host, receipt

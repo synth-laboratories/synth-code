@@ -6,9 +6,9 @@ extension NotebookWorkspace {
   /// The page that has the keyboard. While a panel has it, for example the palette, the one that had it before.
   var pageInHand: NotebookWorkspace {
     if let focus = window?.firstResponder as? NSView, focus.isDescendant(of: notebook) {
-      lastBeside = besideView.panes.first { focus.isDescendant(of: $0) }?.page
+      lastBeside = hosted.first { focus.isDescendant(of: $0) }?.page
     }
-    return besideView.panes.first { $0.page === lastBeside }?.page ?? self
+    return hosted.first { $0.page === lastBeside }?.page ?? self
   }
 
   /// What a panel, the palette and the menu bar work on.

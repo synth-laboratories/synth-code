@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from .limits import LIMITS
 from .notebook_paper import _MAX_SOURCE, _MAX_TOTAL
@@ -31,10 +32,12 @@ class UncheckedCode(StrEnum):
     RUN_STORE_UNSAFE = "run_store_unsafe"
     RUN_STORE_UNREADABLE = "run_store_unreadable"
     RUN_MALFORMED = "run_malformed"
+    ASSUMPTIONS_NOT_RECORDED = "assumptions_not_recorded"
     LEAN_UNREADABLE = "lean_unreadable"
     LEAN_MALFORMED = "lean_malformed"
     LEAN_TOO_LARGE = "lean_too_large"
     LEAN_FILES_LEFT = "lean_files_left"
+    WRITERS_UNREADABLE = "writers_unreadable"
 
 
 @dataclass(slots=True)
@@ -64,7 +67,11 @@ def experiment_run_inputs(owner: Path, project_id: str, unchecked: Unchecked) ->
         unchecked.add(UncheckedCode.RUN_STORE_UNSAFE, RUN_STORE)
         return {}
     try:
-        conn = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=LIMITS.notebook_database_wait_seconds)
+        conn = sqlite3.connect(
+            f"file:{quote(str(database), safe='/:')}?mode=ro",
+            uri=True,
+            timeout=LIMITS.notebook_database_wait_seconds,
+        )
         try:
             rows = conn.execute("SELECT action, metadata FROM runs WHERE project=?", (project_id,)).fetchall()
         finally:

@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from html import escape
+import html
 
+from .redact import redact
 from .research_events import research_event
+
+
+def escaped(value: object) -> str:
+    """Mask private text at display time so distinct measurements still group by their original keys."""
+    return html.escape(redact(str(value))[0], quote=True)
 
 
 def score(value):
@@ -30,11 +36,11 @@ def comparison(events):
         ]
         delta = f"{sum(matched) / len(matched):+.2f}" if matched else "not scored"
         result.append(
-            f"<section><h2>{escape(metric)} · {escape(split)}</h2><p>{len(matched)} / {len(rows)} paired · mean change {delta}</p><details><summary>Policies</summary><p>{escape(baseline)} → {escape(candidate)}</p></details><table><thead><tr><th>Seed</th><th>Baseline</th><th>Candidate</th><th>Outcome</th></tr></thead><tbody>"
+            f"<section><h2>{escaped(metric)} · {escaped(split)}</h2><p>{len(matched)} / {len(rows)} paired · mean change {delta}</p><details><summary>Policies</summary><p>{escaped(baseline)} → {escaped(candidate)}</p></details><table><thead><tr><th>Seed</th><th>Baseline</th><th>Candidate</th><th>Outcome</th></tr></thead><tbody>"
         )
         for seed, (pair, seq) in sorted(rows.items()):
             result.append(
-                f'<tr><td><a href="#event-{seq}">{seed}</a></td><td>{score(pair["baseline"])}</td><td>{score(pair["candidate"])}</td><td>{escape(pair["disposition"])}</td></tr>'
+                f'<tr><td><a href="#event-{escaped(seq)}">{escaped(seed)}</a></td><td>{score(pair["baseline"])}</td><td>{score(pair["candidate"])}</td><td>{escaped(pair["disposition"])}</td></tr>'
             )
         result.append("</tbody></table></section>")
     return "".join(result)

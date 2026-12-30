@@ -406,7 +406,7 @@ def tray_lines(jobs, selected, limit, *, width=None, now_ns=None):
         for job in jobs[start:start + room]
     ]
     if len(jobs) > room:
-        rows.append(("muted", f"+{len(jobs) - room} more"))
+        rows.append(("muted", f"  {len(jobs) - room} more"))
     return rows
 
 
@@ -461,7 +461,7 @@ def refuse_outlived_stop(client, row) -> dict:
     return {"refused": reason}
 
 
-def project_tray(jobs, identities, selected, stop_candidate, client, view, width, *, blocked, stop_row=None):
+def project_tray(jobs, identities, selected, stop_candidate, client, room, width, *, blocked, stop_row=None):
     """Tie stop confirmation to an actionable row present in the frame being painted.
 
     An armed Stop stays on screen until the owner answers it, bound to the job it was armed on
@@ -472,7 +472,7 @@ def project_tray(jobs, identities, selected, stop_candidate, client, view, width
         return [], None, None, None
     if selected not in identities:
         selected = None
-    rows = tray_lines(jobs, selected, min(LIMITS.job_tray_rows_max, max(0, view - 5)), width=width)
+    rows = tray_lines(jobs, selected, min(LIMITS.job_tray_rows_max, max(0, room)), width=width)
     row = jobs[identities.index(selected)] if selected in identities else None
     painted_stop = None
     if (

@@ -8,20 +8,22 @@ from __future__ import annotations
 
 import curses
 import os
-import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .external_editor import EditorRunner, EditorStatus, curses_suspended, edit_draft
 from .fault_words import failed_line
 from .history_search import CTRL_S, HistoryFileInvalid, HistorySearch, PromptHistory
 from .notify import DEFAULT_NOTIFY_MODE, Notifier, NotifyChange, notify_mode
 from .paste_blob import PASTE_BYTES_MAX, DraftBlobs, PastedTextUnreadable, PasteRefusal
 from .rex_protocol import scrub_osc7577_env
 from .view import COMPOSER_BYTES_MAX
+
+if TYPE_CHECKING:
+    from .external_editor import EditorRunner
 
 CTRL_G = 7
 
@@ -35,6 +37,8 @@ class ComposerChange:
 
 def run_editor(argv: Sequence[str]) -> int:
     """Run the editor on the real tty; ``OSError`` (missing binary) propagates as typed."""
+    import subprocess
+
     return subprocess.run(list(argv), env=scrub_osc7577_env(), check=False).returncode
 
 
@@ -54,7 +58,7 @@ class TerminalUx:
         runner: EditorRunner = run_editor,
         write=write_tty,
         blobs: DraftBlobs,
-        suspend: Callable[[curses.window, Callable[[bytes], object]], AbstractContextManager[None]] = curses_suspended,
+        suspend: Callable[[curses.window, Callable[[bytes], object]], AbstractContextManager[None]] | None = None,
     ):
         saved_mode = saved.get("notify")
         mode = notify_mode(saved_mode) if isinstance(saved_mode, str) else DEFAULT_NOTIFY_MODE
@@ -76,7 +80,12 @@ class TerminalUx:
 
     def suspended(self) -> AbstractContextManager[None]:
         """Another program has the terminal until the block ends."""
-        return self._suspend(self._screen, self._write)
+        suspend = self._suspend
+        if suspend is None:
+            from .external_editor import curses_suspended
+
+            suspend = curses_suspended
+        return suspend(self._screen, self._write)
 
     def set_notify(self, change: NotifyChange) -> str:
         """Apply ``/notify MODE``; the caller saves the view. Returns the status row."""
@@ -115,6 +124,8 @@ class TerminalUx:
             expanded = self._blobs.expand(draft)
         except PastedTextUnreadable as error:
             return ComposerChange(draft, failed_line("Draft kept", error))
+        from .external_editor import EditorStatus, edit_draft
+
         outcome = edit_draft(
             expanded, environ=self._environ, runner=self._runner,
             suspend=self.suspended,

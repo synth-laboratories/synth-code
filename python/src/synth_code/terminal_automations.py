@@ -30,6 +30,8 @@ __all__ = [
     "render_automation_detail",
     "render_automation_list",
     "render_three_group_drawer",
+    "state_row",
+    "state_style",
 ]
 
 # The accent is for what runs now; what waits, is over or was cancelled is quiet, as in the agent lists.
@@ -242,6 +244,10 @@ def state_row(prefix: str, name: str, word: str, width: int, style: str, *, stro
 
 
 _HASHED_ID = re.compile(r"(?P<stem>.+?-)(?P<digest>[0-9a-f]{8})[0-9a-f]{8,}")
+
+
+def state_style(state: AutomationState) -> str:
+    return _STATE_STYLES[state]
 
 
 def automation_panel_names(panels: Sequence[Any], labels: Mapping[str, str]) -> dict[str, str]:
@@ -498,6 +504,13 @@ class AutomationsPane:
         if chosen != self.selected_id:
             self.selected_id = chosen
             self.refusal = ""
+
+    def choose(self, automation_id: str | None) -> bool:
+        """Stand on this one, if the list has it."""
+        if automation_id not in self.row_ids():
+            return False
+        self.selected_id, self.refusal = automation_id, ""
+        return True
 
     def enter(self) -> bool:
         if self.selected_detail() is None:

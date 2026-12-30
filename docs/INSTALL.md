@@ -1,6 +1,6 @@
 # Install
 
-**Build** `0.0.7`
+**Build** `0.0.9`
 
 Official releases and docs live at [www.usesynth.ai/synth-code](https://www.usesynth.ai/synth-code).
 
@@ -9,7 +9,7 @@ Official releases and docs live at [www.usesynth.ai/synth-code](https://www.uses
 Synth Code ships wheels for two platforms:
 
 - Apple Silicon (arm64) on macOS 15 or later.
-- Linux x86_64 with glibc 2.39 or later (for example Ubuntu 24.04 or later). Ubuntu 22.04, Debian 12 and RHEL 9 ship older glibc and are not supported.
+- Linux x86_64 with glibc 2.34 or later (for example Ubuntu 22.04, Debian 12, AlmaLinux 9 or later). Ubuntu 20.04 and Debian 11 ship older glibc and are not supported.
 
 You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
 
@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/synth-laboratories/synth-code/main/
   sh install.sh
 ```
 
-If they differ, a release may be going up: try again in an hour, or put the release's tag, such as `synth-code-v0.0.7`, in place of `main`. The script lists the SHA-256 of every installer file it fetches and refuses any other.
+If they differ, a release may be going up: try again in an hour, or put the release's tag, such as `synth-code-v0.0.9`, in place of `main`. The script lists the SHA-256 of every installer file it fetches and refuses any other.
 
 Installing and updating need no sign-in.
 
@@ -91,26 +91,26 @@ Otherwise they stop with the reason and leave the installed version as it was. T
 
 ### Update from v0.0.6 or earlier
 
-Run `synth-code update`, or the install command again. The older updater does not check who published v0.0.7; the install command does. If `synth-code update` stops with `install_io_failed`, or v0.0.6 does not start at all (it does not on Python 3.11), use the install command. Your sessions stay.
+Run `synth-code update`, or the install command again. The older updater does not check who published v0.0.9. The install command does. If `synth-code update` stops with `install_io_failed`, or v0.0.6 does not start at all (it does not on Python 3.11), use the install command. Your sessions stay.
 
 ### Check a release by hand
 
 To rely on neither our site nor the installer, check a wheel with tools you already trust, from another machine if you like. You need `uv` and the wheel's name.
 
 ```sh
-VERSION=0.0.7
-WHEEL=synth_code-$VERSION-py3-none-macosx_15_0_arm64.whl   # Linux: manylinux_2_39_x86_64
+VERSION=0.0.9
+WHEEL=synth_code-$VERSION-py3-none-macosx_15_0_arm64.whl   # Linux: manylinux_2_34_x86_64
 uvx --from pypi-attestations==0.0.30 pypi-attestations verify pypi \
   --repository https://github.com/synth-laboratories/synth-code "pypi:$WHEEL"
 ```
 
 `OK` means that a workflow of that repository published the wheel. The command does not check which workflow or environment. To see both, open `https://pypi.org/integrity/synth-code/VERSION/WHEEL/provenance` with your version and wheel name, and look for `"workflow":"publish.yml"` and `"environment":"pypi"`. The same page on PyPI, under **Download files**, shows the wheel's SHA-256.
 
-After that check, `uv tool install synth-code==0.0.7` installs from PyPI without our site.
+After that check, `uv tool install synth-code==0.0.9` installs from PyPI without our site.
 
 ### Install the macOS Desktop app (macOS 15+ Apple Silicon)
 
-Install the matching native `Synth Code.app` companion from the installed package. There is no app to download:
+Install the matching native `Synth Code.app` companion from the installed package. It builds locally with Apple's Swift toolchain (`xcode-select --install` if you do not already have Xcode Command Line Tools); there is no app to download:
 
 ```sh
 synth-code desktop install
@@ -197,9 +197,13 @@ synth-code update
 synth-code update --rollback   # restore the previous release if needed
 ```
 
+If you use the macOS Desktop companion, run `synth-code desktop update` after upgrading to rebuild `Synth Code.app` from the new package.
+
 If you use Rex, run `synth-code rex enable` after upgrading to refresh `~/.config/rex/synth_code.lua`.
 
 ## Uninstall
+
+If you installed the macOS Desktop companion, remove it first with `synth-code desktop uninstall`.
 
 After `uv tool install`:
 

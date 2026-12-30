@@ -9,6 +9,7 @@ from copy import copy
 
 from .activity_grouping import TURN_CALLS_PREFIX, AutoEffectRows, ToolRows, TurnReply, group_activity
 from .render_types import Row
+from .turn_speed import TurnSpeeds
 
 ROW_CHUNK = 256
 CHUNK_BRANCH = 16
@@ -319,10 +320,11 @@ class Frame:
     def group_overlay(
         self, groups, width, *, consolidate_tools: bool = False,
         expanded_auto_groups: frozenset[str] = frozenset(), work_times=None, replying=frozenset(),
-        turn_calls=None, unfolded: str | None = None,
+        turn_calls=None, unfolded: str | None = None, speeds: TurnSpeeds | None = None,
     ):
         key = groups, width, self.tool_revision, consolidate_tools, expanded_auto_groups
         key = key, len(work_times or ()), replying, getattr(turn_calls, "revision", 0), unfolded
+        key = key, 0 if speeds is None else speeds.revision
         rows = RowPrefix(self.rows)
         if key != self._group_key:
             tools = (
@@ -340,7 +342,7 @@ class Frame:
                 turn_calls=None if turn_calls is None else turn_calls.turn_calls,
                 auto_effects=tuple(self._auto_effect_blocks.values()) if consolidate_tools else (),
                 replies=tuple(self._reply_blocks.values()) if consolidate_tools else (),
-                unfolded=unfolded,
+                unfolded=unfolded, speeds=speeds,
             )
             self._group_overlay = RowOverlay(rows, hidden, insertions)
             self._group_key = key
@@ -500,12 +502,12 @@ class AdjustedAnchors(Mapping):
 def grouped_frame(
     frame, groups, width, *, consolidate_tools: bool = False,
     expanded_auto_groups: frozenset[str] = frozenset(), work_times=None, replying=frozenset(),
-    turn_calls=None, unfolded: str | None = None,
+    turn_calls=None, unfolded: str | None = None, speeds: TurnSpeeds | None = None,
 ):
     overlay = frame.group_overlay(
         groups, width, consolidate_tools=consolidate_tools,
         expanded_auto_groups=expanded_auto_groups, work_times=work_times, replying=replying,
-        turn_calls=turn_calls, unfolded=unfolded,
+        turn_calls=turn_calls, unfolded=unfolded, speeds=speeds,
     )
     return (
         overlay,

@@ -374,6 +374,9 @@ local catalogue = {
   {name = "synth_code_panel_pin", title = "Synth Code: Pin panel", description = "Keeps a panel on its evidence, or lets it follow again", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Panel", maxLength = 256}, pinned = {type = "boolean", description = "Pinned"}}}},
   {name = "synth_code_panel_close", title = "Synth Code: Close panel", description = "Closes a panel; Reopen panel undoes it for a short time", category = "Synth Code", person = true, args = {type = "object", properties = {name = {type = "string", description = "Panel", maxLength = 256}}}},
   {name = "synth_code_panel_reopen", title = "Synth Code: Reopen panel", description = "Undoes this person's last close in Rex", category = "Synth Code", person = true},
+  {name = "synth_code_notebook_capture", title = "Synth Code: Capture in notebook", description = "Adds a note to today's page of this folder's notebook", category = "Synth Code", person = true, args = {type = "object", properties = {text = {type = "string", description = "Note", maxLength = 4000}}}},
+  {name = "synth_code_notebook_search", title = "Synth Code: Search notebook", description = "Finds a note of this folder's notebook and opens it in the app", category = "Synth Code", person = true, args = {type = "object", properties = {query = {type = "string", description = "Search", maxLength = 256}, target = {type = "string", description = "Note", maxLength = 256}}}},
+  {name = "synth_code_notebook_open", title = "Synth Code: Open notebook page", description = "Opens a page of this folder's notebook in the app", category = "Synth Code", person = true, args = {type = "object", properties = {target = {type = "string", description = "Page", maxLength = 256}}}},
   {name = "synth_code_layout_list", title = "Synth Code: List layouts", description = "Lists the saved layouts and the one applied here", category = "Synth Code", person = false},
   {name = "synth_code_layout_save", title = "Synth Code: Save layout", description = "Saves where the panels of this session are now, their pins and their evidence", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Name", maxLength = 256}, replace = {type = "boolean", description = "Replace"}}, required = {"name"}}},
   {name = "synth_code_layout_preview", title = "Synth Code: Preview layout", description = "Shows what a layout would open and move", category = "Synth Code", person = false, args = {type = "object", properties = {name = {type = "string", description = "Layout", maxLength = 256}}}},
@@ -413,8 +416,14 @@ local function ask(ctx, verb, name, args)
     })
     if not reply.choice then return reply, given end
     if not is_person(ctx) then error("choice_required: " .. reply.choice.title, 0) end
-    local picked = rex.ui.pick{ title = reply.choice.title, items = reply.choice.items }
-    if not picked then return nil end
+    local items = reply.choice.items
+    local picked
+    if #items == 0 then
+      picked = rex.ui.input{ title = reply.choice.title }
+    else
+      picked = rex.ui.pick{ title = reply.choice.title, items = items }
+    end
+    if not picked or picked == "" then return nil end
     given[reply.choice.param] = picked
   end
 end

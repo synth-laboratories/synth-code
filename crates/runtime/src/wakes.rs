@@ -69,7 +69,74 @@ CREATE INDEX IF NOT EXISTS wake_deliveries_activation
     WHERE activation_key IS NOT NULL AND disposition IN ('queued','completed');
 CREATE INDEX IF NOT EXISTS wake_deliveries_role_open
     ON wake_deliveries(run,role,disposition)
-    WHERE disposition='queued';";
+    WHERE disposition='queued';
+CREATE INDEX IF NOT EXISTS wakes_owner_inputs
+    ON events(run,kind,seq DESC)
+    WHERE kind='input.received' AND json_extract(payload,'$.sender') IS NULL;
+CREATE INDEX IF NOT EXISTS wakes_autonomous_fired
+    ON events(run,kind,seq)
+    WHERE kind='wake.fired' AND coalesce(json_extract(payload,'$.trigger.deadline.by'),'')!='owner';
+CREATE INDEX IF NOT EXISTS wakes_reaction_depth_skipped
+    ON events(run,json_extract(payload,'$.role'),json_extract(payload,'$.key'),seq)
+    WHERE kind='wake.skipped' AND json_extract(payload,'$.reason')='reaction_depth_exceeded';";
+
+pub(crate) const DESCRIPTION_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS temper_descriptions(
+    run TEXT NOT NULL REFERENCES runs,
+    kind TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    description TEXT NOT NULL,
+    PRIMARY KEY(run,kind,item_key));";
+
+/// Maximum word count for a Temper UI description (Grok Build style).
+pub(crate) const TEMPER_DESCRIPTION_MAX_WORDS: usize = 7;
+
+/// Clamp a Temper UI description to at most 7 clean words.
+pub(crate) fn clamp_seven_words(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = text.split_whitespace().take(TEMPER_DESCRIPTION_MAX_WORDS).collect();
+    if words.is_empty() { None } else { Some(words.join(" ")) }
+}
+
+/// Persist or clear a 7-word max UI description for a wake or monitor.
+pub(crate) fn save_description(
+    tx: &Transaction<'_>,
+    run: &str,
+    kind: &str,
+    item_key: &str,
+    raw: Option<&str>,
+) -> Result<Option<String>> {
+    // Journal open owns the migration. A legacy writer can still hold a
+    // transaction on a journal that predates it. Only that case needs DDL.
+    let initialized: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='temper_descriptions')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !initialized {
+        tx.execute_batch(DESCRIPTION_SCHEMA)?;
+    }
+    let clamped = clamp_seven_words(raw);
+    match &clamped {
+        Some(desc) => {
+            tx.execute(
+                "INSERT INTO temper_descriptions(run,kind,item_key,description) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(run,kind,item_key) DO UPDATE SET description=excluded.description",
+                params![run, kind, item_key, desc],
+            )?;
+        }
+        None => {
+            tx.execute(
+                "DELETE FROM temper_descriptions WHERE run=?1 AND kind=?2 AND item_key=?3",
+                params![run, kind, item_key],
+            )?;
+        }
+    }
+    Ok(clamped)
+}
 
 /// The journaled kind of a fired wake: an input to its role.
 pub(crate) const WAKE_FIRED: &str = "wake.fired";
@@ -104,12 +171,27 @@ impl WakeState {
 
 pub(crate) use monitor_payload::MonitorPayload;
 
-/// What made a wake fire. Wire (`trigger` in `wake.fired`): `{"deadline":{"at_ms"}}`,
+/// Why a wake with a time fired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WokenBy {
+    /// Its time was up.
+    Time,
+    /// The owner brought it forward.
+    Owner,
+}
+
+/// What made a wake fire. Wire (`trigger` in `wake.fired`): `{"deadline":{"at_ms","by"}}`,
 /// `{"signal":{"kind","seq"}}` or `{"monitor":{monitor, snapshot, observed_at}}`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Trigger {
-    Deadline { at_ms: i64 },
+    Deadline {
+        at_ms: i64,
+        /// None in a journal of 0.0.7, which does not say it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<WokenBy>,
+    },
     Signal { kind: String, seq: i64 },
     /// A fired monitor (spec §2.1).
     Monitor(Box<MonitorPayload>),
@@ -295,6 +377,10 @@ fn attend(tx: &Transaction<'_>, key: &pending::Key, observed_ms: i64) -> Result<
     if crate::review_limit::holds(tx, &row.run, &row.role, &row.key, &row.condition)? {
         return Ok(Attended::Held);
     }
+    if !policy::reaction_depth_allows(tx, &row.run, &trigger)? {
+        policy::skip_reaction_depth_once(tx, &row.run, &row.role, &row.key, &trigger, observed_ms)?;
+        return Ok(Attended::Held);
+    }
     fire(tx, row, trigger, observed_ms).map(Attended::Fired)
 }
 
@@ -303,7 +389,7 @@ fn evaluate(tx: &Transaction<'_>, row: &Row, observed_ms: i64) -> Result<Option<
         && observed_ms >= due
     {
         let trigger = match &row.condition {
-            Condition::Deadline { at_ms } => Trigger::Deadline { at_ms: *at_ms },
+            Condition::Deadline { at_ms } => Trigger::Deadline { at_ms: *at_ms, by: Some(WokenBy::Time) },
             Condition::Signal { source } => Trigger::Signal {
                 kind: stale_card::kind_at(tx, &row.run, row.after_seq)?
                     .unwrap_or_else(|| source.event_kind().to_owned()),
@@ -399,7 +485,7 @@ fn first_match(
             }
         }
         if !source.matches(&payload, turn_role.as_deref())?
-            || !policy::allows_signal(&wake.role, &wake.key, source, &payload)?
+            || !policy::allows_signal_in_tx(tx, run, seq, &wake.role, &wake.key, source, &payload)?
         {
             continue;
         }
@@ -541,7 +627,8 @@ fn fire(tx: &Transaction<'_>, row: Row, trigger: Trigger, observed_ms: i64) -> R
         row.role,
         row.key
     );
-    let (fired, input_id) = emit(tx, row.run, row.role, row.key, trigger, observed_ms)?;
+    let (fired, input_id) = emit(tx, row.run.clone(), row.role.clone(), row.key.clone(), trigger, observed_ms)?
+        .ok_or_else(|| anyhow::anyhow!("wake_reaction_depth_blocked: run={} role={} key={}", row.run, row.role, row.key))?;
     let (trigger_seq, trigger_kind) = delivery::trigger_identity(&fired.trigger, fired.seq);
     delivery::record_queued(
         tx,
@@ -589,22 +676,24 @@ pub(crate) fn fire_message(
     if already_queued {
         return Ok(None);
     }
-    emit(
+    let trigger = Trigger::Signal {
+        kind: "agent.message".to_owned(),
+        seq: msg_seq,
+    };
+    Ok(emit(
         tx,
         run.to_owned(),
         role.to_owned(),
         MESSAGE_KEY.to_owned(),
-        Trigger::Signal {
-            kind: "agent.message".to_owned(),
-            seq: msg_seq,
-        },
+        trigger,
         observed_ms,
-    )
-    .map(|(fired, _)| Some(fired))
+    )?
+    .map(|(fired, _)| fired))
 }
 
 /// Wake `role` for a fired monitor through the same journal + input path as any wake,
-/// returning both the committed `wake.fired` record and its queued input id.
+/// returning both the committed `wake.fired` record and its queued input id, or `None`
+/// when `MAX_REACTION_DEPTH` blocks autonomous wake emission.
 pub(crate) fn fire_monitor_with_input(
     tx: &Transaction<'_>,
     run: &str,
@@ -612,7 +701,7 @@ pub(crate) fn fire_monitor_with_input(
     monitor_id: &str,
     payload: MonitorPayload,
     observed_ms: i64,
-) -> Result<(FiredWake, Option<String>)> {
+) -> Result<Option<(FiredWake, Option<String>)>> {
     let source_json = serde_json::to_string(&payload.monitor.spec.source)?;
     emit_inner(
         tx,
@@ -628,20 +717,21 @@ pub(crate) fn fire_monitor_with_input(
 
 /// Wake the owner at the start of a failed probe sequence and at quarantine.
 /// The durable failure fact causes the wake and the input carries redacted diagnostics.
+/// Returns `None` when `MAX_REACTION_DEPTH` blocks autonomous wake emission.
 pub(crate) fn fire_probe_failure(
     tx: &Transaction<'_>,
     run: &str,
     notice: &crate::monitors::tick::ProbeFailureNotice,
     fact_seq: i64,
     observed_ms: i64,
-) -> Result<FiredWake> {
+) -> Result<Option<FiredWake>> {
     let monitor_id = &notice.monitor_id;
     let (key, kind) = if notice.failure.quarantined {
         ("probe_quarantined", crate::monitors::facts::MONITOR_PROBE_QUARANTINED)
     } else {
         ("probe_failed", crate::monitors::facts::MONITOR_PROBE_REFUSED)
     };
-    let (fired, _) = emit_inner(
+    Ok(emit_inner(
         tx,
         run.to_owned(),
         notice.owner_role.clone(),
@@ -653,12 +743,95 @@ pub(crate) fn fire_probe_failure(
         observed_ms,
         SupersedeTarget::WakeKey,
         Some(json!({ "monitor_id": monitor_id, "message": notice.wake_message() })),
-    )?;
-    Ok(fired)
+    )?
+    .map(|(fired, _)| fired))
+}
+
+/// Receipt returned by `wake.fire_now`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct WakeFireReceipt {
+    pub(crate) role: String,
+    pub(crate) key: String,
+    pub(crate) trigger: String,
+    pub(crate) wake_seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) input_id: Option<String>,
+}
+
+/// The owner wakes `role` before its time: the wake named by `key`, or the next one. It fires as it
+/// would by itself, so it is journaled, delivered once and gone from its own time. Only a wake that
+/// waits for a time: firing one that waits for an event would tell the agent of an event that never came.
+pub(crate) fn fire_now(
+    tx: &Transaction<'_>,
+    run: &str,
+    role: &str,
+    key: Option<&str>,
+    observed_ms: i64,
+) -> Result<WakeFireReceipt> {
+    let selected = tx
+        .query_row(
+            "SELECT key, condition, state, after_seq, due_ms FROM wakes
+             WHERE run=?1 AND role=?2 AND (?3 IS NULL OR key=?3) AND state IN (?4,?5)
+               AND json_extract(condition,'$.kind')='deadline'
+             ORDER BY due_ms, key LIMIT 1",
+            params![run, role, key, WakeState::Live.as_str(), WakeState::Armed.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((key, condition, state, after_seq, due_ms)) = selected else {
+        anyhow::bail!("wake_not_pending: run={run} role={role} key={}", key.unwrap_or("next"));
+    };
+    let row = Row {
+        run: run.to_owned(),
+        role: role.to_owned(),
+        key,
+        condition: Condition::decode(&condition)?,
+        state: if state == WakeState::Armed.as_str() { WakeState::Armed } else { WakeState::Live },
+        after_seq,
+        due_ms,
+    };
+    let fired = fire(tx, row, Trigger::Deadline { at_ms: observed_ms, by: Some(WokenBy::Owner) }, observed_ms)?;
+    let input_id = (!crate::advice::is_comparison_key(&fired.key)).then(|| TurnIdentity::Woken.input(fired.seq).0);
+    Ok(WakeFireReceipt { role: fired.role, trigger: format!("wake:{}", fired.key), key: fired.key, wake_seq: fired.seq, input_id })
+}
+
+/// Wake Core when a launched swarm reaches a terminal state (`swarm.completed` at `seq`).
+/// Returns `None` when `MAX_REACTION_DEPTH` blocks autonomous wake emission.
+pub(crate) fn fire_swarm(
+    tx: &Transaction<'_>,
+    run: &str,
+    swarm_id: &str,
+    seq: i64,
+    observed_ms: i64,
+    detail: Value,
+) -> Result<Option<FiredWake>> {
+    let trigger = Trigger::Signal {
+        kind: crate::swarms::COMPLETED_FACT.to_owned(),
+        seq,
+    };
+    Ok(emit_inner(
+        tx,
+        run.to_owned(),
+        "core".to_owned(),
+        format!("swarm:{swarm_id}"),
+        trigger,
+        observed_ms,
+        SupersedeTarget::WakeKey,
+        Some(detail),
+    )?
+    .map(|(fired, _)| fired))
 }
 
 /// Wake `role` for the automation change recorded at `seq`. Each change is its own event, so none
-/// supersedes another still queued.
+/// supersedes another still queued. Returns `None` when `MAX_REACTION_DEPTH` blocks emission.
 pub(crate) fn fire_automation(
     tx: &Transaction<'_>,
     run: &str,
@@ -667,16 +840,16 @@ pub(crate) fn fire_automation(
     seq: i64,
     observed_ms: i64,
     detail: Value,
-) -> Result<FiredWake> {
+) -> Result<Option<FiredWake>> {
     let trigger = Trigger::Signal { kind: crate::automations::store::TRANSITIONED.to_owned(), seq };
-    let (fired, _) = emit_inner(
+    Ok(emit_inner(
         tx, run.to_owned(), role.to_owned(), key.to_owned(), trigger, observed_ms, SupersedeTarget::WakeKey, Some(detail),
-    )?;
-    Ok(fired)
+    )?
+    .map(|(fired, _)| fired))
 }
 
 /// Emit a replacement or resolution wake bound to an existing occurrence, superseding only
-/// `prior_input_id` when it is still queued.
+/// `prior_input_id` when it is still queued. Returns `None` when `MAX_REACTION_DEPTH` blocks emission.
 pub(crate) fn revise_monitor_wake(
     tx: &Transaction<'_>,
     run: &str,
@@ -685,8 +858,8 @@ pub(crate) fn revise_monitor_wake(
     prior_input_id: &str,
     payload: MonitorPayload,
     observed_ms: i64,
-) -> Result<(FiredWake, String)> {
-    let (fired, input_id) = emit_inner(
+) -> Result<Option<(FiredWake, String)>> {
+    let Some((fired, input_id)) = emit_inner(
         tx,
         run.to_owned(),
         role.to_owned(),
@@ -695,9 +868,12 @@ pub(crate) fn revise_monitor_wake(
         observed_ms,
         SupersedeTarget::InputId(prior_input_id.to_owned()),
         None,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     let input_id = input_id.unwrap_or_else(|| TurnIdentity::Woken.input(fired.seq).0);
-    Ok((fired, input_id))
+    Ok(Some((fired, input_id)))
 }
 
 enum SupersedeTarget {
@@ -713,10 +889,11 @@ fn emit(
     key: String,
     trigger: Trigger,
     observed_ms: i64,
-) -> Result<(FiredWake, Option<String>)> {
+) -> Result<Option<(FiredWake, Option<String>)>> {
     emit_inner(tx, run, role, key, trigger, observed_ms, SupersedeTarget::WakeKey, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_inner(
     tx: &Transaction<'_>,
     run: String,
@@ -726,7 +903,13 @@ fn emit_inner(
     observed_ms: i64,
     supersede: SupersedeTarget,
     detail: Option<Value>,
-) -> Result<(FiredWake, Option<String>)> {
+) -> Result<Option<(FiredWake, Option<String>)>> {
+    // Central autonomous reaction-depth gate (RUST-003): all non-owner wake emitters pass
+    // through here; only explicit owner `wake.fire_now` (`WokenBy::Owner`) bypasses the cap.
+    if !policy::reaction_depth_allows(tx, &run, &trigger)? {
+        policy::skip_reaction_depth_once(tx, &run, &role, &key, &trigger, observed_ms)?;
+        return Ok(None);
+    }
     struct Row {
         run: String,
         role: String,
@@ -744,7 +927,7 @@ fn emit_inner(
         // An advice wake becomes its reserved advice turn (or a typed drop); the
         // turn's claim journals its one `wake.fired`, as before.
         let seq = crate::advice::delivery::fire(tx, &row.run, &row.key, cause)?;
-        return Ok((
+        return Ok(Some((
             FiredWake {
                 run: row.run,
                 role: row.role,
@@ -753,7 +936,7 @@ fn emit_inner(
                 seq,
             },
             None,
-        ));
+        )));
     }
     let mut woken = json!({
         "key": row.key,
@@ -821,7 +1004,7 @@ fn emit_inner(
         },
         input_cause,
     )?;
-    Ok((
+    Ok(Some((
         FiredWake {
             run: row.run,
             role: row.role,
@@ -830,7 +1013,7 @@ fn emit_inner(
             seq,
         },
         Some(input_id),
-    ))
+    )))
 }
 
 fn latest_seq(tx: &Transaction<'_>, run: &str) -> Result<i64> {

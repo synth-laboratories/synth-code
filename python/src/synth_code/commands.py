@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from .composer_failed import FailedAction
 
 __all__ = [
+    "INDEX_OPERATIONS",
     "Action",
     "AgentUi",
     "AgentUiPolicy",
@@ -48,6 +49,10 @@ __all__ = [
     "destructive_hint",
     "enter_completion",
 ]
+
+
+# The words that can follow `/index`.
+INDEX_OPERATIONS = ("ask", "reader", "list", "add", "remove", "refresh", "search", "open", "back")
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,10 +156,11 @@ class SwitchRun:
 
 
 class RunOpening(Enum):
-    """How `/new` and `/resume RUN` open a run; it names the pending row."""
+    """How `/new`, `/resume RUN` and `/fork` open a run; it names the pending row."""
 
     NEW = "new"
     RESUME = "resume"
+    FORK = "fork"
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,7 +173,8 @@ class OpenRun:
 
 class RunRefusal(Enum):
     UNKNOWN_RUN = "unknown_run"  # /resume names a run the daemon never recorded
-    RUN_EXISTS = "run_exists"  # /new names a run that already exists
+    RUN_EXISTS = "run_exists"  # /new or /fork names a run that already exists
+    NOTHING_TO_FORK = "nothing_to_fork"  # /fork before Core ended its first answer
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,8 +185,13 @@ class RunRefused:
     run: str
 
     def __str__(self) -> str:
-        reason = "Unknown run" if self.refusal is RunRefusal.UNKNOWN_RUN else "Run already exists"
-        return f"{reason} · {self.run}"
+        match self.refusal:
+            case RunRefusal.UNKNOWN_RUN:
+                return f"Unknown run · {self.run}"
+            case RunRefusal.RUN_EXISTS:
+                return f"Run already exists · {self.run}"
+            case RunRefusal.NOTHING_TO_FORK:
+                return "Nothing to fork yet"
 
 
 @dataclass(frozen=True, slots=True)

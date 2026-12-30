@@ -19,6 +19,7 @@ from ..automation_session import (
 from ..automation_wire import AutomationError
 from ..automation_words import control_error_code, control_refusal
 from ..client import Rejected
+from ..core_accounts import require_account
 from .bridge_stream import BridgeProtocolError
 
 __all__ = [
@@ -30,6 +31,7 @@ __all__ = [
     "dispatch_stream_rpc",
 ]
 
+_GIVES_WORK: Final = frozenset({AutomationAction.RESUME, AutomationAction.RUN_NOW})
 AUTOMATION_RPC_ACTIONS: Final = frozenset({"desktop-automation", "automation-action"})
 STREAM_RPC_ACTIONS: Final = frozenset({"temper-stream-deploy", "temper-stream-receipt"})
 _LINK_KEYS: Final = frozenset({"subscription_id", "label", "source_id", "view_id", "panel_id"})
@@ -85,6 +87,8 @@ def dispatch_automation_rpc(local: LocalSession, arguments: Mapping[str, object]
         action = AutomationAction(_text(arguments, "action", invalid))
     except ValueError:
         raise BridgeProtocolError(invalid, "Unknown automation action.") from None
+    if action in _GIVES_WORK:
+        require_account()
     controller = controller_for_local(local)
     result: dict[str, object] = {"ok": True, "automation_id": automation_id, "action": action.value}
     try:

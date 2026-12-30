@@ -3,18 +3,25 @@ use anyhow::Result;
 use engine_core::lifecycle::Run as RunLifecycle;
 use rusqlite::Connection;
 use std::path::Path;
+use std::time::Duration;
+
+const BUSY_TIMEOUT: Duration = Duration::from_millis(engine_core::limits::JOURNAL_BUSY_TIMEOUT_MS);
 
 pub fn open(dir: &Path) -> Result<Connection> {
     let path = dir.join("journal.sqlite");
     crate::history_startup::open_existing(&path)?;
-    initialize(Connection::open(path)?)
+    let db = Connection::open(path)?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    initialize(db)
 }
 
 pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     use crate::history_startup::{APPLICATION_ID, JOURNAL_VERSION, check_version};
+    db.busy_timeout(BUSY_TIMEOUT)?;
     let version = check_version(&db)?;
     db.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+         PRAGMA journal_size_limit=67108864;
          PRAGMA temp_store=MEMORY;
          CREATE TEMP TABLE journal_cursors(run TEXT PRIMARY KEY, seq INTEGER NOT NULL);",
     )?;
@@ -50,7 +57,11 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS effects(run TEXT REFERENCES runs,id TEXT,name TEXT,body TEXT,
             digest TEXT,phase TEXT,cursor INTEGER,PRIMARY KEY(run,id));
         CREATE TABLE IF NOT EXISTS facts(run TEXT REFERENCES runs,id TEXT,input TEXT,seq INTEGER,
-            PRIMARY KEY(run,id));",
+            PRIMARY KEY(run,id));
+        CREATE INDEX IF NOT EXISTS events_run_kind_seq ON events(run,kind,seq);
+        CREATE INDEX IF NOT EXISTS effects_phase_run ON effects(phase,run);
+        CREATE INDEX IF NOT EXISTS jobs_phase_run ON jobs(phase,run);
+        CREATE INDEX IF NOT EXISTS turns_run_role ON turns(run,role);",
     )?;
     tx.execute(
         "INSERT OR IGNORE INTO run_state(run,phase)
@@ -80,14 +91,19 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     tx.execute_batch(crate::provider_approval::SCHEMA)?;
     tx.execute_batch(crate::turn_settlement::ADAPTER_CUSTODY_SCHEMA)?;
     crate::turn_steps::initialize(&tx)?;
+    tx.execute_batch(crate::step_sends::SCHEMA)?;
     crate::input_queue::initialize(&tx)?;
     crate::surface::initialize(&tx)?;
     tx.execute_batch(crate::history::SCHEMA)?;
+    tx.execute_batch(crate::read_projects::INDEX)?;
+    tx.execute_batch(crate::auto_approve::INDEX)?;
+    tx.execute_batch(crate::turn_marks::INDEX)?;
     crate::history::install_job_notices(&tx)?;
     // Migration step profile_v1 (lane:profile): versioned agent definitions.
     tx.execute_batch(crate::profile_agents::store::SCHEMA)?;
     // Migration step `wakes_v1` (SYN-6423): the general wake journal.
     tx.execute_batch(crate::wakes::SCHEMA)?;
+    tx.execute_batch(crate::wakes::DESCRIPTION_SCHEMA)?;
     // lane:monitors migration step `monitors_v1` (SYN-6424).
     tx.execute_batch(crate::monitors::SCHEMA)?;
     // Migration step `rows_set_aside_v1`: rows a shared pass could not process.
@@ -110,6 +126,8 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     tx.execute_batch(crate::profiles::RETIRE_TURN_LIMIT)?;
     // Migration step `glyph_lifecycle_v1` (lane:advfail, SYN-6427): a source's last run lifecycle.
     crate::glyph_bridge::migrate_lifecycle(&tx)?;
+    crate::glyph_bridge::migrate_units(&tx)?;
+    crate::glyph_bridge::migrate_detail(&tx)?;
     // Migration step `mcp_bridge_v1` (lane:mcpbridge, SYN-6466): MCP host requests and catalog pins.
     tx.execute_batch(crate::mcp_bridge::SCHEMA)?;
     // Migration step `mcp_run_v1` (lane:mcprun, SYN-6466): `mcp_host_calls.op` admits `run`.
@@ -123,7 +141,18 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     crate::step_steering::initialize(&tx)?;
     // Migration step `step_context_v1` (owner, 2026-12-11): each step's context plan.
     tx.execute_batch(crate::step_context::SCHEMA)?;
+    tx.execute_batch(crate::extra_folder::SCHEMA)?;
+    tx.execute_batch(crate::security_change::SCHEMA)?;
+    tx.execute_batch(crate::package_install::SCHEMA)?;
+    tx.execute_batch(crate::turn_context::security_md::SCHEMA)?;
+    tx.execute_batch(crate::outside_write::SCHEMA)?;
+    tx.execute_batch(crate::agent_box::session::SCHEMA)?;
+    crate::agent_box::session::migrate(&tx)?;
+    tx.execute_batch(crate::agent_box::agent_run::SCHEMA)?;
     tx.execute_batch(crate::campaign_read::TERMINAL_SCHEMA)?; // lane:hcread migration step `campaign_terminal_v1` (SYN-6431)
+    tx.execute_batch(crate::swarms::SCHEMA)?; // lane:swarms migration step `swarm_launches_v1`
+    crate::swarms::migrate_ends(&tx)?;
+    tx.execute_batch(crate::capacity::SCHEMA)?; // subagent capacity expansion overrides
     tx.execute_batch(crate::glyph_bridge::view_intent_op::SCHEMA)?; // SYN-6551
     tx.execute_batch(crate::agent_tools::author_view::SCHEMA)?; // SYN-6504
     tx.execute_batch(crate::agent_tools::bounded_comparison::SCHEMA)?; // SYN-6506
@@ -133,4 +162,44 @@ pub(super) fn initialize(mut db: Connection) -> Result<Connection> {
     }
     tx.commit()?;
     Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_sets_busy_timeout_and_creates_hot_indexes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("journal-schema-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let db = open(&dir)?;
+        let timeout_ms: i64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        assert_eq!(timeout_ms, 5_000);
+        for index in [
+            "events_run_kind_seq",
+            "effects_phase_run",
+            "jobs_phase_run",
+            "turns_run_role",
+            "turn_context_docs_kind_role_path",
+            "turn_step_calls_open",
+        ] {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                [index],
+                |row| row.get(0),
+            )?;
+            assert!(exists, "missing index {index}");
+        }
+        drop(db);
+        // Reopening exercises `history_startup::open_existing` and idempotent index creation.
+        let reopened = open(&dir)?;
+        let timeout_ms: i64 = reopened.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        assert_eq!(timeout_ms, 5_000);
+        drop(reopened);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

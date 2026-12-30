@@ -58,7 +58,7 @@ def freeze(portal, rev, pages):
     return Bundle(content, rev, tuple(pages))
 
 
-def upload(portal, rev, pages, *, approved_sha256, notebook, cursor):
+def upload(portal, rev, pages, *, approved_sha256, notebook, cursor, consent):
     """Owner-only entry point. Invoke once after preview and destination approval."""
     from synth_code.artifacts import publish_content
 
@@ -71,11 +71,12 @@ def upload(portal, rev, pages, *, approved_sha256, notebook, cursor):
         cursor,
         bundle.html,
         "Selected portal pages",
+        consent,
         title="Synth Portal",
     )
 
 
-def audience(client, seq, *, approved_sha256, action):
+def audience(client, seq, *, approved_sha256, action, consent=None):
     from synth_code.artifacts import publication_at, share
 
     if (
@@ -83,4 +84,4 @@ def audience(client, seq, *, approved_sha256, action):
         or publication_at(client, seq).record.sha256 != approved_sha256
     ):
         raise ValueError("audience_mismatch")
-    return share(client, seq, revoke=action == "revoke")
+    return share(client, seq, consent, revoke=action == "revoke")

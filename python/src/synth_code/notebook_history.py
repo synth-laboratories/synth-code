@@ -14,6 +14,7 @@ from . import notebook_project as nb_proj
 from .credential_files import project_credential
 from .limits import LIMITS
 from .notebook_project import NotebookProject, Page, ProjectError, ProjectSnapshot
+from .notebook_version_changes import page_change, version_records
 
 __all__ = ("HistoryError", "history_diff", "history_list", "history_restore_preview", "roam_import_preview")
 
@@ -384,10 +385,12 @@ def history_list(project: NotebookProject, params: dict[str, Any] | None = None)
                 if snap.project_id != current.project_id:
                     raise HistoryError("invalid_revision", "foreign project revision")
                 loaded.append((mtime_ns, snap))
+            records = version_records(directory, _MAX_HISTORY_SCAN)
     except HistoryError:
         raise
     except (OSError, ProjectError) as exc:
         raise HistoryError("history_unavailable", "cannot read retained revision history") from exc
+    versions = {snap.revision: snap for _, snap in loaded}
     loaded.sort(key=lambda x: (x[0], 1 if x[1].revision == current.revision else 0, x[1].revision))
     if page_filter is not None:
         loaded = [item for item in loaded if any(p.id == page_filter for p in item[1].pages)]
@@ -395,7 +398,10 @@ def history_list(project: NotebookProject, params: dict[str, Any] | None = None)
     selected = loaded[-limit:] if truncated else loaded
     rows, prev_snap = [], None
     for mtime_ns, snap in selected:
+        record = records.get(snap.revision)
         rows.append({
+            "made_at": None if record is None else record.made_at,
+            "change": None if page_filter is None else page_change(record, versions, snap, page_filter),
             "revision": snap.revision, "timestamp": datetime.fromtimestamp(mtime_ns / 1e9, tz=UTC).isoformat(),
             "page_count": len(snap.pages), "block_count": sum(len(p.blocks) for p in snap.pages),
             "summary": _revision_summary(prev_snap, snap), "is_current": snap.revision == current.revision,
@@ -473,6 +479,6 @@ def history_restore_preview(project: NotebookProject, params: dict[str, Any] | N
         "current_revision": current.revision, "target_revision": target_rev,
         "approval_digest": hashlib.sha256(_json_bytes(basis)).hexdigest(),
         "read_only": True, "concurrent_edit_checked": expected is not None,
-        "has_changes": bool(diff["added"] or diff["removed"] or diff["modified"] or diff["title_changed"]),
+        "has_changes": current_page != target_page,
         "would_overwrite_blocks": len(diff["removed"]) + len(diff["modified"]), "diff": diff,
     }

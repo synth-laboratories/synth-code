@@ -5,8 +5,9 @@ owner-selected workspace SQLite ``ResultsLedger``, append-only research log
 (``.jsonl`` / ``.ndjson`` / ``.log``), or complete document without ever:
 
 * creating directories or files on disk,
-* creating SQLite ``-wal`` or ``-shm`` sidecars (opens strictly via
-  ``file:<path>?mode=ro&immutable=1`` with ``PRAGMA query_only = ON``),
+* creating SQLite ``-wal`` or ``-shm`` sidecars on rollback-journal DBs, while
+  still reading active WAL sidecars consistently (opens via
+  ``file:<path>?mode=ro`` with ``busy_timeout`` and ``PRAGMA query_only = ON``),
 * altering database schemas, or
 * falling back to any shared or default ledger path.
 """
@@ -44,6 +45,7 @@ __all__ = [
 ]
 
 from .limits import LIMITS
+from .local_index_sqlite import open_reader
 
 DEFAULT_MAX_EXCERPT_BYTES = LIMITS.local_index_excerpt_bytes
 DEFAULT_MAX_RESULTS = LIMITS.local_index_results
@@ -54,7 +56,6 @@ SQLITE_AUTHORITY = "workspace_sqlite_ledger"
 LOG_AUTHORITY = "workspace_research_log"
 DOCUMENT_AUTHORITY = "workspace_document"
 
-_SQLITE_MAGIC = b"SQLite format 3\x00"
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _PREFERRED_LEDGER_TABLES = ("results_ledger", "ledger_entries", "entries", "results", "runs")
@@ -416,21 +417,13 @@ class ReadOnlyLocalIndex:
             return (None, err_status, detail)
         try:
             with os.fdopen(fd, "rb", closefd=True) as stream:
-                header = stream.read(len(_SQLITE_MAGIC))
+                conn = open_reader(resolved, stream, max_bytes=self._max_file_bytes)
         except PermissionError:
             return (None, ReadStatus.DENIED, "permission_denied")
         except OSError as exc:
             return (None, ReadStatus.UNREADABLE, f"header_read_failed:{exc.errno}")
-
-        if header != _SQLITE_MAGIC:
-            return (None, ReadStatus.UNREADABLE, "invalid_sqlite_header")
-
-        # Strict read-only + immutable URI prevents SQLite from ever creating -wal/-shm sidecars.
-        uri = f"file:{quote(str(resolved), safe='/')}?mode=ro&immutable=1"
-        try:
-            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only = ON")
+        except ValueError as exc:
+            return (None, ReadStatus.UNREADABLE, str(exc))
         except sqlite3.Error as exc:
             return (None, ReadStatus.UNREADABLE, f"sqlite_open_failed:{type(exc).__name__}")
         return (conn, None, "")

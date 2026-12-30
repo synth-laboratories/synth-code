@@ -25,6 +25,7 @@ from ..companion.storage import replace as replace_file
 from ..memory_paths import HOME_ENV
 from .bundle_models import InstalledPackageRecord, TrustDecision
 from .contracts import Capability
+from .core_authority import core_authority
 
 __all__ = ("EARLIER_APPROVAL_WORDS", "NOT_APPROVED_WORDS", "ApprovalBook", "StoreApprovals", "approves")
 
@@ -81,6 +82,23 @@ class ApprovalBook:
         """The exact bytes a decision is made from; asked for again before a package runs."""
         return read(self._path(store))
 
+    def incarnation(self, store: Path) -> tuple[int, int, int] | None:
+        """Detect replacement even when withdrawal and reapproval restore identical bytes."""
+        try:
+            info = self._path(store).lstat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_ctime_ns
+
+    def capture(self, store: Path) -> tuple[bytes | None, tuple[int, int, int] | None]:
+        """Refuse a withdrawal or replacement in the middle of reading an approval."""
+        store = store.resolve()
+        before = self.incarnation(store)
+        raw = self.raw(store)
+        if self.incarnation(store) != before or (before is None) != (raw is None):
+            raise ValueError("plugin approval changed while reading")
+        return raw, before
+
     def of(self, store: Path, raw: bytes | None) -> StoreApprovals:
         return StoreApprovals(MappingProxyType({
             plugin_id: MappingProxyType({
@@ -90,18 +108,37 @@ class ApprovalBook:
             for plugin_id, revisions in _packages(store, raw).items()
         }))
 
+    def core_revisions(self, store: Path, raw: bytes | None, authority: str) -> set[tuple[str, str]]:
+        """The package must also pass normal trust and capability checks before use."""
+        return {
+            (plugin, revision)
+            for plugin, revisions in _packages(store, raw).items()
+            for revision, entry in revisions.items()
+            if entry.get("core_authority", "") == authority
+        }
+
     def approve(self, store: Path, record: InstalledPackageRecord, trust: TrustDecision) -> None:
         """Keep TRUST for the bytes of RECORD. The approval of an earlier version stays, for undo."""
         entry = {"trust": trust.to_dict(), "grants": sorted(item.value for item in record.approved_grants)}
+        if record.approved_grants <= {Capability.WORKSPACE_READ}:
+            entry["core_authority"] = core_authority(store)
         self._change(store, lambda packages: packages.setdefault(record.plugin_id, {}).__setitem__(record.content_digest, entry))
+
+    def withdraw(self, store: Path, record: InstalledPackageRecord, trust: TrustDecision) -> None:
+        """Withdraw all earlier revisions atomically, keeping the active refusal visible."""
+        if trust.approved or trust.approved_capabilities or trust.expected_digest != record.content_digest:
+            raise ValueError("withdrawal must refuse the installed revision")
+        refusal = {record.content_digest: {"trust": trust.to_dict(), "grants": []}}
+        self._change(store, lambda packages: packages.__setitem__(record.plugin_id, refusal))
 
     def forget(self, store: Path, plugin_id: str) -> None:
         self._change(store, lambda packages: packages.pop(plugin_id, None))
 
     def _path(self, store: Path) -> Path:
-        return self._folder / f"{hashlib.sha256(os.fsencode(store)).hexdigest()}.json"
+        return self._folder / f"{hashlib.sha256(os.fsencode(store.resolve())).hexdigest()}.json"
 
     def _change(self, store: Path, change: Callable[[_Packages], object]) -> None:
+        store = store.resolve()
         path = self._path(store)
         with exclusive(self._folder, path.stem):
             before = read(path)
@@ -115,6 +152,6 @@ def _packages(store: Path, raw: bytes | None) -> _Packages:
     if raw is None:
         return {}
     data = decode(raw)
-    if data.get("schema") != _SCHEMA or data.get("store") != str(store) or not isinstance(data.get("packages"), dict):
+    if data.get("schema") != _SCHEMA or data.get("store") != str(store.resolve()) or not isinstance(data.get("packages"), dict):
         raise ValueError("the plugin approvals of this folder were written by another version")
     return data["packages"]

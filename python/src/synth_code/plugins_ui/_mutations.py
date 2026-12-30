@@ -8,11 +8,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from synth_code_plugins._sdk.backend_environment import DEFAULT_ON_PACKS, PUBLIC_PACKS
+from synth_code_plugins._sdk.backend_environment import PUBLIC_PACKS
 from synth_code_plugins._sdk.backend_process import BackendRefused
 
 from .. import plugin_registry
-from ..default_pack_seals import bootstrap_default_on_packs, read_default_on_seal
+from ..default_pack_seals import bootstrap_again
 from ..labels import refusal_words
 from ..plugin_config import ConfigLayer, resolve_layered_config
 from ..plugin_discovery import hash_directory_metadata, load_layer_configs
@@ -62,6 +62,7 @@ from .models import (
 from .package_review import PackageReview, review_package
 
 if TYPE_CHECKING:
+    from ..companion.pack_installs import PackInstalls
     from ..companion.storage import Local
     from .controller import PluginsUIController
 
@@ -69,6 +70,7 @@ __all__ = (
     "build_blast_radius_preview",
     "build_permission_scope",
     "execute_plugin_mutation",
+    "installs_of",
     "matching_active_grants",
 )
 
@@ -464,14 +466,27 @@ def _waits_for_environment(record: PluginRecord) -> bool:
     return record.enabled and record.readiness is ReadinessState.AWAITING_ENVIRONMENT and record.id in PUBLIC_PACKS
 
 
-def _prepare_again(ctx: RegistryContext, record: PluginRecord) -> tuple[str, bool, str | None, dict[str, Any]]:
+def installs_of(ctx: RegistryContext) -> PackInstalls | None:
+    """The installs that run beside the requests of the app. Without them a request waits for its install."""
+    return getattr(ctx.local, "pack_installs", None)
+
+
+def _prepare_again(
+    ctrl: PluginsUIController, ctx: RegistryContext, record: PluginRecord
+) -> tuple[str, bool, str | None, dict[str, Any]]:
     """Ask for the environment once more, as the start of the runtime did. It proposes and allows nothing."""
-    pid, code = record.id, None
-    if record.activation_preference is ActivationPreference.DEFAULT_ON:
-        state = Path(ctx.state_dir if ctx.state_dir is not None else ctx.client.state)
-        # The receipts are written as one file, so the packs that already have one are asked for with it.
-        packs = [pack for pack in DEFAULT_ON_PACKS if pack == pid or read_default_on_seal(state, pack) is not None]
-        code = bootstrap_default_on_packs(state, envs_root=ctx.envs_root, packs=packs).get(pid, {"code": "awaiting_environment"}).get("code")
+    pid, code, installs = record.id, None, installs_of(ctx)
+    at_start = record.activation_preference is ActivationPreference.DEFAULT_ON
+    state = Path(ctx.state_dir if ctx.state_dir is not None else ctx.client.state)
+    if installs is not None:
+        from ..companion.pack_installs import INSTALLING, StartPack
+        from ..plugin_commands import ApprovedPack
+
+        wanted = StartPack(pid, state) if at_start else ApprovedPack(pid, record.identity.revision)
+        installs.again(wanted, lambda: ctrl.install_ended(pid))
+        code = INSTALLING
+    elif at_start:
+        code = (bootstrap_again(state, pid, envs_root=ctx.envs_root) or {"code": "awaiting_environment"}).get("code")
     else:
         try:
             asked = plugin_registry.enable_plugin(ctx, pid)
@@ -514,7 +529,7 @@ def execute_plugin_mutation(
             raise PluginsUiError(exc.code, exc.stage, exc.cause) from exc
         record = plugin_registry.inspect_plugin(ctx, pid, agent_facing=False).plugin
         if _waits_for_environment(record):
-            return _prepare_again(ctx, record)
+            return _prepare_again(ctrl, ctx, record)
         try:
             res = plugin_registry.enable_plugin(ctx, pid)
         except PluginRegistryError as exc:

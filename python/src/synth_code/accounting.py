@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 __all__ = [
     "AccountingField",
@@ -18,6 +19,7 @@ __all__ = [
     "AccountingInvalid",
     "AccountingName",
     "UnreportedReason",
+    "cut_without_count",
     "from_envelope",
     "from_receipt",
     "receipt_accounting",
@@ -38,6 +40,8 @@ class UnreportedReason(StrEnum):
     LEGACY_RECEIPT_NULL = "legacy_receipt_null"
     # ChatGPT subscription turns do not go through Shoal and have no Shoal usage record.
     INCLUDED_IN_CHATGPT_SUBSCRIPTION = "included_in_chatgpt_subscription"
+    ON_DEVICE = "on_device"  # the model ran on this machine; nobody bills it
+    BILLED_BY_PROVIDER = "billed_by_provider"  # the account behind the person's own key
 
 
 class AccountingName(StrEnum):
@@ -148,3 +152,12 @@ def from_receipt(receipt: Mapping[str, object], name: AccountingName) -> Account
         raise
     except ValueError as error:
         raise AccountingInvalid(name, str(error)) from error
+
+
+def cut_without_count(finished: Mapping[str, Any]) -> bool:
+    """Whether a turn ended before its answer did, and nobody reported what that answer used."""
+    if (finished.get("outcome") or {}).get("kind") not in ("cancelled", "failed"):
+        return False
+    before = finished.get("completed_step_usage") or {}
+    counted = finished.get("usage") is not None or finished.get("usage_ref") is not None
+    return not counted and before.get("failed_attempt_usage") != "retained_in_completed_steps"

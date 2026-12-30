@@ -11,6 +11,7 @@ from uuid import uuid4
 from .. import installer, runtimes, session
 from ..approvals import ApprovalQueue
 from ..client import Client, Rejected
+from ..core_accounts import SignInRequired, require_account
 from ..profile_cli import resolve_initial_profile
 from ..session_client import (
     AttachmentHandle,
@@ -166,6 +167,10 @@ class WorkspaceAcpRuntime:
                 data={"cwd": str(cwd)},
             )
         identity = RunIdentity.from_parts(cwd, self._state_for(cwd), f"run-{uuid4().hex[:12]}")
+        try:
+            require_account()
+        except SignInRequired as error:
+            raise AcpProtocolError(AcpErrorCode.PERMISSION_DENIED, error.code, "Sign in required") from error
         with Client(identity.state_dir, identity.run_id) as client:
             self._connect(client, cwd)
         return DiscoveredRun(identity=identity, live=True, saved=True)

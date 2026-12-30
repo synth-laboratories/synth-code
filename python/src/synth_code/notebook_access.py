@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -24,7 +25,9 @@ from synth_code.notebook_policy import PolicyError, _path_parts, _read_input
 from synth_code.notebook_project import Block, NotebookProject, ProjectSnapshot, new_id
 
 from .limits import LIMITS
+from .notebook_access_place import GRANTED_HERE
 from .notebook_access_refusal import AccessCode, AccessError
+from .notebook_transaction import begin, begin_snapshot
 
 __all__ = ("AccessCode", "AccessError", "check_dispatch", "check_grant", "check_proposal", "end_grant", "file_digest", "handle", "readable_file")
 
@@ -38,12 +41,26 @@ _SCRATCH_BLOCKS_MAX = LIMITS.notebook_access_scratch_blocks_max
 _SCRATCH_REVISIONS_MAX = LIMITS.notebook_access_scratch_revisions_max
 _SCRATCH_TEXT_MAX = LIMITS.notebook_access_scratch_text_max
 _SCRATCH_KINDS = ("note", "assumption", "task", "attempt", "failure", "finding", "question")
-_SCHEMA = """
+_READ_ONLY_ACTIONS = frozenset({
+    "grant/list", "scratch/read", "scratch/list", "scratch/history", "task/status",
+    "review/count", "review/counts", "review/list",
+})
+_GRANTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS grants (
  id TEXT PRIMARY KEY, project TEXT NOT NULL, root TEXT NOT NULL,
  agent TEXT NOT NULL, targets TEXT NOT NULL, permissions TEXT NOT NULL,
  revision TEXT NOT NULL, expires REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
 );
+"""
+# Older writers preserve unknown target kinds when widening a grant.
+_DRAFT_GUARD = """
+CREATE TRIGGER IF NOT EXISTS immutable_draft_targets BEFORE UPDATE OF targets ON grants
+WHEN EXISTS (SELECT 1 FROM json_each(OLD.targets) WHERE value='plugin-draft')
+BEGIN
+ SELECT RAISE(ABORT, 'plugin draft grant cannot be widened');
+END;
+"""
+_SCHEMA = """
 CREATE TABLE IF NOT EXISTS scratch (
  project TEXT NOT NULL, id TEXT NOT NULL, source TEXT NOT NULL,
  title TEXT NOT NULL, revision TEXT NOT NULL, blocks TEXT NOT NULL,
@@ -76,7 +93,7 @@ class _Grant:
     revision: str
 
     def permits(self, permission: str, target: str) -> bool:
-        return permission in self.permissions and target in self.targets
+        return permission in self.permissions and self.targets.get(target) not in (None, "plugin-draft")
 
     def require(self, permission: str, target: str) -> None:
         if not self.permits(permission, target):
@@ -88,7 +105,7 @@ def check_dispatch(
 ) -> None:
     """An active inference requires ongoing read authority, including for a fixed view."""
     snapshot = project.read()
-    with _transaction(project, owner) as connection:
+    with _transaction(project, owner, reading=True) as connection:
         grant = _grant(connection, project, snapshot, agent_id, grant_id)
         grant.require("read", target)
         if _paused(connection, snapshot.project_id, agent_id):
@@ -105,7 +122,7 @@ def check_grant(
 ) -> None:
     """What the agent may do now. The review service asks before it takes a proposal."""
     snapshot = project.read()
-    with _transaction(project, owner) as connection:
+    with _transaction(project, owner, reading=True) as connection:
         grant = _grant(connection, project, snapshot, agent_id, grant_id)
         _reviewable(project, snapshot, grant, permission, target)
 
@@ -121,7 +138,7 @@ def check_proposal(
     """Whether the owner can accept what the agent proposed under this grant. Its time limit bounds the agent and
     not the owner, who may decide the next day. Only a revoke takes the proposals back."""
     snapshot = project.read()
-    with _transaction(project, owner) as connection:
+    with _transaction(project, owner, reading=True) as connection:
         grant = _grant(connection, project, snapshot, agent_id, grant_id, timed=False)
         _reviewable(project, snapshot, grant, permission, target)
 
@@ -144,8 +161,13 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
     Owner-only calls must never be exposed as agent tools. The router binds
     agent_id and grant_id for every agent call.
     """
+    if action == "agent/question":
+        # Reading a reviewed thread performs its own fresh grant transactions.
+        from . import notebook_question_delivery
+
+        return notebook_question_delivery.read_for_recipient(project, owner, params)
     snapshot = project.read()
-    with _transaction(project, owner) as connection:
+    with _transaction(project, owner, reading=action in _READ_ONLY_ACTIONS) as connection:
         if action.startswith("agent/"):
             return _agent(connection, project, snapshot, action, params)
         return _owner(connection, project, snapshot, action, params)
@@ -158,18 +180,16 @@ def end_grant(owner: Path, grant_id: str) -> None:
         connection.execute("UPDATE grants SET expires=MIN(expires,?) WHERE id=?", (time.time(), grant_id))
 
 
-@contextmanager
-def _transaction(project: NotebookProject, owner: Path):
+def _transaction(project: NotebookProject, owner: Path, *, reading: bool = False):
     root = project.root.resolve(strict=True)
     directory = owner.absolute()
     if directory.is_relative_to(root) or root.is_relative_to(directory):
         raise AccessError(AccessCode.OWNER_STORE_IN_PROJECT)
-    with _store(owner) as connection:
-        yield connection
+    return _store(owner, reading=reading)
 
 
 @contextmanager
-def _store(owner: Path):
+def _store(owner: Path, *, reading: bool = False):
     directory = owner.absolute()
     if directory.resolve(strict=True) != directory:
         raise AccessError(AccessCode.OWNER_STORE_LINKED)
@@ -183,18 +203,24 @@ def _store(owner: Path):
     database = directory / "notebook-access.sqlite"
     if database.exists() or database.is_symlink():
         metadata = database.lstat()
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_nlink != 1
-            or metadata.st_uid != os.getuid()
-        ):
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_uid != os.getuid():
             raise AccessError(AccessCode.OWNER_STORE_FILE_UNSAFE)
-    with closing(sqlite3.connect(database, timeout=LIMITS.notebook_database_wait_seconds)) as connection:
+    connection = sqlite3.connect(database, timeout=LIMITS.notebook_database_wait_seconds, isolation_level=None)
+    with closing(connection), connection:
         connection.row_factory = sqlite3.Row
-        connection.executescript(_SCHEMA)
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            yield connection
+        connection.execute("PRAGMA foreign_keys=ON")
+        if not reading:
+            connection.execute("PRAGMA busy_timeout=5000")
+        grants = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grants'"
+        initialize_grants = not reading or not connection.execute(grants).fetchone()
+        begin(connection, _SCHEMA, reading=reading and not initialize_grants)
+        if initialize_grants:
+            connection.execute(_GRANTS_SCHEMA)
+            connection.execute(_DRAFT_GUARD)
+            if reading:
+                connection.commit()
+                begin_snapshot(connection)
+        yield connection
 
 
 def _owner(connection, project, snapshot, action, params):
@@ -205,13 +231,15 @@ def _owner(connection, project, snapshot, action, params):
         permissions = _strings(params, "permissions", len(_PERMISSIONS))
         if not targets or not permissions or not set(permissions) <= _PERMISSIONS:
             raise AccessError(AccessCode.GRANT_EMPTY)
+        if any(t.startswith("plugin-draft:") for t in targets) and (len(targets) != 1 or not set(permissions) <= {"read", "propose"}):
+            raise AccessError(AccessCode.ACTION_OUTSIDE_GRANT)
+        if any(t.startswith("view:") for t in targets) and (len(targets) != 1 or set(permissions) != {"read"}):
+            raise AccessError(AccessCode.ACTION_OUTSIDE_GRANT)
         duration = _integer(params, "duration_seconds", 1, _GRANT_SECONDS_MAX)
         _require_capacity(connection, "grants", project_id)
         identifier = new_id()
         expires = time.time() + duration
-        target_kinds = {
-            target: _validate_target(connection, project, snapshot, target) for target in targets
-        }
+        target_kinds = {t: _validate_target(connection, project, snapshot, t) for t in targets}
         connection.execute(
             "INSERT INTO grants VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
             (
@@ -238,12 +266,13 @@ def _owner(connection, project, snapshot, action, params):
         grant_id, agent = _text(params, "grant_id"), _text(params, "agent_id", maximum=256)
         grant = _grant(connection, project, snapshot, agent, grant_id)
         wanted = [*grant.targets, *(item for item in _strings(params, "targets", _TARGET_COUNT_MAX) if item not in grant.targets)]
+        if "plugin-draft" in grant.targets.values() or any(t.startswith("plugin-draft:") for t in wanted):
+            raise AccessError(AccessCode.ACTION_OUTSIDE_GRANT)
+        if "view" in grant.targets.values() or any(t.startswith("view:") for t in wanted):
+            raise AccessError(AccessCode.ACTION_OUTSIDE_GRANT)
         if len(wanted) > _TARGET_COUNT_MAX:
             raise AccessError(AccessCode.FIELD_INVALID, field="targets")
-        kinds = {
-            target: grant.targets.get(target) or _validate_target(connection, project, snapshot, target)
-            for target in wanted
-        }
+        kinds = {t: grant.targets.get(t) or _validate_target(connection, project, snapshot, t) for t in wanted}
         connection.execute("UPDATE grants SET targets=? WHERE id=?", (_json(kinds), grant_id))
         return {"grant_id": grant_id, "targets": wanted, "revision": snapshot.revision}
     if action == "grant/list":
@@ -320,7 +349,7 @@ def _owner(connection, project, snapshot, action, params):
         )
         return {"agent_id": agent, "paused": paused}
     if action == "review/count":
-        return {"pending_count": _count_pending(connection, project_id)}
+        return {"pending_count": _count_pending(connection, project_id, str(project.root))}
     if action == "review/counts":
         # Owner-only. Cross-project navigation needs counts, never a foreign payload.
         rows = connection.execute(
@@ -330,13 +359,13 @@ def _owner(connection, project, snapshot, action, params):
     if action == "review/list":
         offset = _integer(params, "offset", 0, _PENDING_MAX) if "offset" in params else 0
         rows = connection.execute(
-            """SELECT * FROM pending WHERE project=?
+            f"""SELECT * FROM pending WHERE project=? AND {GRANTED_HERE}
                ORDER BY (decision='pending') DESC, rowid DESC LIMIT ? OFFSET ?""",
-            (project_id, _RESULTS_MAX, offset),
+            (project_id, project_id, str(project.root), _RESULTS_MAX, offset),
         )
         return {
             "reviews": [_pending_view(connection, row) for row in rows],
-            "pending_count": _count_pending(connection, project_id),
+            "pending_count": _count_pending(connection, project_id, str(project.root)),
         }
     if action == "review/decide":
         agent = _text(params, "agent_id")
@@ -345,9 +374,9 @@ def _owner(connection, project, snapshot, action, params):
         if decision not in {"acknowledged", "dismissed"}:
             raise AccessError(AccessCode.FIELD_INVALID, field="decision")
         changed = connection.execute(
-            """UPDATE pending SET decision=? WHERE project=? AND agent=?
-               AND event=? AND (decision='pending' OR decision=?)""",
-            (decision, project_id, agent, event, decision),
+            f"""UPDATE pending SET decision=? WHERE project=? AND agent=?
+               AND event=? AND (decision='pending' OR decision=?) AND {GRANTED_HERE}""",
+            (decision, project_id, agent, event, decision, project_id, str(project.root)),
         ).rowcount
         if changed != 1:
             raise AccessError(AccessCode.REVIEW_NOT_PENDING)
@@ -362,6 +391,11 @@ def _agent(connection, project, snapshot, action, params):
     # An independent job can report a completion while its agent is paused.
     if action != "agent/complete" and _paused(connection, snapshot.project_id, agent):
         raise AccessError(AccessCode.AGENT_PAUSED)
+    if action == "agent/plugin-draft":
+        target, permission = _text(params, "target"), _text(params, "permission")
+        if grant.targets.get(target) != "plugin-draft" or permission not in {"read", "propose"} or permission not in grant.permissions:
+            raise AccessError(AccessCode.ACTION_OUTSIDE_GRANT)
+        return {"project_id": snapshot.project_id}
     if action == "agent/search":
         if "revision" in params and not grant.revision == params["revision"] == snapshot.revision:
             raise AccessError(AccessCode.GRANT_BEHIND_PROJECT)
@@ -378,10 +412,16 @@ def _agent(connection, project, snapshot, action, params):
                     if len(hits) == _RESULTS_MAX:
                         return {"hits": hits}
         return {"hits": hits}
-    if action in {"agent/read", "agent/selection"}:
+    if action in {"agent/read", "agent/selection", "agent/file_digest"}:
         target = _text(params, "target")
         grant.require("read", target)
         revision = params.get("revision", snapshot.revision)
+        if action == "agent/file_digest":
+            # Verify a bounded comparison input without releasing the whole file
+            # as agent text. A block with the same name confers no file access.
+            if grant.targets[target] != "native" or revision != snapshot.revision:
+                raise AccessError(AccessCode.FILE_UNAVAILABLE)
+            return {"digest": hashlib.sha256(_native(project, target)).hexdigest()}
         selected = snapshot
         if revision != snapshot.revision:
             if action == "agent/selection":
@@ -400,6 +440,8 @@ def _agent(connection, project, snapshot, action, params):
             }
         if grant.targets[target] != "block":
             raise AccessError(AccessCode.BLOCK_UNAVAILABLE)
+        # A line that its owner deleted is gone from the approved revision too. Undo brings it back.
+        _block(snapshot, target)
         block = _block(selected, target)
         if action == "agent/read":
             return _block_view(block, selected)
@@ -553,18 +595,15 @@ def _agent(connection, project, snapshot, action, params):
 
 
 def _validate_target(connection, project, snapshot, target):
-    if (
-        target.startswith("view:")
-        and len(target) == 69
-        and all(c in "0123456789abcdef" for c in target[5:])
-    ):
+    if re.fullmatch(r"plugin-draft:[a-z][a-z0-9_.-]{0,63}", target):
+        return "plugin-draft"
+    if re.fullmatch(r"view:[0-9a-f]{64}", target):
         # A derived view grant grants no file, block or tool authority.
         return "view"
     if _find_block(snapshot, target) is not None:
         return "block"
-    if connection.execute(
-        "SELECT 1 FROM scratch WHERE project=? AND id=?", (snapshot.project_id, target)
-    ).fetchone():
+    scratch = "SELECT 1 FROM scratch WHERE project=? AND id=?"
+    if connection.execute(scratch, (snapshot.project_id, target)).fetchone():
         return "scratch"
     if any(pin.revision == target for pin in EvidenceStore(project).pins()):
         return "evidence"
@@ -645,13 +684,13 @@ def _grant(connection, project, snapshot, agent, grant_id, *, timed=True):
         raise AccessError(AccessCode.GRANT_REVOKED)
     if timed and row["expires"] <= time.time():
         raise AccessError(AccessCode.GRANT_EXPIRED)
-    return _Grant(
-        grant_id,
-        agent,
-        json.loads(row["targets"]),
-        frozenset(json.loads(row["permissions"])),
-        row["revision"],
-    )
+    targets = json.loads(row["targets"])
+    permissions = frozenset(json.loads(row["permissions"]))
+    if "plugin-draft" in targets.values() and (
+        len(targets) != 1 or not permissions <= {"read", "propose"}
+    ):
+        raise AccessError(AccessCode.ACTION_OUTSIDE_GRANT)
+    return _Grant(grant_id, agent, targets, permissions, row["revision"])
 
 
 def _grant_dict(row):
@@ -747,9 +786,9 @@ def _require_capacity(connection, table, project):
         raise AccessError(AccessCode.OWNER_STORE_FULL)
 
 
-def _count_pending(connection, project):
+def _count_pending(connection, project, root):
     return connection.execute(
-        "SELECT COUNT(*) FROM pending WHERE project=? AND decision='pending'", (project,)
+        f"SELECT COUNT(*) FROM pending WHERE project=? AND decision='pending' AND {GRANTED_HERE}", (project, project, root)
     ).fetchone()[0]
 
 

@@ -12,8 +12,10 @@ from ..plugin_sdk.runtime import LocalPluginHost
 def _answer(request: dict[str, object]) -> dict[str, object]:
     package = Path(str(request["package_path"]))
     verified = verify_bundle(package, expected_digest=str(request["revision"]))
+    plugin_id = verified.metadata.plugin_id
+    if plugin_id != request["package"]:
+        raise ValueError("staged package differs from the requested package")
     host = LocalPluginHost()
-    plugin_id = str(request["package"])
     host.load(package, approved_grants=verified.metadata.requested_grants.capabilities)
     try:
         receipt = host.call_service(plugin_id, str(request["service"]), str(request["method"]), request["payload"])

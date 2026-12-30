@@ -5,7 +5,7 @@ current than the runtime said.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
@@ -65,20 +65,27 @@ def _decode(raw: object, run: str) -> dict[str, BlockState]:
     raise ValueError("block_standing_malformed")
 
 
-def decorate(client: Client | None, projection: Mapping[str, object], *, prefix: str = "swift-") -> None:
+def decorate(client: Client | None, projection: Mapping[str, object], *, prefix: str = "swift-",
+             closed: Mapping[str, Mapping[str, object]] | None = None) -> dict[str, BlockState]:
     """Put the runtime's state beside every block of the document that all surfaces draw.
 
-    A reader with no runtime passes None.
+    A reader with no runtime passes None. The answer also has the state of each block in CLOSED, which has no window.
     """
+    closed, decided = closed or {}, {}
     payloads = {window["surface_id"].removeprefix(prefix): window["content"]["payload"]
                 for window in projection.get("windows", ()) if "block" in window["content"]["payload"]}
+    read = {**closed, **payloads}
     # No turn writes a plugin's view: its rows are the answer of a read that ended, or there is none.
-    for name in [name for name, payload in payloads.items() if payload.get("managed_by") == PLUGIN_VIEW]:
-        payload = payloads.pop(name)
-        payload[BLOCK_STANDING] = BlockState(
-            Standing.FINISHED if payload["filled"] else Standing.UNAVAILABLE).to_json()
-    if not payloads:
-        return
+    for name in [name for name, payload in read.items() if payload.get("managed_by") == PLUGIN_VIEW]:
+        decided[name] = BlockState(Standing.FINISHED if read.pop(name)["filled"] else Standing.UNAVAILABLE)
+    if read:
+        decided |= _asked(client, read)
+    for name, payload in payloads.items():
+        payload[BLOCK_STANDING] = decided[name].to_json()
+    return decided
+
+
+def _asked(client: Client | None, names: Iterable[str]) -> dict[str, BlockState]:
     # Nothing is live when the runtime cannot be asked. The rows are the last ones it kept.
     states: Mapping[str, BlockState] = {}
     missing = BlockState(Standing.STALE)
@@ -88,5 +95,4 @@ def decorate(client: Client | None, projection: Mapping[str, object], *, prefix:
             missing = BlockState(Standing.UNAVAILABLE)
         except (OSError, EOFError, ValueError):
             pass
-    for name, payload in payloads.items():
-        payload[BLOCK_STANDING] = states.get(name, missing).to_json()
+    return {name: states.get(name, missing) for name in names}

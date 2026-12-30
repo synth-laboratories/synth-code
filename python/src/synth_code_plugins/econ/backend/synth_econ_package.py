@@ -179,32 +179,53 @@ def extract_bundle_safely(bundle_path: Path, target_dir: Path) -> None:
     total_bytes = 0
 
     if suffixes.endswith(".zip"):
-        with zipfile.ZipFile(bundle_path, "r") as zf:
-            infos = zf.infolist()
-            if len(infos) > MAX_BUNDLE_MEMBERS:
-                raise PackageIntegrityError("Bundle archive exceeds maximum member count")
-            for info in infos:
-                if info.is_dir():
-                    continue
-                unix_mode = info.external_attr >> 16
-                if stat.S_ISLNK(unix_mode):
-                    raise PackageIntegrityError(
-                        f"Symlink member refused in zip bundle: {info.filename}"
-                    )
-                rel = validate_rel_path(info.filename)
-                if rel in seen_names:
-                    raise PackageIntegrityError(f"Duplicate bundle entry refused: {rel}")
-                seen_names.add(rel)
-                if (
-                    info.file_size > MAX_PROVENANCE_BYTES
-                    or total_bytes + info.file_size > MAX_BUNDLE_TOTAL_BYTES
-                ):
-                    raise PackageIntegrityError(f"Bundle member exceeds size limit: {rel}")
-                data = zf.read(info)
-                total_bytes += len(data)
-                dest = target_dir / rel
-                dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                atomic_write_mode(dest, data, mode=0o600)
+        try:
+            with zipfile.ZipFile(bundle_path, "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > MAX_BUNDLE_MEMBERS:
+                    raise PackageIntegrityError("Bundle archive exceeds maximum member count")
+                for info in infos:
+                    if info.is_dir():
+                        continue
+                    unix_mode = info.external_attr >> 16
+                    if stat.S_ISLNK(unix_mode):
+                        raise PackageIntegrityError(
+                            f"Symlink member refused in zip bundle: {info.filename}"
+                        )
+                    rel = validate_rel_path(info.filename)
+                    if rel in seen_names:
+                        raise PackageIntegrityError(f"Duplicate bundle entry refused: {rel}")
+                    seen_names.add(rel)
+                    remaining = MAX_BUNDLE_TOTAL_BYTES - total_bytes
+                    member_cap = min(MAX_PROVENANCE_BYTES, remaining)
+                    if (
+                        info.file_size < 0
+                        or info.file_size > MAX_PROVENANCE_BYTES
+                        or info.file_size > remaining
+                    ):
+                        raise PackageIntegrityError(f"Bundle member exceeds size limit: {rel}")
+                    chunks: list[bytes] = []
+                    member_bytes = 0
+                    with zf.open(info, "r") as fp:
+                        while True:
+                            chunk = fp.read(min(65_536, member_cap - member_bytes + 1))
+                            if not chunk:
+                                break
+                            member_bytes += len(chunk)
+                            if member_bytes > member_cap:
+                                raise PackageIntegrityError(f"Bundle member exceeds size limit: {rel}")
+                            chunks.append(chunk)
+                    if member_bytes != info.file_size:
+                        raise PackageIntegrityError(
+                            f"Bundle member size mismatch for {rel}: declared {info.file_size}, actual {member_bytes}"
+                        )
+                    data = b"".join(chunks)
+                    total_bytes += member_bytes
+                    dest = target_dir / rel
+                    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    atomic_write_mode(dest, data, mode=0o600)
+        except zipfile.BadZipFile as exc:
+            raise PackageIntegrityError(f"Corrupt or tampered zip bundle: {exc}") from exc
     elif suffixes.endswith((".tar", ".tar.gz", ".tgz")):
         with tarfile.open(bundle_path, "r:*") as tf:
             members = tf.getmembers()

@@ -10,6 +10,7 @@ from synth_code.views import Density, RenderContext, TieredRenderContext
 from synth_code.views.primitives import render_content
 
 from .backend_environment import PUBLIC_PACKS
+from .contracts import ContractError
 from .render_wire import encode_render_result
 
 __all__ = ["encode_render_result", "main", "render_context"]
@@ -45,17 +46,28 @@ def main():
             **({"skill": pack.skill} if name == "econ" else {}),
         }
     elif request["verb"] == "sample":
-        from .source_adapter import Sample, SampleReady
+        from .source_adapter import Sample, SampleReady, export_required, recorded_results
 
         args = request["arguments"]
         spec = next(item for item in pack.manifest.sources if item.id == args["spec"])
-        sample = Sample(args, spec)
-        finished = True
+        recorded = recorded_results(name, spec.id, args["endpoint"])
+        sample = Sample(args, spec, recorded=recorded)
         try:
             pack.follow(sample, args["endpoint"])
         except SampleReady:
-            finished = False
-        result = {"events": sample.events, "finished": finished}
+            result = {"events": sample.events, "finished": False}
+        except ContractError as error:
+            refusal = error.refusal
+            if (
+                not recorded
+                or sample.events
+                or refusal.actual not in ("run directory", "legacy status")
+                or refusal != export_required(refusal.actual).refusal
+            ):
+                raise
+            result = {"export_required": refusal.actual}
+        else:
+            result = {"events": sample.events, "finished": True}
     elif request["verb"] == "render":
         args = request["arguments"]
         ctx = render_context(args)
@@ -77,8 +89,6 @@ def main():
 
 
 if __name__ == "__main__":
-    from .contracts import ContractError
-
     try:
         main()
     except ContractError as error:

@@ -16,9 +16,9 @@ pub(super) fn fixture(cap: u64) -> Result<(Journal, Connection, Binding)> {
 }
 
 fn fixture_with_questions(cap: u64, questions: bool) -> Result<(Journal, Connection, Binding)> {
-    // Keep disposable journal fixtures in the controller's owned source checkout.
-    let dir = std::env::current_dir()?.join(format!(
-        ".advisor-test-{}-{}",
+    // Another test can be moving this process between folders that it then deletes.
+    let dir = std::env::temp_dir().join(format!(
+        "advisor-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?

@@ -1,14 +1,17 @@
-"""Static per-model capability documentation for all 10 Core-recognized models (SUB-628).
+"""Static per-model capability documentation for every Core-recognized model (SUB-628).
 
-Mirrors `MODEL_CAPABILITY_MATRIX.json` (as of 2026-12-18). Documentation establishes
+Mirrors `MODEL_CAPABILITY_MATRIX.json` (as of 2026-12-18). Current ChatGPT routing
+comes from the installed model routes. Documentation establishes
 neither installed behavior nor route eligibility; null/unknown fields stay unknown.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from importlib.resources import files
 
 from .model_catalog import (
     AuthoritySource,
@@ -34,6 +37,7 @@ from .model_catalog import (
     ServiceTierSupport,
     SupportState,
 )
+from .model_routes import CHATGPT, provider_routes
 
 __all__ = [
     "DOCUMENTED_MODELS",
@@ -152,7 +156,6 @@ def _openai_doc(
     *,
     model_id: str,
     display_name: str,
-    route_default: bool,
     documented_lifecycle: DocumentedLifecycle,
     catalog_lifecycle: ModelLifecycle,
     context_tokens: int,
@@ -172,7 +175,7 @@ def _openai_doc(
         model_id=model_id,
         provider_id="chatgpt-subscription",
         display_name=display_name,
-        route_default=route_default,
+        route_default=model_id == provider_routes(CHATGPT).default_model,
         document_url=f"https://developers.openai.com/api/docs/models/{model_id}",
         reference_scope="OpenAI public API",
         documented_lifecycle=documented_lifecycle,
@@ -309,7 +312,6 @@ _DOCUMENTED_LIST: tuple[DocumentedModelCapability, ...] = (
     _openai_doc(
         model_id="gpt-6.3-astra",
         display_name="GPT-6.3 Astra",
-        route_default=False,
         documented_lifecycle=DocumentedLifecycle.CHECK_ROUTE,
         catalog_lifecycle=ModelLifecycle.ACTIVE,
         context_tokens=1_050_000,
@@ -346,7 +348,6 @@ _DOCUMENTED_LIST: tuple[DocumentedModelCapability, ...] = (
     _openai_doc(
         model_id="gpt-6.2-sol",
         display_name="GPT-6.2 Sol",
-        route_default=True,
         documented_lifecycle=DocumentedLifecycle.CHECK_ROUTE,
         catalog_lifecycle=ModelLifecycle.ACTIVE,
         context_tokens=1_050_000,
@@ -362,7 +363,6 @@ _DOCUMENTED_LIST: tuple[DocumentedModelCapability, ...] = (
     _openai_doc(
         model_id="gpt-6.1-terra",
         display_name="GPT-6.1 Terra",
-        route_default=False,
         documented_lifecycle=DocumentedLifecycle.CHECK_ROUTE,
         catalog_lifecycle=ModelLifecycle.ACTIVE,
         context_tokens=1_050_000,
@@ -385,7 +385,6 @@ _DOCUMENTED_LIST: tuple[DocumentedModelCapability, ...] = (
     _openai_doc(
         model_id="gpt-6-luna",
         display_name="GPT-6 Luna",
-        route_default=False,
         documented_lifecycle=DocumentedLifecycle.CHECK_ROUTE,
         catalog_lifecycle=ModelLifecycle.ACTIVE,
         context_tokens=1_050_000,
@@ -408,7 +407,6 @@ _DOCUMENTED_LIST: tuple[DocumentedModelCapability, ...] = (
     _openai_doc(
         model_id="gpt-5.4",
         display_name="GPT-5.4",
-        route_default=False,
         documented_lifecycle=DocumentedLifecycle.CHECK_ROUTE,
         catalog_lifecycle=ModelLifecycle.ACTIVE,
         context_tokens=1_050_000,
@@ -438,7 +436,6 @@ _DOCUMENTED_LIST: tuple[DocumentedModelCapability, ...] = (
     _openai_doc(
         model_id="gpt-5.3-codex",
         display_name="GPT-5.3 Codex",
-        route_default=False,
         documented_lifecycle=DocumentedLifecycle.DEPRECATED,
         catalog_lifecycle=ModelLifecycle.DEPRECATED,
         context_tokens=400_000,
@@ -454,7 +451,6 @@ _DOCUMENTED_LIST: tuple[DocumentedModelCapability, ...] = (
     _openai_doc(
         model_id="gpt-5.2-codex",
         display_name="GPT-5.2 Codex",
-        route_default=False,
         documented_lifecycle=DocumentedLifecycle.SHUT_DOWN,
         catalog_lifecycle=ModelLifecycle.SHUT_DOWN,
         context_tokens=400_000,
@@ -470,7 +466,6 @@ _DOCUMENTED_LIST: tuple[DocumentedModelCapability, ...] = (
     _openai_doc(
         model_id="gpt-5-mini",
         display_name="GPT-5 Mini",
-        route_default=False,
         documented_lifecycle=DocumentedLifecycle.SNAPSHOT_SHUT_DOWN_CHECK_ALIAS,
         catalog_lifecycle=ModelLifecycle.SHUT_DOWN,
         context_tokens=400_000,
@@ -484,10 +479,230 @@ _DOCUMENTED_LIST: tuple[DocumentedModelCapability, ...] = (
         affordances=_GPT5_CODEX_AFFORDANCES,
         note="Resolve the alias and verify efforts, especially xhigh, before advertising.",
     ),
+    *(
+        DocumentedModelCapability(
+            model_id=mid,
+            provider_id="morph-subscription",
+            display_name=dname,
+            route_default=is_def,
+            document_url="https://docs.morphllm.com/",
+            reference_scope="Morph OpenAI-compatible Chat Completions API",
+            documented_lifecycle=DocumentedLifecycle.CHECK_ROUTE,
+            catalog_lifecycle=ModelLifecycle.ACTIVE,
+            context_tokens=131_072,
+            max_input_tokens=None,
+            max_output_tokens=65_536,
+            step_output_tokens=32_768,
+            model_spec_output_tokens=65_536,
+            auto_compaction_threshold=None,
+            long_context_threshold=None,
+            send_output_limit=True,
+            upstream_inputs=(Modality.TEXT,),
+            registry_inputs=None,
+            harness_tiers=(ServiceTier.STANDARD,),
+            unsupported_tiers=(),
+            documented_efforts=(
+                ReasoningEffort.NONE,
+                ReasoningEffort.MINIMAL,
+                ReasoningEffort.LOW,
+                ReasoningEffort.MEDIUM,
+                ReasoningEffort.HIGH,
+                ReasoningEffort.XHIGH,
+                ReasoningEffort.MAX,
+            ),
+            documented_default_effort=ReasoningEffort.MEDIUM,
+            rejects_none=False,
+            harness_picker_efforts=(
+                ReasoningEffort.NONE,
+                ReasoningEffort.MINIMAL,
+                ReasoningEffort.LOW,
+                ReasoningEffort.MEDIUM,
+                ReasoningEffort.HIGH,
+                ReasoningEffort.XHIGH,
+                ReasoningEffort.MAX,
+            ),
+            harness_default_effort=ReasoningEffort.MEDIUM,
+            affordances=ModelAffordances(
+                code_mode=CodeModeSupport.PORTABLE,
+                structured_output=SupportState.SUPPORTED,
+                parallel_tool_calls=SupportState.SUPPORTED,
+            ),
+            effort_change_guidance="next turn",
+            note="BYOK Morph Chat Completions route with full reasoning effort range.",
+        )
+        for mid, dname, is_def in (
+            ("morph-dsv41flash-1214", "Morph DeepSeek V4.1", True),
+            ("morph-dsv41flash-1214-fast", "Morph DeepSeek V4.1 Fast", False),
+            ("morph-glm53-744b", "Morph GLM 5.3 744B", False),
+            ("morph-glm53-744b-fast", "Morph GLM 5.3 744B Fast", False),
+            ("morph-kimik31", "Morph Kimi K3.1", False),
+            ("morph-kimik31-fast", "Morph Kimi K3.1 Fast", False),
+            ("morph-qwen4-35b-a3b", "Morph Qwen 4 35B", False),
+        )
+    ),
+    DocumentedModelCapability(
+        model_id="Beam-501B-A23B",
+        provider_id="reflection-subscription",
+        display_name="Beam 1.0",
+        route_default=True,
+        document_url="https://api.reflection.ai/",
+        reference_scope="Reflection AI OpenAI-compatible API",
+        documented_lifecycle=DocumentedLifecycle.CHECK_ROUTE,
+        catalog_lifecycle=ModelLifecycle.ACTIVE,
+        context_tokens=1_048_576,
+        max_input_tokens=None,
+        max_output_tokens=131_072,
+        step_output_tokens=32_768,
+        model_spec_output_tokens=131_072,
+        auto_compaction_threshold=None,
+        long_context_threshold=None,
+        send_output_limit=True,
+        upstream_inputs=(Modality.TEXT,),
+        registry_inputs=None,
+        harness_tiers=(ServiceTier.STANDARD,),
+        unsupported_tiers=(),
+        documented_efforts=(
+            ReasoningEffort.LOW,
+            ReasoningEffort.MEDIUM,
+            ReasoningEffort.HIGH,
+            ReasoningEffort.XHIGH,
+            ReasoningEffort.MAX,
+        ),
+        documented_default_effort=ReasoningEffort.MAX,
+        rejects_none=True,
+        harness_picker_efforts=(
+            ReasoningEffort.LOW,
+            ReasoningEffort.MEDIUM,
+            ReasoningEffort.HIGH,
+            ReasoningEffort.XHIGH,
+            ReasoningEffort.MAX,
+        ),
+        harness_default_effort=ReasoningEffort.MAX,
+        affordances=ModelAffordances(
+            code_mode=CodeModeSupport.PORTABLE,
+            structured_output=SupportState.SUPPORTED,
+            parallel_tool_calls=SupportState.SUPPORTED,
+        ),
+        effort_change_guidance="next turn",
+        note="BYOK Reflection AI Beam 1.0 (1M context, 131K max output, mandatory reasoning effort).",
+    ),
+    DocumentedModelCapability(
+        model_id="Inkling-2-Mini-UD-Q4_K_M",
+        provider_id="on-device",
+        display_name="Inkling 2 Mini (on this Mac)",
+        route_default=True,
+        document_url="http://127.0.0.1:8123/v1",
+        reference_scope="Synth Code local adapter and Inkling 2 Mini Q4 chat template",
+        documented_lifecycle=DocumentedLifecycle.CHECK_ROUTE,
+        catalog_lifecycle=ModelLifecycle.ACTIVE,
+        context_tokens=None,  # The server reports the window its weights and memory can support.
+        max_input_tokens=None,
+        max_output_tokens=32_768,
+        step_output_tokens=32_768,
+        model_spec_output_tokens=32_768,
+        auto_compaction_threshold=None,
+        long_context_threshold=None,
+        send_output_limit=True,
+        upstream_inputs=(Modality.TEXT,),
+        registry_inputs=None,
+        harness_tiers=(ServiceTier.STANDARD,),
+        unsupported_tiers=(),
+        documented_efforts=(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH),
+        documented_default_effort=ReasoningEffort.LOW,
+        rejects_none=False,
+        harness_picker_efforts=(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH),
+        harness_default_effort=ReasoningEffort.LOW,
+        affordances=ModelAffordances(
+            code_mode=CodeModeSupport.PORTABLE,
+            structured_output=SupportState.SUPPORTED,
+            parallel_tool_calls=SupportState.SUPPORTED,
+        ),
+        effort_change_guidance="after successful compaction",
+        note="The local adapter requests Low by default. Without a setting the Q4 template uses High.",
+    ),
+    DocumentedModelCapability(
+        model_id="Inkling-2-Mini-DFlash2",
+        provider_id="on-device",
+        display_name="Inkling 2 Mini DFlash2 (on this Mac)",
+        route_default=False,
+        document_url="http://127.0.0.1:8123/v1",
+        reference_scope="Local on-device OpenAI-compatible engine",
+        documented_lifecycle=DocumentedLifecycle.SHUT_DOWN,
+        catalog_lifecycle=ModelLifecycle.SHUT_DOWN,
+        context_tokens=1_048_576,
+        max_input_tokens=None,
+        max_output_tokens=32_768,
+        step_output_tokens=32_768,
+        model_spec_output_tokens=32_768,
+        auto_compaction_threshold=None,
+        long_context_threshold=None,
+        send_output_limit=True,
+        upstream_inputs=(Modality.TEXT,),
+        registry_inputs=None,
+        harness_tiers=(ServiceTier.STANDARD,),
+        unsupported_tiers=(),
+        documented_efforts=(),
+        documented_default_effort=None,
+        rejects_none=False,
+        harness_picker_efforts=(),
+        harness_default_effort=None,
+        affordances=ModelAffordances(
+            code_mode=CodeModeSupport.PORTABLE,
+            structured_output=SupportState.SUPPORTED,
+            parallel_tool_calls=SupportState.SUPPORTED,
+        ),
+        effort_change_guidance="no setting",
+        note="Draft weights for speculative decoding. Choose Inkling 2 Mini (on this Mac) for conversation.",
+    ),
 )
 
+
+def _recorded() -> dict[str, ModelCatalogEntry]:
+    """The models that only the runtime's records describe: those of the accounts that a stored key opens."""
+    written = {item.provider_id for item in _DOCUMENTED_LIST}
+    rows = json.loads(files("synth_code").joinpath("schema/model_records.json").read_text("utf-8"))
+    entries = [ModelCatalogEntry.from_payload(row) for row in rows if row["identity"]["provider_id"] not in written]
+    return {entry.identity.model_id: entry for entry in entries}
+
+
+def _recorded_doc(entry: ModelCatalogEntry) -> DocumentedModelCapability:
+    limits, efforts = entry.limits, entry.efforts
+    return DocumentedModelCapability(
+        model_id=entry.identity.model_id,
+        provider_id=entry.identity.provider_id,
+        display_name=entry.display_name,
+        route_default=entry.visibility.default,
+        document_url="",
+        reference_scope="schema/model_records.json",
+        documented_lifecycle=DocumentedLifecycle.CHECK_ROUTE,
+        catalog_lifecycle=entry.visibility.lifecycle,
+        context_tokens=limits.context_tokens,
+        max_input_tokens=limits.max_input_tokens,
+        max_output_tokens=limits.max_output_tokens,
+        step_output_tokens=limits.step_output_tokens,
+        model_spec_output_tokens=None,
+        auto_compaction_threshold=limits.auto_compaction_threshold_tokens,
+        long_context_threshold=limits.long_context_threshold_tokens,
+        send_output_limit=limits.wire_enforces_output_limit is SupportState.SUPPORTED,
+        upstream_inputs=entry.modalities.inputs,
+        registry_inputs=None,
+        harness_tiers=entry.service_tiers.supported,
+        unsupported_tiers=(),
+        documented_efforts=efforts.supported,
+        documented_default_effort=efforts.default,
+        rejects_none=ReasoningEffort.NONE in efforts.rejected,
+        harness_picker_efforts=efforts.supported or (),
+        harness_default_effort=efforts.default,
+        affordances=ModelAffordances(),
+        effort_change_guidance="after successful compaction unless verified safe",
+        note="",
+    )
+
+
+_RECORDED = _recorded()
 DOCUMENTED_MODELS: Mapping[str, DocumentedModelCapability] = {
-    item.model_id: item for item in _DOCUMENTED_LIST
+    **{item.model_id: item for item in _DOCUMENTED_LIST},
+    **{model: _recorded_doc(entry) for model, entry in _RECORDED.items()},
 }
 DOCUMENTED_MODEL_IDS: tuple[str, ...] = tuple(DOCUMENTED_MODELS)
 
@@ -499,6 +714,8 @@ def documented_capability(model_id: str) -> DocumentedModelCapability | None:
 
 def documented_catalog_entry(model_id: str) -> ModelCatalogEntry:
     """Project a documented model into a bundled, non-authorizing `ModelCatalogEntry`."""
+    if (recorded := _RECORDED.get(model_id)) is not None:
+        return recorded
     doc = DOCUMENTED_MODELS.get(model_id)
     if doc is None:
         raise ModelCatalogError(
@@ -538,7 +755,10 @@ def documented_catalog_entry(model_id: str) -> ModelCatalogEntry:
         ),
         efforts=EffortSupport(
             supported=doc.documented_efforts,
-            default=doc.documented_default_effort,
+            default=(
+                provider_routes(CHATGPT).efforts.default
+                if is_openai and doc.route_default else doc.documented_default_effort
+            ),
             rejected=doc.rejected_efforts,
         ),
         service_tiers=ServiceTierSupport(

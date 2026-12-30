@@ -4,6 +4,7 @@
 //! and only an entry granted `manage_monitors` manages others'.
 use super::model::{Monitor, MonitorSpec};
 use super::probe::{self, Gate, ProbeOp};
+use super::purpose;
 use super::store::{self, MonitorRefusal};
 use crate::agent_tools::LaneTool;
 use crate::tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused};
@@ -16,6 +17,22 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub(crate) struct CreateArgs {
     pub(crate) id: String,
     pub(crate) spec: MonitorSpec,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    /// For the person who reads the list; the monitor itself never carries it.
+    #[serde(default)]
+    pub(crate) purpose: Option<String>,
+}
+
+impl CreateArgs {
+    fn check(&self) -> Result<(), MonitorRefusal> {
+        purpose::check(self.purpose.as_deref()).map_err(|cause| MonitorRefusal::Invalid { cause })
+    }
+
+    /// The words go in with the write they belong to, or with the proposal of it.
+    fn keep(&self, tx: &Transaction, run: &str) -> Result<()> {
+        purpose::keep(tx, run, &self.id, &self.spec, self.purpose.as_deref())
+    }
 }
 
 #[derive(Deserialize)]
@@ -56,11 +73,19 @@ fn applied(id: String, result: Result<(), MonitorRefusal>) -> MonitorToolOutput 
 }
 
 pub(crate) fn monitor_create(tx: &Transaction, run: &str, actor: &str, args: CreateArgs) -> Result<MonitorToolOutput> {
-    let monitor = Monitor { id: args.id, owner_role: actor.to_owned(), spec: args.spec };
-    if reserved(&monitor.id) {
-        return Ok(applied(monitor.id, Err(MonitorRefusal::ControlBound)));
+    if reserved(&args.id) {
+        return Ok(applied(args.id, Err(MonitorRefusal::ControlBound)));
     }
-    Ok(applied(monitor.id.clone(), store::create(tx, run, &monitor)?))
+    if let Err(refusal) = args.check() {
+        return Ok(applied(args.id, Err(refusal)));
+    }
+    let monitor = Monitor { id: args.id.clone(), owner_role: actor.to_owned(), spec: args.spec.clone() };
+    let written = store::create(tx, run, &monitor)?;
+    if written.is_ok() {
+        args.keep(tx, run)?;
+        let _ = crate::wakes::save_description(tx, run, "monitor", &monitor.id, args.description.as_deref())?;
+    }
+    Ok(applied(monitor.id, written))
 }
 
 /// An automation's own monitor changes only with the automation, under the owner's approval.
@@ -76,10 +101,18 @@ pub(crate) fn monitor_update_with_cause(
     args: CreateArgs,
     edit_cause: Option<i64>,
 ) -> Result<MonitorToolOutput> {
-    Ok(applied(
-        args.id.clone(),
-        store::update_with_cause(tx, run, actor, manage == Manage::Any, &args.id, &args.spec, edit_cause)?,
-    ))
+    if let Err(refusal) = args.check() {
+        return Ok(applied(args.id, Err(refusal)));
+    }
+    let written = store::update_with_cause(tx, run, actor, manage == Manage::Any, &args.id, &args.spec, edit_cause)?;
+    if written.is_ok() {
+        purpose::forget(tx, run, &args.id)?;
+        args.keep(tx, run)?;
+        if args.description.is_some() {
+            let _ = crate::wakes::save_description(tx, run, "monitor", &args.id, args.description.as_deref())?;
+        }
+    }
+    Ok(applied(args.id, written))
 }
 
 pub(crate) fn monitor_delete(tx: &Transaction, run: &str, actor: &str, manage: Manage, args: DeleteArgs) -> Result<MonitorToolOutput> {
@@ -120,12 +153,36 @@ fn settle(output: Result<MonitorToolOutput>) -> Result<ToolDispatch> {
     output.and_then(|output| complete(&output))
 }
 
+/// The owner approves the command alone, so the words of the agent stand beside the proposal and not in it.
+fn propose(
+    tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>, op: ProbeOp, args: &CreateArgs, command: &str, owner: String,
+) -> Result<ToolDispatch> {
+    if let Err(refusal) = args.check() {
+        return complete(&MonitorToolOutput::Refused { refusal });
+    }
+    let dispatch = probe::propose(tx, step, call, op, &args.id, &args.spec, command, owner)?;
+    if matches!(dispatch, ToolDispatch::AwaitingApproval { .. }) {
+        args.keep(tx, step.run)?;
+        if args.description.is_some() {
+            let _ = crate::wakes::save_description(tx, step.run, "monitor", &args.id, args.description.as_deref())?;
+        }
+    }
+    Ok(dispatch)
+}
+
 fn create_handler(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -> Result<ToolDispatch> {
     let Some(args) = parse::<CreateArgs>(call) else { return Ok(refused(ToolRefusalCode::ToolArgumentsInvalid)) };
     match probe::create_gate(tx, step.run, step.actor, &args.id, &args.spec)? {
         Err(refusal) => settle(Ok(MonitorToolOutput::Refused { refusal })),
-        Ok(Gate::Approval { command, owner }) => probe::propose(tx, step, call, ProbeOp::Create, &args.id, &args.spec, command, owner),
-        Ok(Gate::Direct) => settle(monitor_create(tx, step.run, step.actor, args)),
+        Ok(Gate::Approval { command, owner }) => propose(tx, step, call, ProbeOp::Create, &args, command, owner),
+        Ok(Gate::Direct) => {
+            let monitor = Monitor { id: args.id.clone(), owner_role: step.actor.to_owned(), spec: args.spec.clone() };
+            let output = monitor_create(tx, step.run, step.actor, args)?;
+            if matches!(output, MonitorToolOutput::Applied { .. }) {
+                super::facts::record_created(tx, step.run, &monitor)?;
+            }
+            settle(Ok(output))
+        }
     }
 }
 
@@ -134,7 +191,7 @@ fn update_handler(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>)
     let manage = manage(tx, step)?;
     match probe::update_gate(tx, step.run, step.actor, manage, &args.id, &args.spec)? {
         Err(refusal) => settle(Ok(MonitorToolOutput::Refused { refusal })),
-        Ok(Gate::Approval { command, owner }) => probe::propose(tx, step, call, ProbeOp::Update, &args.id, &args.spec, command, owner),
+        Ok(Gate::Approval { command, owner }) => propose(tx, step, call, ProbeOp::Update, &args, command, owner),
         Ok(Gate::Direct) => settle(monitor_update_with_cause(tx, step.run, step.actor, manage, args, Some(step.cause))),
     }
 }
@@ -190,6 +247,7 @@ const LIST_SCHEMA: &str = r#"{"type":"object","properties":{},"required":[],"add
 /// `{id, spec}`; every tagged enum is a closed union of `{"type": <variant>, ...}` objects.
 pub(crate) const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{
 "id":{"type":"string"},
+"description":{"type":["string","null"],"description":"Short UI label (7 words max, e.g. 'Watch build compile and test replay'), or null."},
 "spec":{"type":"object","properties":{
  "source":{"anyOf":[
   {"type":"object","properties":{"type":{"enum":["panel","job"]},"id":{"type":"string"}},"required":["type","id"],"additionalProperties":false},
@@ -224,5 +282,6 @@ pub(crate) const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{
   {"type":"object","properties":{"type":{"const":"at"},"at_ms":{"type":"integer","minimum":0}},"required":["type","at_ms"],"additionalProperties":false}
  ]},
  "retention":{"enum":["run_scoped","pinned"]}
-},"required":["source","condition","every","debounce_ms","cooldown_ms","on_fire","expires","retention"],"additionalProperties":false}},
-"required":["id","spec"],"additionalProperties":false}"#;
+},"required":["source","condition","every","debounce_ms","cooldown_ms","on_fire","expires","retention"],"additionalProperties":false},
+"purpose":{"type":["string","null"],"description":"One short sentence that the person reads: what you watch and until when. Example: Watch the 10M run until it finishes."}},
+"required":["id","description","spec","purpose"],"additionalProperties":false}"#;

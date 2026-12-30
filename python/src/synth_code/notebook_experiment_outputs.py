@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import re
 from collections.abc import Mapping
 from contextlib import closing
@@ -127,7 +128,7 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
     _require_readable_inputs(store, inputs)
     if keep.block_id not in project.rebuild_index():
         raise CellOutputError(CellOutputErrorCode.UNKNOWN_CLAIM, "no such claim in the project")
-    if (project.root / keep.project_path).exists(follow_symlinks=False):
+    if os.path.lexists(project.root / keep.project_path):
         raise CellOutputError(CellOutputErrorCode.FILE_EXISTS, "choose a new file name")
     basis = {
         "project_id": store.project_id, "project_revision": project.read().revision,

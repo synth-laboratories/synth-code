@@ -1,4 +1,5 @@
-//! Files that hold credentials, which `read_file` and `count_bytes` never open.
+//! Files that hold credentials, which `read_file` and `count_bytes` do not open by themselves; the
+//! owner can allow Core one read of one file (`credential_read`).
 //!
 //! Since the owner's 2026-12-10 ruling (Codex's default, SYN-6688) reads need no approval,
 //! inside or outside the workspace, so this list is what keeps secrets out of model context.
@@ -91,7 +92,7 @@ const SYSTEM_CERTIFICATES: [(&[&str], &str); 3] = [
 ];
 
 /// Directories whose every file holds credentials, as consecutive path components.
-const DIRECTORIES: [&[&str]; 29] = [
+const DIRECTORIES: [&[&str]; 31] = [
     &[".aws"],
     &[".azure"],
     &[".gnupg"],
@@ -103,6 +104,9 @@ const DIRECTORIES: [&[&str]; 29] = [
     &[".config", "synth-code", "chatgpt"],
     &[".config", "synth-code", "profiles"],
     &[".synth-code", "mcp", "credentials"],
+    &[".synth-code", "provider-secrets"],
+    // A worker has its key in its environment, so its sessions and logs can hold it.
+    &[".synth-code", "swarms"],
     &[".codex"],
     &["library", "keychains"],
     &[".config", "rclone"],
@@ -245,13 +249,19 @@ impl<V: Fn(&str) -> Option<OsString>> Places<'_, V> {
         self.home.map(|home| (home.to_owned(), &[] as &[&str])).into_iter().chain(moved).collect()
     }
 
-    /// Synth Code's own folders: its settings with the plugin approvals, and every runtime's state.
-    fn own(&self) -> Vec<PathBuf> {
-        let settings = self.roots().into_iter().filter_map(|(base, usual)| match usual {
+    /// The folders with the person's settings and the plugin approvals.
+    fn settings(&self) -> Vec<PathBuf> {
+        let folder = |(base, usual): (PathBuf, &[&str])| match usual {
             [] => Some(base.join(".synth-code")),
             [".synth-code"] => Some(base),
             _ => None,
-        });
+        };
+        self.roots().into_iter().filter_map(folder).collect()
+    }
+
+    /// Synth Code's own folders: its settings, and every runtime's state.
+    fn own(&self) -> Vec<PathBuf> {
+        let settings = self.settings().into_iter();
         let states = self.named("XDG_STATE_HOME").or_else(|| Some(self.home?.join(".local/state")));
         settings.chain(states.map(|states| states.join("synth-code"))).chain(self.named("SYNTH_CODE_STATE_DIR")).collect()
     }
@@ -262,6 +272,33 @@ impl<V: Fn(&str) -> Option<OsString>> Places<'_, V> {
 pub(crate) fn own_folders() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     Places { home: home.as_deref(), variable: |name: &str| std::env::var_os(name) }.own()
+}
+
+/// The person's settings folders, the usual one and where a variable moved it.
+#[cfg_attr(test, expect(dead_code, reason = "tests name their own home"))]
+pub(crate) fn settings_folders() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    Places { home: home.as_deref(), variable: |name: &str| std::env::var_os(name) }.settings()
+}
+
+/// Every folder and file that holds credentials on this computer, wherever a variable moved it.
+pub(crate) fn places() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let homes = Homes::find(home.as_deref(), |name| std::env::var_os(name));
+    homes.directories.into_iter().map(|(place, _)| place).chain(homes.files).collect()
+}
+
+/// Whether FOLDER lies in a credential folder by its name, or a folder with such a name is in it:
+/// `.aws` in a copied home folder is no place of [`places`].
+pub(crate) fn holds_or_lies_in_place(folder: &Path) -> bool {
+    let named_so = folder.join("x").to_str().is_none_or(|file| credential_file(file).is_some());
+    named_so || DIRECTORIES.into_iter().chain([SSH]).any(|directory| {
+        (0..directory.len()).any(|split| {
+            let (above, below) = directory.split_at(split);
+            lowered(folder).ends_with(above.iter().collect::<PathBuf>())
+                && folder.join(below.iter().collect::<PathBuf>()).is_dir()
+        })
+    })
 }
 
 /// Whether two names lead to one file or folder. The names of a missing one are compared as words.
@@ -402,13 +439,13 @@ pub(crate) fn refusal(path: &str) -> Option<EffectRefusal> {
         CredentialFile::DotEnv => {
             format!("{name} holds credentials: call credential_list for names and pass them to script_launch")
         }
-        CredentialFile::SshKey => format!("{name} is an SSH private key; Synth Code never reads credential files"),
-        CredentialFile::KeyFile => format!("{name} is a private key or keystore; Synth Code never reads credential files"),
+        CredentialFile::SshKey => format!("{name} is an SSH private key; agents do not read credential files"),
+        CredentialFile::KeyFile => format!("{name} is a private key or keystore; agents do not read credential files"),
         CredentialFile::SavedSignIn => {
-            format!("{name} holds a saved sign-in; Synth Code never reads credential files")
+            format!("{name} holds a saved sign-in; agents do not read credential files")
         }
         CredentialFile::History => {
-            format!("{name} holds typed commands, which can include keys; Synth Code never reads it")
+            format!("{name} holds typed commands, which can include keys; agents do not read it")
         }
     };
     Some(EffectRefusal {
@@ -441,6 +478,8 @@ mod tests {
             ("/data/u/.config/gh/hosts.yml", CredentialFile::SavedSignIn),
             ("/data/u/.config/synth/credentials.json", CredentialFile::SavedSignIn),
             ("/data/u/.synth-code/mcp/credentials/linear.json", CredentialFile::SavedSignIn),
+            ("/data/u/.synth-code/provider-secrets/test.json", CredentialFile::SavedSignIn),
+            ("/data/u/.synth-code/swarms/temper-1/direct/session.db", CredentialFile::SavedSignIn),
             ("/data/u/.codex/auth.json", CredentialFile::SavedSignIn),
             ("/data/u/.claude/.credentials.json", CredentialFile::SavedSignIn),
             ("/data/u/.docker/config.json", CredentialFile::SavedSignIn),
@@ -560,6 +599,7 @@ mod tests {
             "/data/u/settings/synth-code/chatgpt/auth.json",
             "/srv/k/b.yaml",
             "/srv/synth/mcp/credentials/linear.json",
+            "/srv/synth/swarms/temper-1/direct/log.txt",
             "/srv/share/opencode/auth.json",
             "/srv/cache/huggingface/token",
         ] {

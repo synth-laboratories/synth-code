@@ -12,13 +12,9 @@ final class NotebookSplit: NSSplitView {
 enum NotebookLayoutMetrics {
   static let sidebarMinWidth: CGFloat = 180
   static let sidebarMaxWidth: CGFloat = 360
-  static let sidebarDefaultWidth: CGFloat = 224
-  static let sidebarWideDefaultWidth: CGFloat = 248
+  static let sidebarDefaultWidth: CGFloat = 258
+  static let sidebarWideDefaultWidth: CGFloat = 258
   static let sidebarCompactMaxWidth: CGFloat = 236
-
-  static let splitMinRatio: Double = 0.30
-  static let splitMaxRatio: Double = 0.70
-  static let splitDefaultRatio: Double = 0.50
 
   static let inspectorMinWidth: CGFloat = 240
   static let inspectorMaxWidth: CGFloat = 440
@@ -33,14 +29,14 @@ enum NotebookLayoutMetrics {
   static let standardReadingMaxWidth: CGFloat = 820
   static let wideReadingMaxWidth: CGFloat = 860
 
+  /// The conversation needs the room of its head and its message box, with the model's name in it.
+  static func leastPanes(sideBySide: Bool) -> (conversation: CGFloat, page: CGFloat) {
+    sideBySide ? (300, 220) : (208, 110)
+  }
+
   static func clampSidebarWidth(_ value: Double?) -> Double {
     guard let value, value.isFinite else { return Double(sidebarDefaultWidth) }
     return min(Double(sidebarMaxWidth), max(Double(sidebarMinWidth), value))
-  }
-
-  static func clampSplitRatio(_ value: Double?) -> Double {
-    guard let value, value.isFinite else { return splitDefaultRatio }
-    return min(splitMaxRatio, max(splitMinRatio, value))
   }
 
   static func clampInspectorWidth(_ value: Double?) -> Double {
@@ -61,18 +57,23 @@ enum NotebookLayoutMetrics {
 struct NotebookLayoutPreferences: Codable, Equatable {
   var sidebarWidth: Double = Double(NotebookLayoutMetrics.sidebarDefaultWidth)
   var sidebarCollapsed: Bool = false
-  var splitRatio: Double = NotebookLayoutMetrics.splitDefaultRatio
+  var splitRatio: Double = NotebookSplitGeometry.defaultSplitRatio
   var inspectorWidth: Double = Double(NotebookLayoutMetrics.inspectorDefaultWidth)
   var inspectorCollapsed: Bool = true
   var hasCustomSidebarWidth: Bool = false
   var hasCustomInspectorWidth: Bool = false
   var hasCustomSplitRatio: Bool = false
+  var desk: NotebookDeskLayout?
+  var overrideAppearance: NotebookAppearance?
+  var sidebarStyles: NotebookSidebarStyles?
 
   static func clamped(_ raw: NotebookLayoutPreferences) -> NotebookLayoutPreferences {
     var out = raw
     out.sidebarWidth = NotebookLayoutMetrics.clampSidebarWidth(raw.sidebarWidth)
-    out.splitRatio = NotebookLayoutMetrics.clampSplitRatio(raw.splitRatio)
+    out.splitRatio = NotebookSplitGeometry.clampRatio(raw.splitRatio, fallback: NotebookSplitGeometry.defaultSplitRatio)
     out.inspectorWidth = NotebookLayoutMetrics.clampInspectorWidth(raw.inspectorWidth)
+    if raw.overrideAppearance?.valid == false { out.overrideAppearance = nil }
+    if raw.sidebarStyles?.valid == false { out.sidebarStyles = nil }
     return out
   }
 }
@@ -172,16 +173,12 @@ final class NotebookResizeHandle: NSView {
 extension NotebookWorkspace {
   /// The app's own ground, side list and line: in Split they stand beside each other. Green is only
   /// the accent. `studio.css` holds the same values.
-  static func surfaceColor(dark: Bool) -> NSColor { gray(dark ? 0x1E : 0xFF) }
+  static func surfaceColor(dark: Bool) -> NSColor { NotebookChrome.paper(dark) }
 
-  static func softSurfaceColor(dark: Bool) -> NSColor { gray(dark ? 0x24 : 0xFA) }
+  static func softSurfaceColor(dark: Bool) -> NSColor { NotebookChrome.rail(dark) }
 
-  static func hairlineColor(dark: Bool) -> NSColor { gray(dark ? 0x36 : 0xE3) }
+  static func hairlineColor(dark: Bool) -> NSColor { NotebookChrome.rule(dark) }
 
-  private static func gray(_ value: Int) -> NSColor {
-    let part = CGFloat(value) / 255
-    return NSColor(srgbRed: part, green: part, blue: part, alpha: 1)
-  }
 
   var layoutPreferencesKey: String {
     "synth.notebook.layout.v1." + powerState.layoutProfileKey
@@ -220,11 +217,13 @@ extension NotebookWorkspace {
     }
   }
 
-  func saveLayoutPreferences() {
+  @discardableResult
+  func saveLayoutPreferences() -> Bool {
     let clamped = NotebookLayoutPreferences.clamped(powerState.layoutPrefs)
     powerState.layoutPrefs = clamped
-    guard let data = try? JSONEncoder().encode(clamped) else { return }
+    guard let data = try? JSONEncoder().encode(clamped) else { return false }
     defaults.set(data, forKey: layoutPreferencesKey)
+    return defaults.data(forKey: layoutPreferencesKey) == data
   }
 
   func syncLayoutCollapsePreferences() {
@@ -282,21 +281,6 @@ extension NotebookWorkspace {
     needsLayout = true
   }
 
-  func setPreferredSplitRatio(_ ratio: Double) {
-    let clamped = NotebookLayoutMetrics.clampSplitRatio(ratio)
-    powerState.layoutPrefs.splitRatio = clamped
-    powerState.layoutPrefs.hasCustomSplitRatio = true
-    state.splitFraction = clamped
-    needsSplitApply = true
-    needsLayout = true
-    saveLayoutPreferences()
-    remember()
-  }
-
-  func resetSplitRatio() {
-    setPreferredSplitRatio(NotebookLayoutMetrics.splitDefaultRatio)
-  }
-
   func setInspectorWidth(_ width: CGFloat) {
     let clamped = NotebookLayoutMetrics.clampInspectorWidth(Double(width))
     powerState.layoutPrefs.inspectorWidth = clamped
@@ -323,7 +307,7 @@ extension NotebookWorkspace {
     let clamped = NotebookSplitGeometry.clampRatio(
       fraction, fallback: NotebookSplitGeometry.defaultSplitRatio)
     state.splitFraction = clamped
-    powerState.layoutPrefs.splitRatio = NotebookLayoutMetrics.clampSplitRatio(clamped)
+    powerState.layoutPrefs.splitRatio = clamped
     powerState.layoutPrefs.hasCustomSplitRatio = true
     needsSplitApply = true
     needsLayout = true
@@ -353,7 +337,7 @@ extension NotebookWorkspace {
   }
 
   func persistSplitRatioFromDrag(_ rawRatio: Double) {
-    let clamped = NotebookLayoutMetrics.clampSplitRatio(rawRatio)
+    let clamped = NotebookSplitGeometry.clampRatio(rawRatio, fallback: NotebookSplitGeometry.defaultSplitRatio)
     state.splitFraction = clamped
     powerState.layoutPrefs.splitRatio = clamped
     powerState.layoutPrefs.hasCustomSplitRatio = true
@@ -364,15 +348,9 @@ extension NotebookWorkspace {
 
   func splitCoordinateBounds(for splitView: NSSplitView) -> (min: CGFloat, max: CGFloat)? {
     let extent = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
-    let usable = extent - splitView.dividerThickness
-    guard usable > 0 else { return nil }
-    let minPane: CGFloat = splitView.isVertical ? 220 : 110
-    let safePane = min(minPane, usable * 0.45)
-    let ratioMin = usable * CGFloat(NotebookLayoutMetrics.splitMinRatio)
-    let ratioMax = usable * CGFloat(NotebookLayoutMetrics.splitMaxRatio)
-    let lower = min(usable * 0.5, max(ratioMin, safePane))
-    let upper = max(lower, min(ratioMax, usable - safePane))
-    return (lower, upper)
+    let least = NotebookLayoutMetrics.leastPanes(sideBySide: splitView.isVertical)
+    return NotebookSplitGeometry.coordinateBounds(
+      extent: extent, divider: splitView.dividerThickness, minLeading: least.conversation, minTrailing: least.page)
   }
 
   func resolvedSidebarWidth(for workspaceWidth: CGFloat) -> CGFloat {
@@ -426,7 +404,9 @@ extension NotebookWorkspace {
     let width = bounds.width
     let height = bounds.height
     guard width > 0, height > 0 else { return }
-    let toolbarHeight: CGFloat = 42
+    let toolbarHeight: CGFloat = projectTree.unifiedCodingMode ? 54 : 42
+    let statusLine = projectTree.unifiedCodingMode ? chrome.deskStatus : nil
+    let footer: CGFloat = statusLine == nil || height < 540 ? 0 : 24
     let bodyHeight = max(0, height - toolbarHeight)
     let compactWindow = width <= NotebookLayoutMetrics.compactWindowBreakpoint
 
@@ -434,16 +414,17 @@ extension NotebookWorkspace {
     updating = true
     defer { updating = wasUpdating }
 
-    let inspectionWidth = inspectorPanelWidth(for: width)
-    let dockedInspector =
+    let desiredTreeWidth = resolvedSidebarWidth(for: width)
+    let (widePanel, experiment, fullInspector, inspectionWidth) = inspectorPresentation(width: width, rail: desiredTreeWidth)
+    split.isHidden = fullInspector
+    let dockedInspector = !fullInspector &&
       inspectionWidth > 0 && (width - inspectionWidth >= NotebookLayoutMetrics.minDockedMainWidth)
     let area = dockedInspector ? width - inspectionWidth : width
 
-    let desiredTreeWidth = resolvedSidebarWidth(for: width)
     let minContentForSidebar: CGFloat =
-      mode == .split ? NotebookLayoutMetrics.splitVerticalMinWidth : 540
+      mode == .split ? NotebookLayoutMetrics.splitVerticalMinWidth : (widePanel ? 386 : 540)
     let room =
-      treeEnabled && (minContentForSidebar + desiredTreeWidth <= area)
+      treeEnabled && (!projectTree.unifiedCodingMode || width >= 1100) && (minContentForSidebar + desiredTreeWidth <= area)
       && (dockedInspector || inspectionWidth == 0)
     let showTree = treeEnabled && state.sidebarHidden != true && (room || treeOverlayRequested)
     let renderedTreeWidth = showTree ? min(desiredTreeWidth, max(0, area - 120)) : 0
@@ -458,11 +439,16 @@ extension NotebookWorkspace {
     sidebarResizeHandle.frame = NSRect(
       x: max(0, leading - 3), y: 0, width: 6, height: bodyHeight)
 
+    let statusHeight = fullInspector || showTree && !room ? 0 : footer
+    deskStatus.isHidden = statusHeight == 0
+    deskStatus.stringValue = statusLine ?? ""
+    deskStatus.toolTip = statusLine
+    deskStatus.frame = NSRect(x: leading + 18, y: 4, width: max(0, area - leading - 36), height: 17)
     split.frame = NSRect(
-      x: leading, y: 0, width: max(0, area - leading), height: bodyHeight)
+      x: leading, y: statusHeight, width: max(0, area - leading), height: max(0, bodyHeight - statusHeight))
     inspectorHost.frame = NSRect(
       x: max(0, width - inspectionWidth), y: 0, width: inspectionWidth, height: bodyHeight)
-    inspectorResizeHandle.isHidden = inspectionWidth <= 0
+    inspectorResizeHandle.isHidden = fullInspector || experiment || inspectionWidth <= 0
     inspectorResizeHandle.frame = NSRect(
       x: max(0, width - inspectionWidth - 3), y: 0, width: 6, height: bodyHeight)
     inspectorView?.frame = inspectorHost.bounds
@@ -477,33 +463,6 @@ extension NotebookWorkspace {
     window.contentView?.layoutSubtreeIfNeeded()
     let room = NSRect(x: split.frame.minX, y: 0, width: bounds.width - split.frame.minX, height: split.frame.height)
     return window.convertToScreen(convert(room, to: nil))
-  }
-
-  private func layoutTopToolbar(width: CGFloat, height: CGFloat, compact: Bool) {
-    let yButton = max(0, height - 33)
-    let yControl = max(0, height - 34)
-    treeButton.isHidden = !treeEnabled
-    treeButton.frame = NSRect(x: 12, y: yControl, width: 30, height: 28)
-
-    let start: CGFloat = treeEnabled ? 46 : 8
-    let inboxX = start + 4 + account.place(under: projectTree, bar: yControl, start: start)
-    let inboxW = inboxButton.width(compact: compact)
-    inboxButton.frame = NSRect(x: inboxX, y: yButton, width: inboxW, height: 26)
-    let leftEdge = inboxX + inboxW + 8
-
-    let inspectorW: CGFloat = compact ? 82 : 90
-    let captureW: CGFloat = compact ? 74 : 84
-    let inspectorX = max(leftEdge, width - inspectorW - 10)
-    let captureX = max(leftEdge, inspectorX - captureW - 6)
-    inspectorButton.frame = NSRect(x: inspectorX, y: yButton, width: inspectorW, height: 26)
-    captureButton.frame = NSRect(x: captureX, y: yButton, width: captureW, height: 26)
-
-    let rightEdge = captureX - 8
-    let availableCenter = max(0, rightEdge - leftEdge)
-    let modeWidth = min(250, availableCenter)
-    let centeredX = (width - modeWidth) * 0.5
-    let modeX = min(max(leftEdge, centeredX), max(leftEdge, rightEdge - modeWidth))
-    modes.frame = NSRect(x: modeX, y: yControl, width: modeWidth, height: 28)
   }
 
   private func layoutBesideAndNotebook() {
@@ -544,15 +503,15 @@ extension NotebookWorkspace {
       split.isVertical = width >= NotebookLayoutMetrics.splitVerticalMinWidth
       let divider = split.dividerThickness
       let extent = split.isVertical ? width : height
-      let minPane: CGFloat = split.isVertical ? 220 : 110
+      let least = NotebookLayoutMetrics.leastPanes(sideBySide: split.isVertical)
       guard
         let lead = NotebookSplitGeometry.leadLength(
           extent: extent,
           divider: divider,
           ratio: effectiveSplitFraction,
           fallback: NotebookSplitGeometry.defaultSplitRatio,
-          minLeading: minPane,
-          minTrailing: minPane)
+          minLeading: least.conversation,
+          minTrailing: least.page)
       else { return }
       if split.isVertical {
         agents.frame = NSRect(x: 0, y: 0, width: lead, height: height)
@@ -578,7 +537,7 @@ extension NotebookWorkspace {
     tools.layer?.borderWidth = 1
     for button in [
       openButton, createButton, backButton, forwardButton, newPageButton, todayButton,
-      appendButton, saveButton, promoteButton, discardButton, askButton, moreButton,
+      appendButton, saveButton, promoteButton, discardButton, askButton, moreButton, claimsButton,
     ] {
       button.isBordered = false
       button.font = .systemFont(ofSize: 12, weight: .medium)
@@ -588,7 +547,7 @@ extension NotebookWorkspace {
     }
     for (control, symbol) in [
       (saveButton, "checkmark"), (appendButton, "plus"),
-      (promoteButton, "questionmark.circle"), (askButton, "sparkles"),
+      (promoteButton, "questionmark.circle"), (askButton, "bubble.left.and.bubble.right"),
       (openButton, "folder"), (createButton, "plus.square"), (todayButton, "calendar"),
       (discardButton, "arrow.uturn.backward"), (moreButton, "ellipsis.circle"),
     ] {
@@ -618,7 +577,7 @@ extension NotebookWorkspace {
 
   /// The accent marks what can be pressed; what cannot is gray like the rest of the bar.
   func refreshTools() {
-    host?.besideView.measure()
+    host?.stacks.forEach { $0.measure() }
     for button in [askButton, saveButton] { button.contentTintColor = button.isEnabled ? Self.ink : Self.quiet }
     let question = host == nil && offersLine
     if promoteButton.isHidden == question || askButton.isHidden == (question || offersChat) {
@@ -682,10 +641,10 @@ extension NotebookWorkspace {
     railDivider.frame = NSRect(x: max(0, sidebar - 1), y: 0, width: tree ? 1 : 0, height: height)
 
     let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-    notebookContent.layer?.backgroundColor = Self.surfaceColor(dark: dark).cgColor
-    rail.layer?.backgroundColor = Self.softSurfaceColor(dark: dark).cgColor
+    notebookContent.layer?.backgroundColor = studioPalette.paper(dark).cgColor
+    rail.layer?.backgroundColor = studioPalette.rail(dark).cgColor
     railDivider.layer?.backgroundColor = Self.hairlineColor(dark: dark).cgColor
-    tools.layer?.backgroundColor = Self.softSurfaceColor(dark: dark).cgColor
+    tools.layer?.backgroundColor = studioPalette.rail(dark).cgColor
     tools.layer?.borderColor = Self.hairlineColor(dark: dark).cgColor
 
     let top = max(0, height - 35)
@@ -750,7 +709,7 @@ extension NotebookWorkspace {
     contextLine.frame = NSRect(
       x: origin + 4, y: max(0, head - 22), width: max(0, line - 6), height: 19)
     heading.isHidden = compact
-    contextLine.isHidden = compact
+    placeCaption(hidden: compact)
 
     let footer: CGFloat = compact ? 40 : 72
     let tableTop = compact ? max(footer, height - 48) : max(footer, head - (matches == nil ? 39 : 16))
@@ -760,15 +719,14 @@ extension NotebookWorkspace {
     tableScroll.isHidden = opensNewPage
 
     fitColumns()
-
+    showEarlierDays()
     // What comes and goes stands after the two that are always there, so these keep their place.
     let controls = [appendButton, moreButton, askButton, promoteButton, saveButton, discardButton].filter { !$0.isHidden }
     let unit = max(0, min(86, floor(line / 6)))
     let barWidth = CGFloat(controls.count) * unit
     let start = origin + 4
     let bottom: CGFloat = compact ? 6 : 26
-    tools.frame = NSRect(
-      x: max(sidebar, start - 4), y: max(0, bottom - 3),
+    tools.frame = NSRect(x: max(sidebar, start - 4), y: max(0, bottom - 3),
       width: min(max(0, width - sidebar), barWidth + 8), height: 35)
     for (index, button) in controls.enumerated() {
       button.imagePosition = unit < 70 ? .imageOnly : .imageLeading

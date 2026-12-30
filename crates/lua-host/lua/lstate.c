@@ -319,7 +319,7 @@ TStatus luaE_resetthread (lua_State *L, TStatus status) {
   status = luaD_closeprotected(L, 1, status);
   if (status != LUA_OK)  /* errors? */
     luaD_seterrorobj(L, status, L->stack.p + 1);
-  else
+  else  /* keep in the stack only the fake function-entry for basic ci */
     L->top.p = L->stack.p + 1;
   luaD_reallocstack(L, cast_int(L->ci->top.p - L->stack.p), 0);
   return status;
@@ -329,10 +329,16 @@ TStatus luaE_resetthread (lua_State *L, TStatus status) {
 LUA_API int lua_closethread (lua_State *L, lua_State *from) {
   TStatus status;
   lua_lock(L);
-  L->nCcalls = (from) ? getCcalls(from) : 0;
-  status = luaE_resetthread(L, L->status);
-  if (L == from)  /* closing itself? */
-    luaD_throwbaselevel(L, status);
+  if (L != from) {  /* closing another coroutine? */
+    L->nCcalls = (from) ? getCcalls(from) : 0;
+    status = luaE_resetthread(L, L->status);
+  }
+  else {  /* closing itself */
+    if (!yieldable(L))
+      luaG_runerror(L, "cannot close self when non-yieldable");
+    status = luaE_resetthread(L, L->status);
+    luaD_throw(L, status);  /* jump back to 'resume' */
+  }
   lua_unlock(L);
   return APIstatus(status);
 }

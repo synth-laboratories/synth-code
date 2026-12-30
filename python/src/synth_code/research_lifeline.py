@@ -1,8 +1,9 @@
 """Run one command and end every process it started when Synth Code lets go of it.
 
-Started by `research_process` as a script with the standard library only. Its standard input
-is a pipe that Synth Code holds open and never writes to. The pipe closes when a person stops
-the question, and also when Synth Code quits, crashes or loses its window.
+Started by `research_process` as a script with the standard library only. Its first argument
+names a pipe that Synth Code holds open and never writes to. The pipe closes when a person stops
+the question, and also when Synth Code quits, crashes or loses its window. The command reads
+this script's standard input, which carries the question.
 """
 
 from __future__ import annotations
@@ -49,9 +50,10 @@ def _end_group(child: subprocess.Popen[bytes]) -> bool:
     return _ended(child)
 
 
-def main(command: Sequence[str]) -> int:
-    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, process_group=0)
-    while child.poll() is None and not select.select([sys.stdin], [], [], _CHECK_SECONDS)[0]:
+def main(arguments: Sequence[str]) -> int:
+    held, *command = arguments
+    child = subprocess.Popen(command, process_group=0)
+    while child.poll() is None and not select.select([int(held)], [], [], _CHECK_SECONDS)[0]:
         pass
     status = child.returncode
     if not _end_group(child):  # Also after a normal end: a model can outlive a failed command.

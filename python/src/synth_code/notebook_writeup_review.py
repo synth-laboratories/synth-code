@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import json
 import os
-import secrets
 import stat
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from .durable_text import replace_text
 from .limits import LIMITS
 from .notebook_writeup_draft import Draft
 from .notebook_writeup_evidence import CitedFiles
@@ -226,15 +225,8 @@ def save_review(owner: Path, project_id: str, review: Review) -> None:
     if not review.reviewed and load_review(owner, project_id, review.draft_digest).reviewed:
         return
     path.parent.mkdir(mode=0o700, exist_ok=True)
-    staged = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
     data = json.dumps({"schema": SCHEMA, "draft": review.draft_digest, **review.wire()}, sort_keys=True)
-    try:
-        with open(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as out:
-            out.write(data)
-        os.replace(staged, path)
-    finally:
-        with suppress(FileNotFoundError):
-            staged.unlink()
+    replace_text(path, data)
 
 
 def load_review(owner: Path, project_id: str, digest: str) -> Review:

@@ -11,6 +11,15 @@ const NotebookExperimentOutputs = (() => {
     unreadable: "Unreadable", unsafe_name: "Unsafe name", too_deep: "Too deep",
   };
 
+  const GAIN_ACTION_LABEL = "Accept gain";
+  const KEEP_WITH_QUESTION_LABEL = "Keep with question";
+  const DECISION_LABELS = Object.freeze({
+    inconclusive: "Inconclusive",
+    keep: GAIN_ACTION_LABEL,
+    reject: "Reject",
+  });
+  const decisionLabel = verdict => DECISION_LABELS[verdict] || String(verdict || "");
+
   const suffix = name => name.split(".").pop().toLowerCase();
   const isKept = pin => pin.method.startsWith(KEPT_METHOD_PREFIX);
   const clearReview = state => { delete state.keepReview; };
@@ -62,7 +71,7 @@ const NotebookExperimentOutputs = (() => {
     stopped_while_importing: failure => "Stopped while importing" + (failure.package ? " " + failure.package : " packages"),
   };
 
-  const STATES = { succeeded: "Finished", failed: "Failed", timed_out: "Timed out", cancelled: "Cancelled", running: "Running" };
+  const STATES = { in_doubt: "Completion unconfirmed", succeeded: "Finished", failed: "Failed", timed_out: "Timed out", cancelled: "Cancelled", running: "Running" };
 
   const stateText = report => STATES[report.status] || report.status.replaceAll("_", " ");
 
@@ -80,7 +89,8 @@ const NotebookExperimentOutputs = (() => {
       report.stdout ? h("details", {},
         h("summary", {}, report.failure?.code === "missing_package" ? "Output and traceback" : "Output"),
         h("pre", { class: "code" }, report.stdout)) : null,
-      detail("Details", { Run: report.action_id, "Run request": report.request, "Output SHA-256": report.output_digest }));
+      detail("Details", { Run: report.action_id, "Reviewed revision": report.reviewed_digest,
+        "Run request": report.request, "Output SHA-256": report.output_digest }));
   }
 
   const PREPARATION = { not_prepared: "Environment not prepared", packages_changed: "Packages changed since preparation" };
@@ -148,10 +158,15 @@ const NotebookExperimentOutputs = (() => {
             const shown = await call("experiment/output_read", { action_id: report.action_id, output_name: file.name });
             state.shownOutput = { action_id: report.action_id, ...shown }; await refresh();
           }, "quiet") : null,
-          button("Keep", () => {
+          globalThis.NotebookQuestions?.keep(ui, () => ({
+            kind: "output", action_id: report.action_id, output_name: file.name, sha256: file.sha256,
+          })),
+          button(ui.keepWithQuestion ? KEEP_WITH_QUESTION_LABEL : "Keep", () => {
+            if (ui.keepWithQuestion) return ui.keepWithQuestion(report, file);
             state.keep = { action_id: report.action_id, name: file.name, path: file.name.split("/").pop(), caption: "" };
             clearReview(state); delete state.keptFile; return refresh();
-          }, "quiet")),
+          }, "quiet"),
+          ui.acceptGain ? button(GAIN_ACTION_LABEL, () => ui.acceptGain(report, file), "quiet") : null),
         mine(state.shownOutput) && state.shownOutput.name === file.name ? shownFile(state.shownOutput, h) : null,
         mine(state.keep) && state.keep.name === file.name ? keepForm(ui, report, file, claim) : null)),
       report.refused_outputs.map(item => row(h("span", { class: "mono" }, item.name),
@@ -161,6 +176,9 @@ const NotebookExperimentOutputs = (() => {
         ? status("File pinned", "good") : status("File kept · " + state.keptFile.evidence.status, "warn"), h("span", { class: "mono" }, state.keptFile.project_path)) : null);
   }
 
-  return { costText, elapsedText, environmentStatus, isKept, renderOutputs, renderRun, reviewStatus, scoreText, stateText };
+  return {
+    DECISION_LABELS, GAIN_ACTION_LABEL, KEEP_WITH_QUESTION_LABEL,
+    costText, decisionLabel, elapsedText, environmentStatus, isKept, renderOutputs, renderRun, reviewStatus, scoreText, stateText,
+  };
 })();
 if (typeof globalThis !== "undefined") globalThis.NotebookExperimentOutputs = NotebookExperimentOutputs;

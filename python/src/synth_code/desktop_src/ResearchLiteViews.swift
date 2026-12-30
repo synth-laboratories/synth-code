@@ -2,51 +2,6 @@ import AppKit
 import Darwin
 import Foundation
 
-// MARK: - Canonical Models & Ordering
-
-enum ResearchHostMode: Equatable, Sendable { case standaloneLite, unifiedNotebook }
-
-enum ResearchEntryKind: String, CaseIterable, Sendable {
-  case forge, rhodes, index, hillclimb
-  static let canonicalOrder: [ResearchEntryKind] = [.forge, .rhodes, .index, .hillclimb]
-  static let litePlugins: [ResearchEntryKind] = [.forge, .rhodes, .index]
-  var isLite: Bool { self != .hillclimb }
-  var sidebarTitle: String { switch self { case .forge: "Forge"; case .rhodes: "Rhodes"; case .index: "Index"; case .hillclimb: "Hillclimb" } }
-  var pickerTitle: String { sidebarTitle }
-  var symbolName: String { switch self { case .forge: "doc.text"; case .rhodes: "flask"; case .index: "magnifyingglass"; case .hillclimb: "chart.line.uptrend.xyaxis" } }
-  var unifiedNotebookTarget: String? { switch self { case .forge: "evidence"; case .rhodes: "experiment"; case .index: "palette"; case .hillclimb: nil } }
-}
-
-enum ResearchSurfaceKind: Equatable, Sendable {
-  case plugins, forge, rhodes, index
-  var headerTitle: String { switch self { case .plugins: "Plugins"; case .forge: "Forge"; case .rhodes: "Rhodes"; case .index: "Index" } }
-  var unifiedNotebookTarget: String? { switch self { case .forge: "evidence"; case .rhodes: "experiment"; case .index: "palette"; case .plugins: nil } }
-}
-
-struct ResearchSidebarState: Equatable, Sendable {
-  var installed: Set<ResearchEntryKind> = []
-  var enabled: Set<ResearchEntryKind> = []
-  var collapsed: Bool = false
-  /// Why the newer version of a plugin that is on waits, in the terminal's words. Only the session knows it.
-  var updates: [ResearchEntryKind: String] = [:]
-  var orderedVisibleEntries: [ResearchEntryKind] { ResearchEntryKind.canonicalOrder.filter { enabled.contains($0) } }
-  func visibleEntries(hostMode: ResearchHostMode) -> [ResearchEntryKind] { hostMode == .unifiedNotebook ? orderedVisibleEntries.filter { !$0.isLite } : orderedVisibleEntries }
-  func isEnabled(_ kind: ResearchEntryKind) -> Bool { enabled.contains(kind) }
-  func stateTitle(_ kind: ResearchEntryKind) -> String {
-    guard isEnabled(kind) else { return installed.contains(kind) ? "Off" : "Not installed" }
-    return updates[kind].map { "On · " + $0 } ?? "On"
-  }
-  static func fromRPC(_ dict: Object, collapsed: Bool) -> ResearchSidebarState {
-    let inst = Set((dict["installed"] as? [String] ?? []).compactMap(ResearchEntryKind.init(rawValue:)))
-    let en = Set((dict["enabled"] as? [String] ?? []).compactMap(ResearchEntryKind.init(rawValue:)))
-    var updates = [ResearchEntryKind: String]()
-    for row in dict["picker"] as? [Object] ?? [] {
-      if let id = row["id"] as? String, let kind = ResearchEntryKind(rawValue: id) { updates[kind] = row["update"] as? String }
-    }
-    return ResearchSidebarState(installed: inst, enabled: en, collapsed: collapsed, updates: updates)
-  }
-}
-
 // MARK: - Local CLI Runner (`SYNTH_RESEARCH_HOME/bin/synth-research` + standard user fallbacks)
 
 enum ResearchCLIError: LocalizedError, Sendable {
@@ -195,8 +150,13 @@ struct ResearchLiteRunner: Sendable {
   }
 
   func call(workspace: String, plugin: String, operation: String, payloadJSON: String = "{}") async throws -> Any {
-    let runner = self
-    return try await Task.detached(priority: .userInitiated) { try runner.callSync(workspace: workspace, plugin: plugin, operation: operation, payloadJSON: payloadJSON) }.value
+    try await withCheckedThrowingContinuation { continuation in
+      DispatchQueue.global(qos: .userInitiated).async {
+        continuation.resume(with: Result {
+          try self.callSync(workspace: workspace, plugin: plugin, operation: operation, payloadJSON: payloadJSON)
+        })
+      }
+    }
   }
 
   /// Without a session. Only a session says that Hillclimb is on.
@@ -306,7 +266,7 @@ final class ResearchLitePanelView: NSView {
   private static let forgeKinds = ["finding", "hypothesis", "question", "experiment", "trial", "result", "decision", "artifact"]
   private static let indexFilters: [(title: String, value: String?)] = [("All", nil), ("Files", "file"), ("Forge", "forge"), ("Rhodes", "rhodes")]
 
-  var onRPC: ((String, Object) async throws -> Object)?
+  var onRPC: (@MainActor (String, Object) async throws -> Object)?
   var onTogglePlugin: ((ResearchEntryKind, Bool) -> Void)?
   var onOpenAllPlugins: (() -> Void)?
   var onTrialsUpdated: (([ResearchRhodesSummary]) -> Void)?

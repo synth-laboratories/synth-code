@@ -35,6 +35,8 @@ class Unsent(StrEnum):
 
 def takes_messages(plan: Mapping[str, object]) -> bool:
     """Only a model whose request can be renewed in the middle of an answer. A turn with tools has no such model."""
+    if plan.get("provider") == "codex":
+        return bool(plan.get("expected_codex_binding")) and not plan["tool_scope"] and plan["intent"] == "answer"
     machine = plan["model"]
     return isinstance(machine, Mapping) and machine.get("supports_live_steering") is True and not plan["tool_scope"]
 
@@ -89,8 +91,8 @@ class RunningMessages:
             return Unsent.STALE
         return None
 
-    def _open(self) -> None:
-        self._set(True)
+    def _open(self, codex_model: str | None) -> None:
+        self._set(True, codex_model)
 
     def _close(self) -> None:
         self._set(False)
@@ -100,12 +102,20 @@ class RunningMessages:
                 "AND state IN ('queued','claimed')", (str(Unsent.FINISHED), self._turn_id),
             )
 
-    def _set(self, takes: bool) -> None:
+    def _set(self, takes: bool, codex_model: str | None = None) -> None:
         with threads._database(self._owner, self._project) as db:
+            if codex_model is not None:
+                db.execute("INSERT INTO codex_steer_target VALUES (?,?)", (self._turn_id, codex_model))
+            elif not takes:
+                db.execute("DELETE FROM codex_steer_target WHERE turn_id=?", (self._turn_id,))
             db.execute(
                 "UPDATE thread SET supports_steer=? WHERE id=(SELECT thread_id FROM turn WHERE id=?)",
                 (takes, self._turn_id),
             )
+
+
+def codex_route(plan: Mapping[str, object]) -> str:
+    return json.dumps([plan["model_id"], plan["effort"], plan["service_tier"]])
 
 
 @contextmanager
@@ -117,7 +127,7 @@ def running_messages(
         yield None
         return
     messages = RunningMessages(project, owner, turn_id)
-    messages._open()
+    messages._open(codex_route(plan) if plan.get("provider") == "codex" else None)
     try:
         yield messages
     finally:

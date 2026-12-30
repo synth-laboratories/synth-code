@@ -8,7 +8,7 @@ import stat
 import threading
 import uuid
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -182,6 +182,74 @@ class AccountGenerationStore:
                 identity_label=None if clear_identity else current.identity_label,
                 organization_name=None if clear_identity else current.organization_name,
                 plan=None if clear_identity else current.plan,
+            )
+            providers[provider.value] = updated.to_dict()
+            self._write_all_unlocked({"schema": _STATE_SCHEMA, "providers": providers})
+            return updated
+
+    def sync_signed_in(
+        self,
+        provider: AuthProvider,
+        *,
+        organization_id: str | None,
+        identity_label: str | None = None,
+        organization_name: str | None = None,
+        plan: str | None = None,
+        account_only_consent: bool | None = None,
+        bump_on_principal_change: bool = True,
+        identity_changed: bool = False,
+        already_locked: bool = False,
+    ) -> ProviderStateRecord:
+        """Record a direct CLI sign-in/reauthentication under the credential lock."""
+        ctx: AbstractContextManager[None] = nullcontext() if already_locked else self.short_lock(create=True)
+        with ctx:
+            doc = self._read_all_unlocked()
+            providers = dict(doc.get("providers") or {})
+            raw = providers.get(provider.value)
+            current = (
+                ProviderStateRecord.from_dict(provider, self._profile_name, raw)
+                if isinstance(raw, Mapping)
+                else ProviderStateRecord(provider=provider, profile_name=self._profile_name)
+            )
+            # A reauthentication receipt can distinguish two users of the same organization.
+            principal_changed = identity_changed or (
+                bump_on_principal_change
+                and organization_id is not None
+                and current.organization_id is not None
+                and current.organization_id != organization_id
+            )
+            generation = (
+                current.account_generation + 1
+                if (principal_changed or current.revocation_state is not None)
+                else current.account_generation
+            )
+            updated = ProviderStateRecord(
+                provider=provider,
+                account_generation=generation,
+                organization_id=organization_id if identity_changed or organization_id is not None else current.organization_id,
+                profile_name=self._profile_name,
+                last_verified_at=_utc_now_iso(),
+                account_only_consent=(
+                    current.account_only_consent
+                    if account_only_consent is None
+                    else account_only_consent
+                ),
+                revocation_state=None,
+                identity_label=(
+                    identity_label
+                    if identity_label is not None
+                    else (None if principal_changed else current.identity_label)
+                ),
+                organization_name=(
+                    organization_name
+                    if organization_name is not None
+                    else (None if principal_changed else current.organization_name)
+                ),
+                plan=(
+                    plan
+                    if plan is not None
+                    else (None if principal_changed else current.plan)
+                ),
             )
             providers[provider.value] = updated.to_dict()
             self._write_all_unlocked({"schema": _STATE_SCHEMA, "providers": providers})
@@ -392,9 +460,9 @@ class ClientNotificationBus:
             callbacks = list(self._subscribers.values())
         delivered = 0
         for callback in callbacks:
-            try:
+            # One disconnected client must not block notification of the others.
+            # A callback failure may contain private account details.
+            with suppress(Exception):
                 callback(event)
                 delivered += 1
-            except Exception:
-                continue
         return delivered

@@ -1,7 +1,7 @@
 //! What Core's failed turns had done, for the turn that comes after them.
 //!
-//! A turn that lost its answer stays failed: the service may have done the work and charged for it, so
-//! only the owner asks again (`FaultCode::AnswerLost`). Turns are not threaded, so without this the next
+//! A turn whose answer stays lost after the bounded repeats (`step_transport`) fails: only the owner asks
+//! again (`FaultCode::AnswerLost`). Turns are not threaded, so without this the next
 //! turn would have neither the finished steps nor their results, and would repeat them.
 use anyhow::{Context, Result};
 use rusqlite::{Transaction, params};
@@ -37,13 +37,13 @@ struct Done {
     result: String,
 }
 
-/// The unbroken row of failed Core turns right before `cause`; nothing when none had finished a step.
+/// The unbroken row of failed Core turns right before the one on the event `cause`; nothing when none had finished a step.
 pub(crate) fn before(tx: &Transaction<'_>, run: &str, cause: i64) -> Result<Option<String>> {
     let covered = crate::compaction::covered_through(tx, run, CORE_ROLE)?;
     let earlier = tx
         .prepare(
             "SELECT t.id,j.phase FROM turns t JOIN jobs j ON j.run=t.run AND j.id=t.id
-             WHERE t.run=? AND t.role=? AND t.cause<? AND t.rowid>? ORDER BY t.rowid DESC LIMIT ?",
+             WHERE t.run=? AND t.role=? AND t.cause<>? AND t.rowid>? ORDER BY t.rowid DESC LIMIT ?",
         )?
         .query_map(params![run, CORE_ROLE, cause, covered, EXCHANGES], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))

@@ -5,18 +5,19 @@ import asyncio
 import hashlib
 import json
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 from uuid import uuid4
 
-from fixture_provider import Fixture
 import sample_repo
+from fixture_provider import Fixture
 from run_bombadil import DIGESTS, ROOT
 from synth_code.client import Client
 from synth_code.daemon import address
+
 
 async def start(socket, workspace):
     for _ in range(200):
@@ -47,7 +48,7 @@ async def oracle(socket,thread,workspace):
         assert sample_repo.changed(workspace)==[sample_repo.TARGET],sample_repo.changed(workspace)
         check=next(o for o in operations if o.get("shell"))
         assert check["outcome"]["exit_code"]==0,check
-        return dict(turn=turn,operations=operations,daemon_survived_frontend_exit=True)
+        return {"turn": turn, "operations": operations, "daemon_survived_frontend_exit": True}
     finally:
         await client.close()
 
@@ -94,9 +95,7 @@ def main():
             command += ["--reproduce",str(args.reproduce.resolve())]
         frontend=[str(args.installed_executable.resolve())] if args.installed_executable else [sys.executable,"-m","synth_code.app","--runtime",str(runtime)]
         command += ["--",*frontend,"--store",str(run/"store"),"--runtime-dir",str(runtime_dir),"--provider-config",str(configuration),"--resume",thread]
-        launcher=Path(os.environ.get("SYNTH_BUILD_LAUNCHER",str(ROOT.parent/"synth-dev/local_dev/scripts/core_dev_build.py")))
-        if not launcher.is_file() and "SYNTH_BUILD_LAUNCHER" not in os.environ:
-            launcher=ROOT/"scripts/public_build_guard.py"
+        launcher = Path(os.environ.get("SYNTH_BUILD_LAUNCHER", ROOT / "scripts/public_build_guard.py"))
         wrapped=[sys.executable,str(launcher),"--light","--label","synth-code-agent-terminal","--",*command]
         env={k:v for k,v in os.environ.items() if not any(s in k.upper() for s in ("TOKEN","SECRET","PASSWORD","API_KEY"))}
         env.pop("PYTHONPATH",None)
@@ -139,7 +138,7 @@ def main():
             try:daemon.wait(timeout=10)
             except subprocess.TimeoutExpired:daemon.kill();daemon.wait(timeout=5)
         fixture.close();log.close()
-        probe=subprocess.run([str(runtime),"stdio",str(run/"store")],input=b"",capture_output=True,timeout=5)
+        probe=subprocess.run([str(runtime),"stdio",str(run/"store")],input=b"",capture_output=True,timeout=5,check=False)
         receipt["cleanup_complete"]=daemon.returncode==0 and probe.returncode==0 and not socket.exists()
         (run/"receipt.json").write_text(json.dumps(receipt,indent=2)+'\n')
         assert receipt["cleanup_complete"],"daemon/store cleanup failed"

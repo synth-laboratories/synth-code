@@ -21,9 +21,10 @@ import anyio
 
 from ..limits import LIMITS
 from ..process_group import signal_group
-from .bundled import caller_meta, for_caller
+from .bundled import admit_notebook_read, caller_meta, for_caller
 from .calls import call, check_arguments, check_live_digest, pinned_tool, shape, spill
 from .catalog import pinned
+from .outgoing import check_read_text
 from .refusal import Code, McpRefusal, Stage, redact
 from .registry import ServerDef, ToolClass
 from .script_sandbox import SandboxUnsupported, command, killed_by
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
 _FATAL: Final = frozenset({
     Code.SERVER_UNKNOWN, Code.SERVER_DISABLED, Code.WORKSPACE_UNTRUSTED, Code.TOOL_NOT_GRANTED,
     Code.CALLER_UNNAMED, Code.AUTH_REQUIRED, Code.AUTH_FAILED, Code.SCOPE_INSUFFICIENT, Code.CATALOG_DRIFT,
+    Code.TEXT_NEEDS_APPROVAL,
 })
 _KILLED_BY_LIMIT: Final = frozenset({signal.SIGXCPU, signal.SIGKILL})
 
@@ -87,8 +89,16 @@ class _Run:
                 f"{tool!r} is a write; mcp_run binds read tools only. Call it with mcp_call so it gets an approval card",
             )
         checked = check_arguments(entry, arguments)
+        check_read_text(self.server, tool, ToolClass.READ, checked)
+        admit_notebook_read(self.ctx.home, self.server, self.ctx.workspace)
         try:
-            result = await call(live.session, entry, checked, self.ctx.call_timeout, caller_meta(self.server, self.ctx.workspace))
+            meta = caller_meta(self.server, self.ctx.workspace)
+            if live.modern is not None:
+                result = await live.modern.call_tool_raw(
+                    entry["name"], checked, timeout=self.ctx.call_timeout, meta=meta, write=False
+                )
+            else:
+                result = await call(live.session, entry, checked, self.ctx.call_timeout, meta)
         except McpRefusal:
             raise
         except Exception as error:  # noqa: BLE001
@@ -120,8 +130,11 @@ def _stdout(ctx: Context, server: ServerDef, stream: IO[bytes], calls: int) -> d
     data = stream.read(LIMITS.mcp_run_output_bytes_max)
     response: dict[str, Any] = {"ok": True, "server": server.id, "calls": calls, "bytes": len(data),
                                 "truncated": False, "spill_path": None}
+    # Mask the complete bounded output before a preview boundary can split a credential.
+    clean = redact(data.decode("utf-8", errors="replace"))
+    data = clean.encode("utf-8")
     if len(data) <= LIMITS.mcp_run_stdout_bytes_max:
-        return {**response, "stdout": data.decode("utf-8", errors="replace")}
+        return {**response, "stdout": clean}
     head = data[: LIMITS.mcp_run_stdout_bytes_max].decode("utf-8", errors="ignore")
     return {**response, "stdout": head, "truncated": True, "spill_path": spill(ctx.home, server, data)}
 
@@ -146,7 +159,9 @@ async def run_script(ctx: Context, server: ServerDef, digest: str, script: str,
     with tempfile.TemporaryFile(dir=work) as out, tempfile.TemporaryFile(dir=work) as err:
         deadline = anyio.current_time() + ctx.run_timeout
         async with connect(ctx.home, for_caller(ctx.home, server, ctx.workspace), ctx.mode, **ctx.auth_options) as live:
-            await check_live_digest(ctx.home, live.session, server, live.instructions, digest)
+            await check_live_digest(
+                ctx.home, live.session, server, live.instructions, digest, discover_result=live.discover_result
+            )
             # The wall clock is caught inside the session: `connect` maps anything else to a transport fault.
             with anyio.CancelScope(deadline=deadline) as wall:
                 status = await _drive(state, setup, live, out, err)

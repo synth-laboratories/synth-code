@@ -1,6 +1,64 @@
 import AppKit
+import Darwin
 import PDFKit
+import UniformTypeIdentifiers
 import WebKit
+
+/// Keep folder grants local to the notebook controller that opened the sheet.
+@MainActor
+final class NotebookFileChooser {
+  private var chosenFolders: Set<String> = []
+
+  func contains(_ resolved: String) -> Bool {
+    chosenFolders.contains { resolved == $0 || resolved.hasPrefix($0 + "/") }
+  }
+
+  func choose(_ kind: String, suggested: String, library: URL, window: NSWindow,
+              completion: @escaping (String?) -> Void) {
+    let panel: NSSavePanel
+    switch kind {
+    case "open-file", "open-folder":
+      let openPanel = NSOpenPanel()
+      openPanel.canChooseFiles = kind == "open-file"
+      openPanel.canChooseDirectories = kind == "open-folder"
+      openPanel.allowsMultipleSelection = false
+      openPanel.resolvesAliases = false
+      panel = openPanel
+    case "save-file", "new-folder":
+      panel = NSSavePanel()
+      panel.nameFieldStringValue = (suggested as NSString).lastPathComponent
+      panel.canCreateDirectories = true
+      if kind == "new-folder" { panel.prompt = "Create" }
+    default: completion(nil); return
+    }
+    panel.directoryURL = library
+    panel.beginSheetModal(for: window) { [weak self] response in
+      let selected = response == .OK ? panel.url?.standardizedFileURL.path : nil
+      if let selected, kind == "open-folder" || kind == "new-folder" {
+        let canonical = URL(fileURLWithPath: selected).standardizedFileURL.resolvingSymlinksInPath().path
+        self?.chosenFolders.insert(canonical)
+      }
+      completion(selected)
+    }
+  }
+}
+
+private final class WeakNotebookMessageHandler: NSObject, WKScriptMessageHandlerWithReply {
+  private weak var target: NotebookPanel?
+
+  init(_ target: NotebookPanel) {
+    self.target = target
+  }
+
+  func userContentController(_ userContentController: WKUserContentController,
+    didReceive message: WKScriptMessage, replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
+    guard let target else {
+      replyHandler(nil, "Panel unavailable")
+      return
+    }
+    target.userContentController(userContentController, didReceive: message, replyHandler: replyHandler)
+  }
+}
 
 @MainActor
 final class NotebookPanel: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
@@ -19,10 +77,20 @@ final class NotebookPanel: NSObject, WKScriptMessageHandlerWithReply, WKNavigati
     configuration.defaultWebpagePreferences.allowsContentJavaScript = true
     webView = WKWebView(frame: .zero, configuration: configuration)
     super.init()
-    configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "notebook")
+    configuration.userContentController.addScriptMessageHandler(
+      WeakNotebookMessageHandler(self), contentWorld: .page, name: "notebook")
     webView.navigationDelegate = self
     webView.setAccessibilityLabel(position == "agents" ? "Local conversations" : "Research inspector")
     webView.loadHTMLString(html, baseURL: nil)
+  }
+
+  deinit {
+    let view = webView
+    if Thread.isMainThread {
+      MainActor.assumeIsolated {
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "notebook", contentWorld: .page)
+      }
+    }
   }
 
   func close() {
@@ -32,7 +100,7 @@ final class NotebookPanel: NSObject, WKScriptMessageHandlerWithReply, WKNavigati
   }
 
   func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-    decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+    decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
     // Only allow the original in-memory page. No project URL is ever visited.
     let url = navigationAction.request.url?.absoluteString
     let initial = !ready && (url == "about:blank" || url == nil)
@@ -58,7 +126,7 @@ final class NotebookPanel: NSObject, WKScriptMessageHandlerWithReply, WKNavigati
   }
 
   func userContentController(_ userContentController: WKUserContentController,
-    didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
+    didReceive message: WKScriptMessage, replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
     guard message.frameInfo.isMainFrame, message.webView === webView,
       let args = message.body as? NotebookObject, let type = args["type"] as? String else {
       replyHandler(nil, "Invalid local request")
@@ -195,4 +263,65 @@ final class NotebookPDFPane: NSView {
 extension NotebookPDFPane: PDFViewDelegate {
   /// A web link inside a project's PDF stays closed: without this PDFKit opens the browser.
   nonisolated func pdfViewWillClick(onLink sender: PDFView, with url: URL) {}
+}
+
+// The page never supplies a path or file contents to save. Recheck the reviewed
+// citation after the save sheet closes, including edits while it was open.
+@MainActor
+extension NotebookController {
+  func questionFile(_ sender: NotebookPanel, _ message: NotebookObject, _ fence: String,
+    _ reply: @escaping NotebookPanel.Reply) {
+    guard sender === inspector, let params = message["params"] as? NotebookObject else {
+      reply(["error":"invalid_question_file"]); return
+    }
+    let limit = 65_536
+    if params.isEmpty {
+      let panel = NSOpenPanel()
+      panel.allowedContentTypes = [.json]
+      panel.resolvesAliases = false
+      panel.beginSheetModal(for:window) { [weak self] response in
+        guard self?.generation == fence else { reply(["error":"project_changed"]); return }
+        guard response == .OK, let url = panel.url else { reply(["data":NSNull()]); return }
+        do {
+          let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+          guard descriptor >= 0 else { reply(["error":"question_file_unreadable"]); return }
+          let file = FileHandle(fileDescriptor:descriptor, closeOnDealloc:true)
+          var info = stat()
+          guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+            info.st_size > 0, info.st_size <= limit else {
+            try file.close()
+            reply(["error":"invalid_question_file"]); return
+          }
+          let bytes = try file.read(upToCount:limit + 1)
+          try file.close()
+          guard let bytes, bytes.count == info.st_size, let text = String(data:bytes, encoding:.utf8) else {
+            reply(["error":"invalid_question_file"]); return
+          }
+          reply(["data":text])
+        } catch { reply(["error":"question_file_unreadable"]) }
+      }
+      return
+    }
+    guard params["allow_copy"] as? Bool == true, params["approval_digest"] is String,
+      params["citation_id"] is String else { reply(["error":"invalid_question_file"]); return }
+    let panel = NSSavePanel()
+    panel.allowedContentTypes = [.json]
+    panel.nameFieldStringValue = "result.json"
+    panel.beginSheetModal(for:window) { [weak self] response in
+      guard let self, self.generation == fence else { reply(["error":"project_changed"]); return }
+      guard response == .OK, let url = panel.url else { reply(["data":false]); return }
+      var request = message
+      request["action"] = "question/export"
+      self.receive(sender, type:"request", message:request) { result in
+        guard let data = result["data"] as? NotebookObject, let text = data["text"] as? String,
+          text.utf8.count <= limit else {
+          reply(["error":result["error"] as? String ?? "invalid_question_file"]); return
+        }
+        do {
+          try Data(text.utf8).write(to:url, options:.withoutOverwriting)
+          reply(["data":true])
+        } catch { reply(["error":"question_file_not_saved"]) }
+      }
+    }
+  }
 }

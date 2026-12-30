@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-__all__ = ["instructions", "next_step"]
+from typing import Any
+
+__all__ = ["instructions", "next_step", "note"]
 
 INSTRUCTIONS = {
     "index": (
@@ -21,7 +23,8 @@ NOT_AN_ANSWER = (
 SEARCH_AGAIN = "Do not quote the old text. Run index_search again and use the new hit."
 NEXT_STEPS = {
     "index": {
-        "changed": f"The document was edited after you found it. {SEARCH_AGAIN}",
+        "changed": "The document was edited after you found it, and the text you found may be gone "
+        f"or different. {SEARCH_AGAIN}",
         "denied": "This path is hidden, linked or outside the workspace, and is never readable. "
         "Use a ref that index_search returned.",
         "inaccessible": "The document exists but cannot be read. Tell the owner to check it.",
@@ -33,21 +36,38 @@ NEXT_STEPS = {
         "missing": "The document was deleted or moved after you found it. Run index_search again, "
         "and do not cite the old hit.",
         "missing_answer": NOT_AN_ANSWER,
+        "moved": "The document was edited after you found it. The text you found is still in it, "
+        "word for word, and now starts at the `line` given here. Run index_search again and use "
+        "the new hit, because the old one names the old version.",
         "no_reader": "The owner has not chosen a model for index_ask, and you cannot. Use "
         "index_search and index_open and read the passages yourself, or ask the owner to run "
         '`synth-research index reader \'{"provider":"codex","model":"<model>"}\'`.',
-        "plugin_disabled": "The owner turned Index Lite off during this call. Stop using it.",
+        "plugin_disabled": "Index Lite is off in this workspace, or the owner turned it off during this "
+        "call. Nothing was returned. Stop using it. Only the owner can turn it on.",
         "synth_code_unavailable": "index_ask needs Synth Code, which is not installed here. Use "
         "index_search and index_open.",
         "stand_in_receipt": NOT_AN_ANSWER,
         "unexpected_receipt": NOT_AN_ANSWER,
-        "unverified_answer": "The model misquoted the sources twice, so its answer was dropped. "
-        "Use index_search and index_open and read the passages yourself.",
+        "unverified_answer": "The model misquoted the sources or contradicted itself twice, so its "
+        "reply was dropped. This says nothing about the sources. Use index_search and index_open "
+        "and read the passages yourself.",
         "withdrawn": "The owner no longer approves this document. Do not quote it or use what "
         "you read from it.",
         "withdrawn_or_missing": f"This record is gone or its plugin is off. {SEARCH_AGAIN}",
     },
 }
+
+ONLY_WEAK = (
+    "These documents share only a few words with the question, so they may be about something "
+    "else. `missing` lists the words each one lacks. Try 3 to 5 short searches in the words a "
+    "technical report would use."
+)
+
+
+def note(plugin: str, op: str, result: Any) -> str | None:
+    """Return what a caller should know about a whole result, next to the result itself."""
+    is_search = (plugin, op) == ("index", "search")
+    return ONLY_WEAK if is_search and result and all(hit["weak"] for hit in result) else None
 
 
 def instructions(plugin: str, *, enabled: bool) -> str | None:

@@ -11,19 +11,20 @@ from pathlib import Path
 from typing import Any
 
 from . import notebook_selection as selecting
-from . import notebook_steering as steering
-from . import notebook_threads as threads
 from .limits import LIMITS
+from .notebook_index_custody import PinReader
+from .notebook_index_pins import view_pins
 from .notebook_inline_threads import (
     InlineStatus,
     InlineThreadError,
     block_threads_for_page,
     inline_tasks,
 )
-from .notebook_limited import Limited, Part, cut_text, first, last, limited_wire
+from .notebook_limited import Limited, Part, cut_text, first, limited_wire
 from .notebook_links import NotebookLinks
 from .notebook_outline import block_metadata
 from .notebook_policy import _read_input
+from .notebook_prior_turns import prior_turns
 from .notebook_project import Block, NotebookProject, Page, ProjectSnapshot
 from .notebook_theory_source import TheoryError, declarations
 
@@ -59,6 +60,9 @@ _SELECTION_FIELDS = frozenset(
 )
 
 
+
+
+
 class ContextAssemblyError(ValueError):
     """Typed refusal for explicit context assembly and send enforcement."""
 
@@ -80,6 +84,7 @@ class ContextItemKind(StrEnum):
     SOURCE_SELECTION = "source_selection"
     SCRATCH_SELECTION = "scratch_selection"
     THREAD_SELECTION = "thread_selection"
+    INDEX_CITATION = "index_citation"
 
 
 _CATEGORY_LABELS: dict[ContextItemKind, str] = {
@@ -93,6 +98,7 @@ _CATEGORY_LABELS: dict[ContextItemKind, str] = {
     ContextItemKind.SOURCE_SELECTION: "Source",
     ContextItemKind.SCRATCH_SELECTION: "Scratchpad",
     ContextItemKind.THREAD_SELECTION: "Quoted reply",
+    ContextItemKind.INDEX_CITATION: "Synth Index citation",
 }
 _PRIMARY_EDIT_KINDS = frozenset({
     ContextItemKind.CURRENT_BLOCK,
@@ -276,28 +282,14 @@ def _resolve_lean_attachment(
     )
 
 
-def _eligible_prior_turns(
-    project: NotebookProject, owner: Path, frame: dict[str, Any]
-) -> tuple[list[dict[str, Any]], Limited | None]:
-    completed = [t for t in frame["turns"] if t["state"] == "completed"]
-    kept, left = last(completed, LIMITS.notebook_previous_turns, Part.EARLIER_TURNS)
-    previous, thread = [steering.whole(frame["turns"], item) for item in kept], frame["thread"]
-    if len(previous) < 3 and thread.get("parent_turn_id"):
-        parent = threads.handle(project, owner, "get", {"thread_id": thread["parent_id"]})
-        parent_turn = next(
-            (t for t in parent["turns"] if t["id"] == thread["parent_turn_id"]), None
-        )
-        if parent_turn is not None and parent_turn["state"] == "completed":
-            previous.insert(0, steering.whole(parent["turns"], parent_turn))
-    return [item for item in previous if not selecting.lookup_grant(item.get("selection"))], left
-
-
 def _experiment_item(selection: dict[str, Any], snapshot: ProjectSnapshot) -> ContextItem:
     kind, target, filters = selection["kind"], selection["target_id"], selection["filters"]
     exp_rev = filters.get("source_digest") or filters.get("output_digest") or snapshot.revision
     prefix = "Trial" if kind == "trial" else "Figure"
     pair = filters.get("pair")
     label = f"{prefix} · {target}" + (f" (pair {pair})" if pair else "")
+    if kind == "trial" and "row_indices" in filters:
+        label += f" ({len(filters['row_indices'])} selected)"
     return _make_item(
         f"experiment:{kind}:{target}", ContextItemKind.EXPERIMENT_SELECTION, label, target, exp_rev,
         selection["excerpt"], included=True, locator={"kind": kind, "target_id": target, "filters": filters},
@@ -309,7 +301,7 @@ def _lean_item(selection: dict[str, Any], sha: str) -> ContextItem:
     decl = filters.get("declaration")
     return _make_item(
         f"lean:{target}#{decl}" if decl else f"lean:{target}", ContextItemKind.LEAN_DECLARATION,
-        f"{decl} ({target})" if decl else target, target, sha, selection["excerpt"],
+        f"{decl} ({target})" if decl else target, target, sha, selecting.quoted(selection),
         included=True, locator={"kind": "theorem", "target_id": target, "filters": filters},
     )
 
@@ -493,6 +485,24 @@ def _collect_outline_items(
     return items, anchor_page, anchor_block, left
 
 
+def _index_items(project: NotebookProject, block: Block, revision: str, account: PinReader) -> list[ContextItem]:
+    """The Index citations pinned to the note. Never included on their own: the owner selects each one."""
+    out = []
+    for view in view_pins(project, account):
+        if view.anchor_block_id != block.id:
+            continue
+        shown = view.excerpt or f"Text not included: {view.why or 'none was saved'}."
+        heading = f"{view.title}\n" if view.title else ""
+        # A receipt keeps the label for good, so the title of the source is text and not the label.
+        out.append(_make_item(
+            f"index_citation:{view.pin_id}", ContextItemKind.INDEX_CITATION,
+            f"Index citation {view.contribution_id}", view.pin_id, revision,
+            f"{heading}{shown}\nSource: {view.reference}", included=False,
+            locator={"kind": "index_citation", "restricted": view.restricted, "withheld": view.withheld, "why": view.why},
+        ))
+    return out
+
+
 def _assemble_items(
     project: NotebookProject,
     owner: Path,
@@ -501,6 +511,7 @@ def _assemble_items(
     frame: dict[str, Any] | None,
     selection: dict[str, Any] | None,
     params: dict[str, Any],
+    index_account: PinReader,
 ) -> tuple[dict[str, Any], tuple[ContextItem, ...], tuple[Limited | None, ...]]:
     include_history = params.get("include_history", False)
     if type(include_history) is not bool:
@@ -531,6 +542,9 @@ def _assemble_items(
         left.append(linked_left)
         for item in outline_items:
             add(item)
+        if anchor_block is not None:
+            for item in _index_items(project, anchor_block, snapshot.revision, index_account):
+                add(item)
         if params.get("experiment_context") is not None:
             raw_exp = params["experiment_context"]
             if not isinstance(raw_exp, dict) or raw_exp.get("kind") not in ("trial", "plot"):
@@ -544,7 +558,7 @@ def _assemble_items(
             )
             add(_lean_item(lean_sel, lean_sha))
         if frame is not None:
-            turns, turns_left = _eligible_prior_turns(project, owner, frame)
+            turns, turns_left = prior_turns(project, owner, frame, index_account)
             left.append(turns_left)
             for turn in turns:
                 first_line = cut_text(turn["instruction"].splitlines()[0], LIMITS.notebook_turn_label_chars)
@@ -554,6 +568,7 @@ def _assemble_items(
                     "thread_id": turn["thread_id"],
                     "turn_id": turn["id"],
                     "revision": turn["revision"],
+                    "why": turn["why"],
                 }
                 msgs = (
                     {"role": "user", "content": turn["instruction"]},
@@ -612,9 +627,12 @@ def _assemble_items(
 
 
 def preview_context_assembly(
-    project: NotebookProject, owner: Path, params: dict[str, Any]
+    project: NotebookProject, owner: Path, params: dict[str, Any], *, index_account: PinReader = None
 ) -> dict[str, Any]:
-    """Preview every toggleable context item with exact byte/token estimates and provenance."""
+    """Preview every toggleable context item with exact byte/token estimates and provenance.
+
+    Without ``index_account``, the signed-in Synth account, a pinned citation gives its reference and no text.
+    """
     if not isinstance(params, dict):
         raise ContextAssemblyError("invalid_context_selection", "params must be an object")
     snapshot = project.read()
@@ -623,13 +641,13 @@ def preview_context_assembly(
     if thread_id is not None and thread_id != "":
         if not isinstance(thread_id, str):
             raise ContextAssemblyError("invalid_thread_id", "thread_id must be a string")
-        frame = threads.handle(project, owner, "get", {"thread_id": thread_id})
+        frame = selecting.thread_frame(project, owner, thread_id)
     raw_context = params.get("context")
     selection = (
         selecting.resolve_selection(project, owner, snapshot, raw_context) if raw_context is not None else None
     )
     payload, _, _ = _assemble_items(
-        project, owner, snapshot, frame=frame, selection=selection, params=params
+        project, owner, snapshot, frame=frame, selection=selection, params=params, index_account=index_account
     )
     return payload
 
@@ -670,6 +688,7 @@ def build_agent_messages(
     intent: str,
     include_history: bool,
     context_selection: dict[str, Any],
+    index_account: PinReader = None,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     """Assemble exact model messages strictly from included context items — zero hidden context."""
     spec = _verify_selection_spec(context_selection)
@@ -680,6 +699,7 @@ def build_agent_messages(
         frame=frame,
         selection=selection,
         params={**spec, "include_history": include_history},
+        index_account=index_account,
     )
     expected_digest = spec.get("assembly_digest")
     if expected_digest is not None and expected_digest != payload["assembly_digest"]:
@@ -724,16 +744,17 @@ def attach_handoff_assembly(
     thread_id: str | None,
     selection: dict[str, Any] | None,
     context_selection: dict[str, Any],
+    index_account: PinReader = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bool]:
     """Resolve and verify toggled context items for live-agent handoff."""
     spec = _verify_selection_spec(context_selection)
     frame = (
-        threads.handle(project, owner, "get", {"thread_id": thread_id})
+        selecting.thread_frame(project, owner, thread_id)
         if thread_id is not None
         else None
     )
     payload, items, _ = _assemble_items(
-        project, owner, snapshot, frame=frame, selection=selection, params=spec
+        project, owner, snapshot, frame=frame, selection=selection, params=spec, index_account=index_account
     )
     expected_digest = spec.get("assembly_digest")
     if expected_digest is not None and expected_digest != payload["assembly_digest"]:
@@ -758,7 +779,7 @@ def attach_handoff_assembly(
 
 
 def handle(
-    project: NotebookProject, owner: Path, action: str, params: dict[str, Any]
+    project: NotebookProject, owner: Path, action: str, params: dict[str, Any], *, index_account: PinReader = None
 ) -> dict[str, Any]:
     """Gateway dispatcher for ``context/*`` studio RPC actions."""
     if not isinstance(params, dict):
@@ -766,5 +787,5 @@ def handle(
     if action == "block_threads":
         return block_threads_for_page(project, owner, params.get("page_id", ""))
     if action == "preview":
-        return preview_context_assembly(project, owner, params)
+        return preview_context_assembly(project, owner, params, index_account=index_account)
     raise ContextAssemblyError("unknown_context_action", action)

@@ -18,7 +18,6 @@ from .owner_waits import OwnerWaits
 from .paste_blob import message_parts, paste_tokens, readable_draft
 from .renderer_events import EventKind, RenderEvent
 from .session import validate_message
-from .subscriptions import preview_tier
 from .transcript_frames import LiveTranscript
 from .turn_phase import owner_steering, stop_taken
 from .ui_worker import PENDING, CallKind, Done, UiJob, UiWorker
@@ -50,19 +49,34 @@ def wake_after(future, wake):
     return future
 
 
-def submit_core_turn(client, text, identity, expected_turn_id=None, parts=None):
+def submit_core_turn(
+    client, text, identity, expected_turn_id=None, parts=None, *, research_revision=None, research_sample=None,
+):
     """PARTS: the text as a client that sends long messages split it (``long_message_parts``)."""
+    from .core_accounts import require_account
+
+    require_account()
     if image_draft(text):
         raise ValueError("Image attachments are not supported by the Core model")
     if parts is None:
         validate_message(text)
         parts = message_parts(text)
+    research = {}
+    if research_revision is not None:
+        research["research_revision"] = research_revision
+    if research_sample is not None:
+        from .research_comparison import sample_reference
+
+        if research_revision is None or expected_turn_id is not None:
+            raise ValueError("invalid_run_goal")
+        research["research_sample"] = sample_reference(research_sample)
     return client.send(
         "submit_input",
         id=identity,
         target="core",
         parts=parts,
         expected_turn_id=expected_turn_id,
+        **research,
     )
 
 
@@ -391,6 +405,12 @@ class LiveTurns:
             turn = self.active[identity]
             if kind == EventKind.TURN_CANCEL_REQUESTED:
                 self._mark_stopping(identity)
+            elif kind == EventKind.PLAN_UPDATED:
+                turn["plan_goal"] = data["goal"]
+                turn["plan_steps"] = [
+                    {"text": step["title"], "state": "active" if step["status"] == "in_progress" else step["status"]}
+                    for step in data["steps"]
+                ]
             elif kind == EventKind.AGENT_UI_CHANGED and data["action"] == "checklist":
                 if (event.get("actor_ref") or {}).get("kind") == "agent":
                     turn["checklist"] = data["items"]
@@ -409,6 +429,8 @@ class LiveTurns:
                 if kind == EventKind.MESSAGE_COMPLETED and data.get("phase") == "final":
                     # The answer is on screen; only `turn.finished` is left (qya7: `Thinking · 16s`).
                     turn["answered"] = True
+            elif kind == EventKind.CHECKPOINT_WRITTEN:
+                turn.pop("live_action", None)
             elif kind == EventKind.TOOL_STARTED:
                 # A tool call after a complete message: that message was not the answer after all.
                 turn["answered"] = False
@@ -514,6 +536,8 @@ class LiveTurns:
         turn = self.active.get(self.current())
         if turn is None or turn["role"] != "core" or not turn["model"]:
             return ""
+        from .subscriptions import preview_tier
+
         tier = preview_tier(turn["service_tier"], {})
         return " ".join(filter(None, (turn["model"], turn["effort"], tier)))
 

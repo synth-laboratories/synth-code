@@ -250,7 +250,7 @@ Studio.register("graph", async function render(ui) {
     });
     hopSelect.setAttribute("aria-label", "Hop depth");
     focusControls.push(
-      h("span", {class: "pill"}, focusTitle.slice(0, 32)),
+      h("span", {class: "pill"}, NotebookMath.line(focusTitle).slice(0, 32)),
       hopSelect,
       button("Clear", async () => {
         state.focusNodeId = null;
@@ -310,7 +310,7 @@ Studio.register("graph", async function render(ui) {
         row(
           h("div", {class: "stack grow"},
             h("span", {class: "muted small"}, m.page_title || m.page_id),
-            h("span", {class: "small"}, m.snippet || m.matched_text)),
+            h("span", {class: "small"}, NotebookMath.brief(h, m.snippet || m.matched_text))),
           button("Open", () => navigate(m.page_id, m.block_id), "quiet"),
           button("Link", async () => {
             await call("graph/link_mention", {
@@ -518,7 +518,7 @@ Studio.register("graph", async function render(ui) {
         ctx.fill();
       }
       if (isHover || isFocused || isNeighbor || matchesQuery) {
-        const label = n.title.length > 26 ? n.title.slice(0, 25) + "…" : n.title;
+        const title = NotebookMath.line(n.title), label = title.length > 26 ? title.slice(0, 25) + "…" : title;
         wanted.push({id: n.id, text: label, x: p.x, y: p.y, r, alpha, always: isHover || isFocused, rank: isHover ? 1e6 : isFocused ? 1e5 : n.degree || 0});
       }
     }

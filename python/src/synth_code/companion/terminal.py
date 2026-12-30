@@ -13,6 +13,8 @@ from typing import Final
 from ..client import bound_workspace
 from ..commands import FillDraft, Overlay, StatusRow
 from ..labels import capital, code_label, refusal_words
+from ..transcript_markdown import one_line_formulas
+from ..transcript_wrap import wrap_line
 from . import (
     SOURCE_CONTEXT,
     cards,
@@ -21,6 +23,7 @@ from . import (
     evidence,
     excerpt,
     index_setup,
+    index_text,
     memory,
     owner,
     panels,
@@ -84,6 +87,29 @@ def _keys(data):
     return "\n".join(cards.safe(line) for line in lines)
 
 
+def _excerpt(row):
+    """The matching text. The search cuts it at a fixed length, so drop a leading half word."""
+    ref, text = row["ref"], row["excerpt"]
+    whole = text.startswith(f"{ref['producer']} {ref['item']}")
+    return text if whole else "… " + text.partition(" ")[2]
+
+
+def _last_query(session):
+    return session.snapshot()[1].get("search_by_role", {}).get("owner", {}).get("query", "")
+
+
+def _explained(session, action, raw):
+    """Navigate, and turn a Local Index refusal into words the owner can act on."""
+    try:
+        return _navigate(session, action, raw)
+    except ValueError as error:
+        opening = action != "search"
+        text = index_text.refused(getattr(error, "code", str(error)), query=_last_query(session) if opening else raw, opening=opening)
+        if text is None:
+            raise
+        return Overlay(text)
+
+
 def _results(session, width, height):
     latest = evidence.return_to_results(session)
     selected = latest["selected"]
@@ -94,13 +120,18 @@ def _results(session, width, height):
     for row in hits[:max(1, height - 8)]:
         ref = row["ref"]
         marker = "A" if ref == selected else "B" if ref == other else " "
-        lines.append(f"{marker} {key(ref)[:12]} · {row['excerpt']}")
-    lines.extend([cards.record_label(content["record"]), selected.get("citation") or selected["revision"]])
+        lines.append(f"{marker} {key(ref)[:12]} · {_excerpt(row)}")
+    lines.append(cards.record_label(content["record"]))
     if other:
         content["peer"] = evidence.open_ref(session.local, other)
     content["findings"] = memory.links(session.local, selected)
-    lines.extend(cards.record_lines(content)[1:])
-    return "\n".join(cards.fitted(line, width - 1)[0] for line in lines[:height])
+    shown = [cards.fitted(line, width - 1)[0] for line in lines]
+    # The reference and the record are the evidence, so wrap them. A cut sentence can hide the result.
+    for line in (selected.get("citation") or selected["revision"], *cards.record_lines(content)[1:]):
+        shown.extend(wrap_line(line, width - 1) or [""])
+    if len(shown) > height:
+        shown[height - 1:] = [f"… {len(shown) - height + 1} more rows"]
+    return "\n".join(shown)
 
 
 def _navigate(session, action, raw):
@@ -110,7 +141,7 @@ def _navigate(session, action, raw):
         head, _ = session.snapshot()
         hits = catalog.index(session.local).search(query, limit=limit)
         if not hits:
-            return Overlay(f"Local Index · {cards.safe(query)} · No results")
+            return Overlay(f"Local Index · {cards.safe(query)} · No match\nNo record in the approved file has all of these words. Try fewer or other words.")
         evidence.show(session, hits[0]["ref"], query=query, limit=limit, expected=head.epoch)
     elif action == "hit":
         tokens = raw.split()
@@ -121,7 +152,7 @@ def _navigate(session, action, raw):
         for token in tokens:
             matches = [row["ref"] for row in prior["hits"] if len(token) >= 12 and key(row["ref"]).startswith(token)]
             if len(matches) != 1:
-                raise ValueError("result_changed")
+                raise ValueError("hit_not_in_result")
             refs.append(matches[0])
         evidence.show(session, refs[0], query=prior["query"], peer=refs[1] if len(refs) == 2 else None,
                       expected=prior["epoch"], limit=prior["limit"])
@@ -155,8 +186,9 @@ def _summary(view):
             lines.append(label + " · " + ", ".join(tasks))
     for q in view["questions"]:
         if q["status"] in {"waiting", "deferred"}:
-            lines.extend([f"{q['id'][:12]} · {q['caller']} · {code_label(q['status'])} · {q['prompt']}", q["consequence"],
-                          " · ".join(f"{i} {v}" for i, v in enumerate(q["choices"], 1))])
+            lines.extend([f"{q['id'][:12]} · {q['caller']} · {code_label(q['status'])} · {one_line_formulas(q['prompt'])}",
+                          one_line_formulas(q["consequence"]),
+                          " · ".join(f"{i} {one_line_formulas(v)}" for i, v in enumerate(q["choices"], 1))])
     return "\n".join(cards.safe(line) for line in lines)
 
 
@@ -203,7 +235,8 @@ class Monitor:
                     shown += ["", cards.fitted(excerpt.keys_line(self._acts), width - 1)[0]]
                 self.text = "\n".join(shown)
         except (ValueError, KeyError, OSError, EOFError, RuntimeError) as error:
-            self.text = self._unavailable(error)
+            said = index_text.refused(getattr(error, "code", str(error)), query=_last_query(self.session), opening=True) if self.results else None
+            self.text = said or self._unavailable(error)
         return self.text
 
     def _unavailable(self, error: Exception) -> str:
@@ -342,7 +375,7 @@ def dispatch(command, client):
         monitor = Monitor(session, raw or None)
         return Live(monitor.render(80, 20), monitor)
     elif action in {"search", "hit", "results"}:
-        return _navigate(session, action, raw.strip())
+        return _explained(session, action, raw.strip())
     elif action == "answer" and not raw.startswith("{"):
         prefix, _, number = raw.partition(" ")
         matches = [q for q in questions.manage(session)["questions"] if q["id"].startswith(prefix)]

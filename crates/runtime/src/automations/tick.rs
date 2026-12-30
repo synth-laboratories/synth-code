@@ -352,12 +352,20 @@ pub(crate) fn act(
             if let Some(code) = crate::wakes::schedule::refusal(tx, &item.run, role, &wake_key)? {
                 return store::set_outcome(tx, item, &key, Outcome::Blocked, Some(code.name()));
             }
+            // While nobody is signed in only the latest due time waits, so the sign-in starts one turn and not all of them.
+            if crate::accounts::waits(tx, &item.run, role, crate::accounts::StartedBy::Automation)? {
+                crate::input_queue::supersede_queued_wakes(tx, &item.run, role, &wake_key)?;
+            }
             let detail = json!({
                 "automation": item.id, "label": item.label, "note": note, "cause": cause,
                 "observation": fire.map(|fire| &fire.snapshot),
             });
-            pass.fired.push(crate::wakes::fire_automation(tx, &item.run, role, &wake_key, seq, observed_ms, detail)?);
-            store::set_outcome(tx, item, &key, Outcome::Queued, None)
+            if let Some(fired) = crate::wakes::fire_automation(tx, &item.run, role, &wake_key, seq, observed_ms, detail)? {
+                pass.fired.push(fired);
+                store::set_outcome(tx, item, &key, Outcome::Queued, None)
+            } else {
+                store::set_outcome(tx, item, &key, Outcome::Blocked, Some("reaction_depth_exceeded"))
+            }
         }
         Action::RunCommand { job } => {
             let attempt = jobs::next_attempt(tx, item, ACTION_STEP)?;

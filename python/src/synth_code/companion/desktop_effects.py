@@ -17,7 +17,7 @@ from ..effect_words import ACTION_WORDS, EffectAction, effect_action
 
 _TRACK_LIMIT = 256
 # A runtime file name for a proposal that is not a file. An action only a newer runtime knows has one too.
-_SYNTHETIC = re.compile(r"[a-z]+(?:-[a-z]+)*-[0-9a-f]{16,64}\.json")
+_SYNTHETIC = re.compile(r"[a-z]+(?:-[a-z]+)*-[0-9a-f]{16,64}(?:-\d+)?\.json")
 
 
 class Access(Enum):
@@ -57,6 +57,11 @@ _ACCESS: Mapping[EffectAction, Access] = {
     EffectAction.WORKSPACE_EVALUATE: Access.RUN,
     EffectAction.WORKSPACE_COMPARE: Access.RUN,
     EffectAction.HILLCLIMB_LAUNCH: Access.SPEND,
+    EffectAction.SWARM_LAUNCH: Access.SPEND,
+    EffectAction.EXPAND_CAPACITY: Access.RUN,
+    EffectAction.BOX_AGENT_LAUNCH: Access.SPEND,
+    EffectAction.SECURITY_CHANGE: Access.WRITE,
+    EffectAction.OUTSIDE_WRITE: Access.WRITE,
     EffectAction.MCP_CALL: Access.WRITE,
     EffectAction.MEMORY_ADOPT: Access.WRITE,
 }

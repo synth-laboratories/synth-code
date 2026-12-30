@@ -97,7 +97,7 @@ fn search_dirs(workspace: &Path) -> Vec<&Path> {
 }
 
 /// `path` as `~/...` when it is under `$HOME`, else as given.
-fn owner_path(path: &Path) -> String {
+pub(crate) fn owner_path(path: &Path) -> String {
     match home().as_deref().and_then(|home| path.strip_prefix(home).ok()) {
         Some(rel) => format!("~/{}", rel.display()),
         None => path.display().to_string(),

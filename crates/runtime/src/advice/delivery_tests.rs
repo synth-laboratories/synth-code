@@ -28,6 +28,8 @@ fn in_child(test: &str) -> Result<bool> {
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", test])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
+        // Other tests move this process into folders that they remove afterwards.
+        .current_dir(std::env::temp_dir())
         .status()?;
     ensure!(status.success(), "{test} failed in its child");
     Ok(true)
@@ -617,6 +619,26 @@ fn blocked_row_keeps_its_input_and_resume_delivers_once() -> Result<()> {
     ensure!(claim(&mut db)? == Some(format!("wake-{grade}")));
     ensure!(claim(&mut db)?.is_none());
     ensure!(advice_turns(&db)? == 1);
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// A review whose account is signed out is not blocked: the sign-in starts it, once, without a resume.
+#[test]
+fn a_review_waits_for_its_account_and_the_sign_in_delivers_it_once() -> Result<()> {
+    if in_child("advice::delivery_tests::a_review_waits_for_its_account_and_the_sign_in_delivers_it_once")? {
+        return Ok(());
+    }
+    use crate::accounts::{Gate, Standing, settle};
+    let dir = dir("signed-out")?;
+    let mut db = started(&dir)?;
+    let grade = fired_grade(&mut db)?;
+    ensure!(settle(&mut db, &Standing::without(true, &["inkling-2-mini"]))? == Gate::Held { claim: true });
+    ensure!(claim(&mut db)?.is_none(), "a review started without its account");
+    ensure!(count(&db, "SELECT count(*) FROM events WHERE run=? AND kind='wake.blocked'")? == 0);
+    ensure!(settle(&mut db, &Standing::everywhere())? == Gate::Open);
+    ensure!(claim(&mut db)? == Some(format!("wake-{grade}")));
+    ensure!(claim(&mut db)?.is_none());
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }

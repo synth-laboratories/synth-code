@@ -3,9 +3,10 @@ Studio.register('evidence', async function render(ui) {
   const {author,loadAuthor,menu,part} = NotebookParts;
   if(!project){root.append(status('No project'));return;}
   const words={current:'Current',stale:'Stale',unpinned:'Unpinned',withdrawn:'Withdrawn',historical:'Historical',
-    informal:'Informal',experiment:'Experiment',formal:'Formal',supporting:'Supporting',contrary:'Contrary',failed:'Failed'};
-  const RELATIONS=['supporting','contrary','failed'];
-  const relationTone={supporting:'good',contrary:'bad',failed:'warn'};
+    informal:'Informal',experiment:'Experiment',formal:'Formal',supporting:'Supporting',contrary:'Contrary',failed:'Failed',
+    inconclusive:'Inconclusive',neutral:'Neutral',needs_review:'Needs review'};
+  const RELATIONS=['supporting','contrary','inconclusive','neutral','failed'];
+  const relationTone={supporting:'good',contrary:'bad',failed:'warn',inconclusive:'warn',neutral:'',needs_review:'warn'};
   const word=text=>words[text] || String(text || '').replaceAll('_',' ');
   const digest=/^(sha256:)?[0-9a-f]{64}$/;
   const badge=pin=>status(word(pin.status),pin.status==='current'?'good':['stale','unpinned'].includes(pin.status)?'warn':'');
@@ -35,7 +36,8 @@ Studio.register('evidence', async function render(ui) {
   if(state.reveal==='verify'){delete state.reveal;state.verifying=true;state.enter='verify';}
   if(state.packageAudit||state.packageAuditError)state.verifying=true;
   const verify=async()=>{state.verifying=true;state.enter='verify';await refresh();};
-  root.append(h('div',{class:'row page-head'},pins.length?h('strong',{class:'grow'},heads.size+(heads.size===1?' pin':' pins')):status('No pinned evidence'),
+  root.append(h('div',{class:'row page-head pin-actions'},pins.length?h('strong',{class:'grow'},heads.size+(heads.size===1?' pin':' pins')):status('No pinned evidence'),
+    globalThis.NotebookQuestions?.browse(ui),
     canPin&&!state.pinning?button('Pin claim',async()=>{state.pinning=true;state.enter='pin';await refresh();},pins.length?'quiet':'primary'):null,
     menu(ui,'Evidence actions',[{label:'Verify package',run:verify},{label:'Refresh',run:refresh}])));
   const selected=(project.pages||[]).flatMap(page=>page.blocks).find(block=>block.id===selection?.blockID);
@@ -55,8 +57,20 @@ Studio.register('evidence', async function render(ui) {
   if(state.verifying)packageAudit();
   if(state.pinning&&canPin)pinForm();
 
+  const counts=new Map();
+  for(const pin of heads.values())counts.set(pin.relation,(counts.get(pin.relation)||0)+1);
+  if(chosen&&state.relationFilter&&heads.get(chosen.evidence_id).relation!==state.relationFilter)
+    delete state.relationFilter;
+  if(!counts.has(state.relationFilter))delete state.relationFilter;
+  if(counts.size>1)root.append(field('Evidence relation',select([
+    ['','All ('+heads.size+')'],
+    ...[...RELATIONS,'needs_review'].filter(id=>counts.has(id)).map(id=>[id,word(id)+' ('+counts.get(id)+')'])
+  ],state.relationFilter||'',async value=>{
+    state.relationFilter=value;state.revision=null;state.target_id=null;await refresh();
+  })));
   const groups=new Map();
   for(const pin of [...heads.values()].reverse()){
+    if(state.relationFilter&&pin.relation!==state.relationFilter)continue;
     const key=JSON.stringify([pin.block_id,pin.claim]);
     groups.set(key,[...(groups.get(key)||[]),pin]);
   }
@@ -80,9 +94,21 @@ Studio.register('evidence', async function render(ui) {
     const history=pins.filter(item=>item.evidence_id===pin.evidence_id).reverse();
     const latest=heads.get(pin.evidence_id);
     const mutable=latest?.revision===pin.revision&&!pin.withdrawn;
+    const conflict=pin.relation==='needs_review';
+    const addToChat=async()=>{
+      const context={kind:"evidence",target_id:pin.source_path,revision:project.revision,
+        filters:{pin_revision:pin.revision,source_digest:pin.source_digest,status:pin.status}};
+      const handoff=await call('agent/handoff_context',{context,intent:"answer"});
+      if(!ui.active()||state.revision!==pin.revision)return;
+      const item=handoff.selection;
+      if(item?.kind!=="evidence"||item.target_id!==pin.source_path||item.filters?.pin_revision!==pin.revision
+          ||handoff.sha256!==pin.source_digest||item.filters.status!==pin.status||handoff.share!=null)
+        throw Error("Evidence changed");
+      await ui.sendToCodingAgent(handoff);
+    };
     const revise=async()=>{
       state.form={source_path:pin.source_path,locator:pin.locator,method:pin.method,
-        outcome:pin.outcome,kind:pin.kind,relation:pin.relation,
+        outcome:pin.outcome,kind:pin.kind,relation:conflict?'':pin.relation,
         inputs:pin.inputs.map(item=>item[0]).join('\n'),run_id:pin.run_id,trial_id:pin.trial_id,
         empirical_grade:pin.empirical_grade,evidence_id:pin.evidence_id,expected_revision:pin.revision};
       state.author=pin.author;state.formBlock=selection.blockID;state.formRevision=selection.revision;
@@ -91,13 +117,18 @@ Studio.register('evidence', async function render(ui) {
     const compared=state.comparison?await call('evidence/compare',{revision:pin.revision}):null;
     return h('div',{class:'stack pinned'},
       latest?.revision===pin.revision?null:status('Earlier version · '+when(pin),'warn'),
-      pin.outcome&&!pin.outcome.startsWith('{')?h('p',{},pin.outcome):null,
+      conflict?status('Decision and evidence relation disagree','warn'):null,
+      pin.comparison_decision?status('Decision · '+word(pin.decision)):null,
+      h('div',{class:'small'},[inspected.block.page_title,pin.method].filter(Boolean).join(' · ')),
+      pin.outcome&&!/^[\s]*[{\[]/.test(pin.outcome)?h('p',{},pin.outcome):null,
       inspected.block.historical_block_unavailable?status('Historical claim retained'):null,
-      row(button(state.comparison?'Hide current':'Compare with current',async()=>{state.comparison=!state.comparison;await refresh();},'quiet'),
+      pin.status!=='withdrawn'?globalThis.NotebookQuestions?.keep(ui,()=>({kind:'pin',evidence_revision:pin.revision})):null,
+      row(ui.sendToCodingAgent&&pin.status!=='withdrawn'?button('Add to chat',addToChat,'quiet'):null,
+        button(state.comparison?'Hide current':'Compare with current',async()=>{state.comparison=!state.comparison;await refresh();},'quiet'),
         menu(ui,'Pin actions',[
           {label:state.history?'Hide history':'History',run:async()=>{state.history=!state.history;await refresh();}},
           mutable&&selection?.blockID===pin.block_id?{label:'Revise pin',run:revise}:null,
-          mutable?{label:'Record review',run:async()=>{state.reveal='review';await refresh();}}:null,
+          mutable&&!conflict?{label:'Record review',run:async()=>{state.reveal='review';await refresh();}}:null,
           mutable?{label:'Withdraw',tone:'danger',run:async()=>{state.withdraw=pin.revision;await refresh();}}:null])),
       mutable&&state.withdraw===pin.revision?row(button('Confirm withdrawal',async()=>{
         const result=await call('evidence/withdraw',{revision:pin.revision});
@@ -109,11 +140,11 @@ Studio.register('evidence', async function render(ui) {
       view(pin.source_path,inspected.source),
       compared?card('Current comparison',view('Current source',compared.current.source,'Too large to show'),
         h('div',{class:'code'},compared.current.block.text||'Block unavailable')):null,
-      mutable?part(ui,'review','Independent review','',
+      mutable&&!conflict?part(ui,'review','Independent review','',
         field('Review',input(state.review||'','',next=>{state.review=next;},true)),
-        field('Decision',input(state.decision||'','',next=>{state.decision=next;},true)),
+        pin.comparison_decision?null:field('Decision',input(state.decision||'','',next=>{state.decision=next;},true)),
         button('Record review',async()=>{
-          const result=await call('evidence/review',{revision:pin.revision,review:state.review||'',decision:state.decision||''});
+          const result=await call('evidence/review',{revision:pin.revision,review:state.review||'',decision:pin.comparison_decision?'':state.decision||''});
           state.revision=result.pin.revision;state.review='';state.decision='';state.parts.review=false;await changed();
         },'primary')):null,
       pin.claim_start!=null?detail('Original passage',{start:pin.claim_start,
@@ -146,7 +177,7 @@ Studio.register('evidence', async function render(ui) {
       review.replaceChildren();
       if(!current)return;
       review.append(card('Review pin',status(word(current.candidate.relation)),
-        h('div',{class:'code'},current.claim),view('Source snapshot',current.source),
+        NotebookMath.prose(h,current.claim),view('Source snapshot',current.source),
         detail('Input digests',current.input_digests),
         row(button('Pin revision',async()=>{
           const result=await call('evidence/pin',{preview:{candidate:current.candidate,preview_digest:current.preview_digest}});
@@ -164,8 +195,10 @@ Studio.register('evidence', async function render(ui) {
       showPreview(checked);
     },'primary');
     action('pin',state.form.evidence_id?'Revise pin':'Pin claim',row(preview,button('Cancel',close,'quiet')),
-      h('p',{class:'claim-text'},context?.excerpt || selection.text || ''),
-      field('Relation',pick('relation',RELATIONS.map(id=>[id,word(id)]))),
+      h('p',{class:'claim-text'},NotebookMath.inline(h,context?.excerpt || selection.text || '')),
+      field('Relation',pick('relation',[
+        ...(!value('relation')?[['','Needs review']]:[]),...RELATIONS.map(id=>[id,word(id)])
+      ])),
       field('Source',pick('source_path',[['','No source selected'],...project.files])),
       field('Locator',edit('locator')),
       field('Method',edit('method')),field('Outcome',edit('outcome',true)),

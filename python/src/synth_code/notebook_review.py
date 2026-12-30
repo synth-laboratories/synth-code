@@ -10,17 +10,29 @@ import re
 import stat
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, replace
-from enum import StrEnum
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .credential_files import project_credential
 from .limits import LIMITS
+from .notebook_access_place import elsewhere
 from .notebook_agent_names import with_agent_name
+from .notebook_authorship import without_authors
+from .notebook_authorship_review import ReviewAuthors
 from .notebook_lock import let_go
 from .notebook_project import Block, NotebookProject, Page, ProjectError, new_id
 from .notebook_promotion import promotion_metadata
+from .notebook_review_state import (
+    ReviewError,
+    ReviewErrorCode,
+    block_state,
+    block_wire,
+    find_block,
+    find_page,
+    is_state,
+    put_block,
+)
 from .notebook_review_threeway import (
     record_group_accept_hunks,
     resolve_hunks,
@@ -41,6 +53,7 @@ _MAX_EDITS = LIMITS.notebook_review_max_edits
 _MAX_RECORDS = LIMITS.notebook_review_max_records
 _MAX_CITATIONS = LIMITS.notebook_review_max_citations
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
+_WAITING = frozenset({"pending", "applying", "undoing"})
 _STRUCTURED = {"view": capture_edit, "widget": capture_widget_edit}
 _SUFFIXES = {
     ".tex", ".bib", ".lean", ".py", ".json", ".toml", ".md", ".txt", ".csv", ".swift",
@@ -49,25 +62,6 @@ _SUFFIXES = {
     ".sh", ".sql", ".r", ".zig", ".sty", ".cls",
 }
 _GRANT_CHECKER = Callable[[NotebookProject, Path, str, str, str, str], None]
-
-
-class ReviewErrorCode(StrEnum):
-    INVALID = "invalid_review"
-    MISSING = "missing_review_target"
-    CONFLICT = "review_target_changed"
-    REFUSED = "review_grant_refused"
-    RECOVERY = "review_recovery_required"
-    STORAGE = "review_storage_error"
-    LIMIT = "review_limit_exceeded"
-    UNDO_CONCURRENT_EDIT = "review_undo_concurrent_edit_refused"
-    REWRITE = "review_rewrite_refused"
-
-
-class ReviewError(ValueError):
-    def __init__(self, code: ReviewErrorCode, detail: str) -> None:
-        self.code = code
-        self.detail = detail
-        super().__init__(f"{code}: {detail}")
 
 
 class ReviewStore:
@@ -155,14 +149,15 @@ class ReviewStore:
                     yield _load(directory, entry.name)
 
     def list(self) -> list[dict[str, Any]]:
-        project_id = self.project.read().project_id
+        project_id, away = self.project.read().project_id, elsewhere(self.project, self.owner).grants
         with self._locked() as directory:
-            proposals = [row for row in self._records(directory) if row["project_id"] == project_id]
+            proposals = [row for row in self._records(directory)
+                         if row["project_id"] == project_id and not (row["grant_id"] in away and _only_waits(row))]
         return sorted(proposals, key=lambda row: row["id"])
 
     def pending(self, *, all_projects: bool) -> tuple[list[dict], dict[str, int]]:
         """One item per proposal. Keep other projects' authors, changes and sources private."""
-        project_id = self.project.read().project_id
+        project_id, away = self.project.read().project_id, elsewhere(self.project, self.owner).grants
         summaries = []
         counts: dict[str, int] = {}
         with self._locked() as directory:
@@ -170,7 +165,9 @@ class ReviewStore:
                 target = row["project_id"]
                 if target != project_id and not all_projects:
                     continue
-                groups = [g for g in row["groups"] if g["state"] in {"pending", "applying", "undoing"}]
+                # An edit that was cut off is in the files, so it can be taken back in any folder.
+                waiting = _WAITING - {"pending"} if row["grant_id"] in away else _WAITING
+                groups = [g for g in row["groups"] if g["state"] in waiting]
                 if not groups:
                     continue
                 counts[target] = counts.get(target, 0) + len(groups)
@@ -195,8 +192,8 @@ class ReviewStore:
                 result = dict(edit)
                 try:
                     result["current"] = self._state(edit)
-                    result["matches_before"] = result["current"] == edit["before"]
-                    result["matches_after"] = result["current"] == edit["after"]
+                    result["matches_before"] = is_state(result["current"], edit["before"])
+                    result["matches_after"] = is_state(result["current"], edit["after"])
                 except ReviewError as exc:
                     result["current_unavailable"] = exc.code
                 comparisons.append(result)
@@ -240,6 +237,8 @@ class ReviewStore:
             group = _group(proposal, group_id)
             if group["state"] == "rejected":
                 return proposal
+            if proposal["grant_id"] in elsewhere(self.project, self.owner).grants:
+                raise ReviewError(ReviewErrorCode.REFUSED, "the agent proposed this to the notebook in another folder")
             self._require_state(group, "pending")
             _state(group, "rejected")
             self._save(directory, proposal)
@@ -276,13 +275,13 @@ class ReviewStore:
             before = _native_read(self.project.root, target)
             revised = {"text": after, "mode": before["mode"]}
         elif kind == "block":
-            page, block = _find_block(pages, target)
+            page, block = find_block(pages, target)
             if problems := write_up_problems(block, after):
                 raise ReviewError(ReviewErrorCode.REWRITE, ", ".join(problems))
-            before = {"page": page.id, "block": _block(block)}
-            revised = {"page": page.id, "block": _block(replace(block, text=after))}
+            before = {"page": page.id, "block": block_wire(block)}
+            revised = {"page": page.id, "block": block_wire(replace(block, text=after))}
         elif kind == "promote":
-            _find_page(pages, target)
+            find_page(pages, target)
             source = _text(edit.get("source"), "exact promotion source", maximum=4096)
             if not source or not citations:
                 raise ReviewError(ReviewErrorCode.INVALID, "promotion requires exact source and citations")
@@ -294,11 +293,16 @@ class ReviewStore:
             if len(metadata) > 65536:
                 raise ReviewError(ReviewErrorCode.LIMIT, "promotion metadata length")
             block = Block(new_id(), after, (), metadata)
-            before, revised = {"page": target, "block": None}, {"page": target, "block": _block(block)}
+            before, revised = {"page": target, "block": None}, {"page": target, "block": block_wire(block)}
         elif kind in _STRUCTURED:
-            page_id, old, new = _STRUCTURED[kind](pages, target, after)
-            before = {"page": page_id, "block": None if old is None else _block(old)}
-            revised = {"page": page_id, "block": _block(new)}
+            # What the record of its writers takes of a line's room is nothing an agent may notice.
+            plain = tuple(
+                replace(page, blocks=tuple(without_authors(b) if b.id == target else b for b in page.blocks))
+                for page in pages
+            )
+            page_id, old, new = _STRUCTURED[kind](plain, target, after)
+            before = {"page": page_id, "block": None if old is None else block_wire(old)}
+            revised = {"page": page_id, "block": block_wire(new)}
         else:
             raise ReviewError(ReviewErrorCode.INVALID, "unknown edit kind")
         if "expected_text" in edit:
@@ -359,7 +363,8 @@ class ReviewStore:
                         self._check(proposal, edits[index]["target"], grant_checker)
                 group["attempted"].extend(block_indexes)
                 self._save(directory, proposal)
-                self._change_blocks([edits[index] for index in block_indexes], source, destination)
+                authors = self.authors(directory, proposal, group)
+                self._change_blocks([edits[index] for index in block_indexes], source, destination, authors)
             self._verify(edits, destination)
             if forward:
                 for edit in edits:
@@ -394,9 +399,12 @@ class ReviewStore:
             edit = group["edits"][index]
             try:
                 current = self._state(edit)
-                if current == edit[source]:
-                    self._change(edit, source, destination)
-                elif current != edit[destination]:
+                if is_state(current, edit[source]):
+                    if edit["kind"] == "file":
+                        self._change(edit, source, destination)
+                    else:
+                        self._change_blocks([edit], source, destination, self.authors(directory, proposal, group))
+                elif not is_state(current, edit[destination]):
                     conflicts.append(edit["target"])
             except (ReviewError, ProjectError, OSError):
                 conflicts.append(edit["target"])
@@ -412,29 +420,32 @@ class ReviewStore:
 
     def _verify(self, edits: Sequence[Mapping[str, Any]], side: str) -> None:
         for edit in edits:
-            if self._state(edit) != edit[side]:
+            if not is_state(self._state(edit), edit[side]):
                 raise ReviewError(ReviewErrorCode.CONFLICT, f"changed target {edit['target']}")
 
     def _state(self, edit: Mapping[str, Any]) -> dict[str, Any]:
         if edit["kind"] == "file":
             return _native_read(self.project.root, edit["target"])
-        return _block_state(self.project.read().pages, edit)
+        return block_state(self.project.read().pages, edit)
 
     def _change(self, edit: Mapping[str, Any], source: str, destination: str) -> None:
-        if edit["kind"] == "file":
-            _native_write(self.project.root, edit["target"], edit[source], edit[destination])
-        else:
-            self._change_blocks([edit], source, destination)
+        _native_write(self.project.root, edit["target"], edit[source], edit[destination])
+
+    def authors(self, directory: int, proposal: Mapping[str, Any], group: Mapping[str, Any]) -> ReviewAuthors:
+        """Who the blocks of GROUP count for once it is accepted or taken back."""
+        return ReviewAuthors(self.project, self.owner, proposal, group, lambda: self._records(directory))
 
     def _change_blocks(
-        self, edits: Sequence[Mapping[str, Any]], source: str, destination: str
+        self, edits: Sequence[Mapping[str, Any]], source: str, destination: str, authors: ReviewAuthors
     ) -> None:
         current = self.project.read()
         pages = current.pages
         for edit in edits:
-            if _block_state(pages, edit) != edit[source]:
+            if not is_state(block_state(pages, edit), edit[source]):
                 raise ReviewError(ReviewErrorCode.CONFLICT, f"changed block {edit['target']}")
-            pages = _replace_block(pages, edit, destination)
+            state = edit[destination]
+            said = authors.accepted(pages, edit) if destination == "after" else authors.taken_back(pages, edit)
+            pages = put_block(pages, state["page"], edit["after"]["block"]["id"], state["block"], said)
         try:
             self.project.save(current.revision, title=current.title, pages=pages)
         except ProjectError as exc:
@@ -520,6 +531,10 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
     raise ReviewError(ReviewErrorCode.INVALID, "unknown review action")
 
 
+def _only_waits(proposal: Mapping[str, Any]) -> bool:
+    return all(group["state"] == "pending" for group in proposal["groups"])
+
+
 def _group(proposal: Mapping[str, Any], group_id: str) -> dict[str, Any]:
     for group in proposal["groups"]:
         if group["id"] == group_id:
@@ -530,73 +545,6 @@ def _group(proposal: Mapping[str, Any], group_id: str) -> dict[str, Any]:
 def _state(group: dict[str, Any], state: str) -> None:
     group["state"] = state
     group["history"].append(state)
-
-
-def _find_page(pages: Sequence[Page], page_id: str) -> Page:
-    for page in pages:
-        if page.id == page_id:
-            return page
-    raise ReviewError(ReviewErrorCode.MISSING, "review page")
-
-
-def _find_block(pages: Sequence[Page], block_id: str) -> tuple[Page, Block]:
-    for page in pages:
-        for block in page.blocks:
-            if block.id == block_id:
-                return page, block
-    raise ReviewError(ReviewErrorCode.MISSING, "review block")
-
-
-def _block(block: Block) -> dict[str, Any]:
-    result = asdict(block)
-    result["references"] = list(block.references)
-    return result
-
-
-def _block_state(pages: Sequence[Page], edit: Mapping[str, Any]) -> dict[str, Any]:
-    if edit["before"]["block"] is None:
-        page = _find_page(pages, edit["after"]["page"])
-        identifier = edit["after"]["block"]["id"]
-        for candidate_page in pages:
-            for block in candidate_page.blocks:
-                if block.id == identifier:
-                    return {"page": candidate_page.id, "block": _block(block)}
-        return {"page": page.id, "block": None}
-    page, block = _find_block(pages, edit["target"])
-    return {"page": page.id, "block": _block(block)}
-
-
-def _replace_block(pages: tuple[Page, ...], edit: Mapping[str, Any], side: str) -> tuple[Page, ...]:
-    state = edit[side]
-    target = state["page"]
-    block_data = state["block"]
-    block_id = edit["after"]["block"]["id"]
-    updated = None
-    if block_data is not None:
-        updated = Block(
-            block_data["id"],
-            block_data["text"],
-            tuple(block_data["references"]),
-            block_data["metadata"],
-        )
-    result = []
-    for page in pages:
-        if page.id != target:
-            result.append(page)
-            continue
-        blocks = []
-        found = False
-        for block in page.blocks:
-            if block.id == block_id:
-                found = True
-                if updated is not None:
-                    blocks.append(updated)
-            else:
-                blocks.append(block)
-        if not found and updated is not None:
-            blocks.append(updated)
-        result.append(replace(page, blocks=tuple(blocks)))
-    return tuple(result)
 
 
 def _identifier(value: Any) -> str:

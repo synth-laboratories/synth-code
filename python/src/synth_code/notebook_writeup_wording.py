@@ -78,8 +78,9 @@ then so also both
 into per between across during after before""".split())
 _WORD = re.compile(r"[A-Za-z][A-Za-z'’]*(?:-[A-Za-z]+)*")
 _NAME = re.compile(
-    r"`[^`]*`|\[\[[^\]]*\]\]|\{\{[^}]*\}\}|\\[A-Za-z]+|https?://\S+|\S+@\S+|[\w.-]+/[\w./-]+|\$[^$]*\$"
-    r"|\b\w*[a-z0-9_]+[A-Z_]\w*\b|\b[A-Z]{2,}\w*\b"
+    r"`[^`]*+`|\[\[[^\]]*+\]\]|\{\{[^}]*+\}\}|\\[A-Za-z]++|https?://\S++"
+    r"|(?<!\S)[^\s@]++@\S++|(?<![\w.-])[\w.-]++/[\w./-]++|\$[^$]*+\$"
+    r"|\b[^\Wa-z0-9_]*+[a-z0-9_][^\WA-Z_]*+[A-Z_]\w*+\b|\b[A-Z]{2,}\w*+\b"
 )
 _CAPITAL = re.compile(r"(?<=[\w,;:)] )[A-Z][\w-]*")
 

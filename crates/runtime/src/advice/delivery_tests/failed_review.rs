@@ -81,7 +81,7 @@ fn core_learns_once_that_a_review_of_a_grade_failed_and_is_not_woken_for_it() ->
 
     // The whole row: whose review, that it was not given, and the words the person read. No number.
     let first = told(&ask_core(&mut db, "core-1")?)?;
-    ensure!(first == Some(json!({"exchanges":[not_given("The model service lost the answer")]})), "{first:?}");
+    ensure!(first == Some(json!({"exchanges":[not_given("Answer lost")]})), "{first:?}");
     // That turn failed, so nobody can say that Core has read it.
     fail(&mut db, "core-1", FaultCode::AnswerLost)?;
     ensure!(told(&ask_core(&mut db, "core-2")?)? == first, "a turn that failed does not count");

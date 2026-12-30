@@ -7,11 +7,12 @@ import hashlib
 import os
 import stat
 import time
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Sequence
+from typing import TYPE_CHECKING
 
 from .client import Client
 from .visuals_registry import (
@@ -21,8 +22,8 @@ from .visuals_registry import (
     RegistryErrorCode,
     VisualEntry,
     VisualKind,
-    VisualStatus,
     VisualsRegistry,
+    VisualStatus,
     validate_panel_id,
     verify_uds_socket_security,
 )
@@ -77,6 +78,7 @@ def existing_studio_socket(client: Client, workspace: Path, panel_id: str) -> Pa
 def studio_socket_lease(path: Path) -> Iterator[None]:
     # The Glyph control server unlinks stale sockets at startup. Hold the
     # lease for the pane lifetime so another launcher cannot unlink a live one.
+    _verify_directory(path.parent, private=True)
     locks = path.parent / ".locks"
     locks.mkdir(mode=0o700, exist_ok=True)
     _verify_directory(locks, private=True)
@@ -113,6 +115,8 @@ class GlyphPanelMounts:
             path = Path(value)
             if not path.is_absolute() or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
                 raise ValueError("Glyph panel socket must be an absolute path without control characters.")
+            if path.parent.is_symlink() and path.parent != Path("/tmp"):
+                raise ValueError("Glyph panel socket parent must not be a symlink.")
             path = path.parent.resolve() / path.name
             if len(os.fsencode(path)) > MAX_UDS_PATH_BYTES:
                 raise ValueError(f"Glyph panel socket path exceeds {MAX_UDS_PATH_BYTES} bytes.")

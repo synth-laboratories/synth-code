@@ -1,9 +1,47 @@
 use super::*;
 use anyhow::Context;
 
-use std::{os::unix::fs::PermissionsExt, path::Path};
+use std::path::Path;
+
+#[test]
+fn local_admission_timeout_is_retryable_and_was_never_sent() {
+    let error = StepTransportError::CredentialBusy(crate::credential_gate::CredentialWaitExpired {
+        waited: Duration::from_secs(60), attempts: 1,
+    });
+    let fault = error.engine_fault("on-device", Stage::Adapter, FaultIds::default());
+    assert_eq!(fault.detail.code, FaultCode::QueueDeadlineExceeded);
+    assert!(matches!(fault.detail.stage, Stage::Admission));
+    assert_eq!(fault.label, "Local model busy · waited 60 s");
+    assert!(fault.detail.retryable && !fault.in_doubt && fault.detail.upstream_status.is_none());
+    assert!(!fault.detail.cause.contains("rate_limit_exceeded"));
+}
+
+#[test]
+fn a_busy_local_inference_lock_never_names_a_hosted_queue() {
+    let refusal = StepTransportError::Fault {
+        fault: ProviderFault {
+            code: FaultCode::QueueDeadlineExceeded,
+            stage: Stage::Admission,
+            retryable: false,
+            upstream_status: None,
+            shoal_response_id: None,
+            cause: "on_device_busy".to_owned(),
+            said: None,
+        },
+        partial: None,
+        output_observed: false,
+    };
+    let busy = refusal.engine_fault("on-device", Stage::Adapter, FaultIds::default());
+    assert_eq!(busy.label, "Local model busy · wait expired");
+    assert!(busy.detail.retryable && !busy.in_doubt);
+    let remote = refusal.engine_fault("inkling-2-mini", Stage::Adapter, FaultIds::default());
+    assert_eq!(remote.label, FaultCode::QueueDeadlineExceeded.label());
+}
 
 const KEY: &str = "loop-run/turn-1/step-0";
+/// How long a program may take to come up. macOS looks at each new program before its first run, which takes
+/// a second or more on a busy computer. What a test measures about the transport has limits of its own.
+const STARTED: Duration = Duration::from_secs(30);
 
 /// A temp state directory with `pgids/` custody and `adapters/` logs, plus a
 /// fake adapter: a shell script ignoring `-I -m synth_code.provider`.
@@ -27,8 +65,7 @@ impl Fixture {
         std::fs::create_dir_all(state.join("pgids"))?;
         std::fs::create_dir_all(state.join("adapters"))?;
         let script = state.join("adapter.sh");
-        std::fs::write(&script, format!("#!/bin/sh\nread -r request\n{body}\n"))?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        crate::test_program::write_program(&script, &format!("#!/bin/sh\nread -r request\n{body}\n"))?;
         Ok(Self { state })
     }
 
@@ -79,7 +116,7 @@ fn describe(event: StepEvent) -> String {
         StepEvent::Retrying { fault, progress } => {
             format!("retrying:{:?}/{:?}:{}", progress.attempt, progress.limit, fault.cause)
         }
-        StepEvent::StepStarted => "step".to_owned(),
+        StepEvent::StepStarted { .. } => "step".to_owned(),
     }
 }
 
@@ -195,10 +232,13 @@ async fn step_transport_fault_carries_partial_receipt() -> Result<()> {
 async fn step_transport_cancel_kills_process_group() -> Result<()> {
     let fixture = Fixture::new("cancel", "")?;
     let marker = fixture.marker();
+    // The descendant is there before the first output, and acts only after the time that a stop gives for a reply.
+    let acts = STOP_REPLY_TIMEOUT + Duration::from_secs(2);
     let script = format!(
-        "{}\n(sleep 2; touch '{}') &\nsleep 30",
+        "(sleep {}; touch '{}') &\n{}\nsleep 30",
+        acts.as_secs(),
+        marker.display(),
         echo(&delta(0, "started")),
-        marker.display()
     );
     std::fs::write(
         fixture.state.join("adapter.sh"),
@@ -206,9 +246,12 @@ async fn step_transport_cancel_kills_process_group() -> Result<()> {
     )?;
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let mut started = Some(started_tx);
-    let mut transport = fixture.transport(move |_: StepEvent| {
-        if let Some(started) = started.take() {
-            let _ = started.send(());
+    // Only output says that the adapter has the request: the notice "Sending provider request" comes before it is written.
+    let mut transport = fixture.transport(move |event: StepEvent| {
+        if matches!(event, StepEvent::MessageDelta { .. }) {
+            if let Some(started) = started.take() {
+                let _ = started.send(());
+            }
         }
         Ok(())
     });
@@ -222,7 +265,7 @@ async fn step_transport_cancel_kills_process_group() -> Result<()> {
     canceller.await?;
     anyhow::ensure!(matches!(typed(&error), Some(StepTransportError::ShoalCancellationUnknown { response_id: None })), "{error:#}");
     anyhow::ensure!(begun.elapsed() < Duration::from_secs(10));
-    time::sleep(Duration::from_secs(3)).await;
+    time::sleep(acts).await;
     anyhow::ensure!(!Path::new(&marker).exists(), "adapter descendant survived cancellation");
     Ok(())
 }
@@ -268,6 +311,50 @@ async fn cancellation_waits_for_shoal_confirmation_after_acceptance() -> Result<
     Ok(())
 }
 
+/// Stop on the ChatGPT route while an answer is being written: the adapter hands over the text that had come.
+#[tokio::test]
+async fn stop_keeps_the_text_that_had_come_on_the_chatgpt_route() -> Result<()> {
+    let partial = r#"{"version":2,"kind":"fault","fault":{"code":"cancel_requested","stage":"provider","retryable":false,"upstream_status":null,"cause":"operator requested cancellation"},"partial_receipt":{"version":2,"kind":"step.receipt","provider":"chatgpt-subscription","turn":"resp_1","step":0,"messages":[{"message_id":"m0","index":0,"phase":"final","text":"Half of the ans","stream_final":false}],"function_calls":[],"usage":null,"history_verified":false}}"#;
+    let finished = receipt(KEY, "").replace("inkling-2-mini", "chatgpt-subscription");
+    // The answer can also end while the stop is on its way. An adapter that says nothing holds nobody up.
+    for (label, last, text) in [
+        ("partial", echo(partial), Some("Half of the ans")),
+        ("finished", echo(&finished), Some("hello world")),
+        ("silent", String::from(":"), None),
+    ] {
+        let body = format!(
+            "stopped() {{\n{last}\nexit 0\n}}\ntrap stopped USR1\n{}\nwhile :; do sleep 0.05; done",
+            echo(&delta(0, "Half of the ans")),
+        );
+        let fixture = Fixture::new(&format!("stop-chatgpt-{label}"), &body)?;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut started = Some(started_tx);
+        let mut transport = fixture.transport(move |event: StepEvent| {
+            if matches!(event, StepEvent::MessageDelta { .. }) && let Some(started) = started.take() {
+                let _ = started.send(());
+            }
+            Ok(())
+        }).with_provider(crate::roles::DispatchProvider::ChatGptSubscription);
+        let cancel = transport.cancel_handle();
+        let canceller = tokio::spawn(async move {
+            let _ = started_rx.await;
+            cancel.cancel();
+        });
+        let error = transport.send(&request()?, KEY).await.err().context("a stopped step was accepted")?;
+        canceller.await?;
+        let stopped = typed(&error).context("a stop is a typed transport error")?;
+        let AdapterOutcome::Failed { fault, partial } =
+            stopped.turn_failure("chatgpt-subscription", Stage::Adapter, FaultIds::turn("run", "turn"))
+        else {
+            anyhow::bail!("{label}: a stopped step completed");
+        };
+        anyhow::ensure!(fault.detail.code == FaultCode::CancelRequested && !fault.in_doubt, "{label}: {fault}");
+        let kept: Option<String> = partial.map(|receipt| receipt.messages().iter().map(|message| message.text.as_str()).collect());
+        anyhow::ensure!(kept.as_deref() == text, "{label}: kept {kept:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn step_transport_refuses_oversize_line() -> Result<()> {
     let body = format!(
@@ -292,6 +379,92 @@ async fn step_transport_idle_timeout_is_typed() -> Result<()> {
     let error = transport.send(&request()?, KEY).await.err().ok_or_else(|| anyhow::anyhow!("accepted"))?;
     anyhow::ensure!(matches!(typed(&error), Some(StepTransportError::IdleTimeout { .. })), "{error:#}");
     Ok(())
+}
+
+/// More bytes than a pipe holds (64 KiB on macOS and Linux), so the write waits for a reader.
+const PAST_ONE_PIPE: usize = 160 * 1024;
+
+fn request_past_one_pipe() -> Result<Box<RawValue>> {
+    Ok(RawValue::from_string(format!(r#"{{"version":3,"kind":"step","context":"{}"}}"#, "x".repeat(PAST_ONE_PIPE)))?)
+}
+
+/// A fixture whose adapter runs `body` alone: nothing reads the request first.
+fn unread_fixture(label: &str, body: &str) -> Result<Fixture> {
+    let fixture = Fixture::new(label, "")?;
+    std::fs::write(fixture.state.join("adapter.sh"), format!("#!/bin/sh\n{body}\n"))?;
+    Ok(fixture)
+}
+
+/// A loaded Mac: the adapter's Python needs longer to start than the two seconds this once allowed.
+#[tokio::test]
+async fn an_adapter_that_starts_late_still_gets_the_whole_request() -> Result<()> {
+    let body = format!(
+        "sleep 3\nread -r request\n[ \"${{#request}}\" -gt {PAST_ONE_PIPE} ] || exit 51\n{}",
+        echo(&receipt(KEY, "")),
+    );
+    let fixture = unread_fixture("late-reader", &body)?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+    let result = transport.send(&request_past_one_pipe()?, KEY).await?;
+    assert_eq!(result.turn, "resp_0");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_adapter_that_never_reads_ends_the_step_with_a_typed_error() -> Result<()> {
+    let fixture = unread_fixture("never-reads", "sleep 30")?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_request_write(Duration::from_millis(300));
+    let begun = std::time::Instant::now();
+    let error = transport
+        .send(&request_past_one_pipe()?, KEY)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("accepted"))?;
+    anyhow::ensure!(begun.elapsed() < Duration::from_secs(10), "a stuck adapter was kept: {:?}", begun.elapsed());
+    let Some(StepTransportError::Write { cause }) = typed(&error) else {
+        anyhow::bail!("expected a typed write error: {error:#}");
+    };
+    anyhow::ensure!(cause.contains("did not read") && cause.contains("300ms"), "{cause}");
+    anyhow::ensure!(typed(&error).map(StepTransportError::fault_code) == Some(FaultCode::AdapterTransport));
+    Ok(())
+}
+
+/// Stop does not wait for an adapter that has not read its request yet; nothing was dispatched.
+#[tokio::test]
+async fn cancellation_ends_a_request_that_the_adapter_has_not_read() -> Result<()> {
+    let fixture = unread_fixture("cancel-unread", "sleep 30")?;
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let mut started = Some(started_tx);
+    let mut transport = fixture
+        .transport(move |_: StepEvent| {
+            if let Some(started) = started.take() {
+                let _ = started.send(());
+            }
+            Ok(())
+        })
+        .with_request_write(Duration::from_secs(5));
+    let cancel = transport.cancel_handle();
+    let canceller = tokio::spawn(async move {
+        let _ = started_rx.await;
+        time::sleep(Duration::from_millis(200)).await;
+        cancel.cancel();
+    });
+    let error = transport
+        .send(&request_past_one_pipe()?, KEY)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("accepted"))?;
+    canceller.await?;
+    anyhow::ensure!(matches!(typed(&error), Some(StepTransportError::Cancelled { partial: None })), "{error:#}");
+    Ok(())
+}
+
+/// A stuck adapter gives its credential slot back before one wait for that slot runs out, and
+/// well before the wait for a silent adapter's first frame.
+#[test]
+fn the_request_write_limit_is_shorter_than_the_waits_behind_it() {
+    let limit = engine_core::limits::PROVIDER_REQUEST_WRITE_TIMEOUT_SECONDS;
+    assert!(limit < engine_core::limits::PROVIDER_CREDENTIAL_WAIT_SECONDS);
+    assert!(limit < LIMITS.adapter_timeout_seconds);
 }
 
 #[tokio::test]
@@ -321,7 +494,7 @@ rmdir "$base/lease"
     side_transport.set_role(StepRole::Side);
     core_transport.set_role(StepRole::Core);
     let setup = async {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(STARTED, async {
             while !fixture.state.join("admissions").is_file() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -344,7 +517,7 @@ rmdir "$base/lease"
     };
     let held_step = held_transport.send(&holder, KEY);
     let (receipt, result) = tokio::time::timeout(
-        Duration::from_secs(8),
+        STARTED,
         async { tokio::join!(held_step, setup) },
     ).await?;
     receipt?;
@@ -365,6 +538,11 @@ const GATEWAY_ADMISSION_REFUSED: &str = r#"{"version":2,"kind":"fault","fault":{
 /// An adapter that answers the Gateway admission refusal for its first `refusals` runs
 /// (counted in `attempts`), then the receipt.
 fn admission_refusing(refusals: u32) -> String {
+    faulting(GATEWAY_ADMISSION_REFUSED, refusals)
+}
+
+/// An adapter that answers `fault` for its first `faults` runs, then the receipt.
+fn faulting(fault: &str, refusals: u32) -> String {
     format!(
         r#"base=$(dirname "$0")
 echo x >> "$base/attempts"
@@ -373,7 +551,7 @@ if [ "$(wc -l < "$base/attempts")" -le {refusals} ]; then
 exit 0
 fi
 {}"#,
-        echo(GATEWAY_ADMISSION_REFUSED),
+        echo(fault),
         echo(&receipt(KEY, "")),
     )
 }
@@ -480,18 +658,6 @@ async fn other_faults_are_not_resent_and_side_admission_retries_are_bounded() ->
     anyhow::ensure!(transport.send(&request()?, KEY).await.is_err());
     anyhow::ensure!(attempts(&fixture)? == 1);
 
-    // The service may have answered and charged for it: only the owner asks again.
-    for role in [StepRole::Core, StepRole::Side] {
-        let body = format!("base=$(dirname \"$0\")\necho x >> \"$base/attempts\"\n{}", echo(ANSWER_LOST));
-        let lost = Fixture::new(&format!("answer-lost-{role:?}"), &body)?;
-        let mut transport = lost.transport(|_: StepEvent| Ok(())).with_admission_backoff(Duration::from_millis(10));
-        transport.set_role(role);
-        let error = transport.send(&request()?, KEY).await.err().context("a lost answer was accepted")?;
-        let fault = typed(&error).context("untyped")?.engine_fault("inkling", crate::fault::Stage::Adapter, Default::default());
-        anyhow::ensure!(fault.label == "The model service lost the answer", "{fault:?}");
-        anyhow::ensure!(!fault.detail.retryable && attempts(&lost)? == 1, "{fault:?}");
-    }
-
     let side_recovers = Fixture::new("gateway-admission-side-recovers", &admission_refusing(1))?;
     let mut transport = side_recovers
         .transport(|_: StepEvent| Ok(()))
@@ -542,7 +708,7 @@ printf '%s\n' "$request" >> "$base/completed"
 
     let retryer_fut = retryer.send(&retryer_req, KEY);
     let other_fut = async {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(STARTED, async {
             while !fixture.state.join("retryer-attempts").is_file() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -553,7 +719,7 @@ printf '%s\n' "$request" >> "$base/completed"
         anyhow::Ok(started.elapsed())
     };
     let (retryer_res, other_elapsed) =
-        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(retryer_fut, other_fut) })
+        tokio::time::timeout(STARTED, async { tokio::join!(retryer_fut, other_fut) })
             .await?;
     retryer_res?;
     let elapsed = other_elapsed?;
@@ -619,7 +785,7 @@ async fn lane_finishes_while_core_holds(
     core_transport.send(&RawValue::from_string(r#"{"marker":"core-warm"}"#.to_owned())?, KEY).await?;
     let core = core_transport.send(&holder, KEY);
     let probe = async {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(STARTED, async {
             while !std::fs::read_to_string(fixture.state.join("admissions")).unwrap_or_default().contains("holder") {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -631,7 +797,7 @@ async fn lane_finishes_while_core_holds(
         std::fs::write(fixture.state.join("release"), [])?;
         anyhow::Ok(overlapped)
     };
-    let (core, probe) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(core, probe) }).await?;
+    let (core, probe) = tokio::time::timeout(STARTED, async { tokio::join!(core, probe) }).await?;
     core?;
     match probe? {
         Ok(side) => {
@@ -736,7 +902,7 @@ esac
     let admitted = |count: usize| {
         let path = fixture.state.join("admissions");
         async move {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(STARTED, async {
                 while std::fs::read_to_string(&path).unwrap_or_default().lines().count() < count {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -767,6 +933,62 @@ esac
         joined??;
     }
     anyhow::ensure!(waited, "a call past the limit was admitted");
+    Ok(())
+}
+
+/// Hold the real, process-wide permit through the old one-minute expiry. Run alone
+/// so the long hold cannot stall other tests that use the same local engine.
+#[tokio::test]
+#[ignore = "timed local queue check, run in isolation with --ignored --exact"]
+async fn local_side_wait_crosses_the_old_expiry_without_dispatching_twice() -> Result<()> {
+    let provider = crate::roles::DispatchProvider::OnDevice;
+    let fixture = Fixture::new("local-side-wait", &per_credential_shoal("side", "shared"))?;
+    let attempts = fixture.state.join("admissions");
+    let gate = &*crate::credential_gate::STEP_CREDENTIALS;
+    let lane = gate.lane_key(provider.id(), StepRole::Core);
+    let holder = gate.admit_with_limit(&lane, Priority::Foreground, 1).await?;
+    let mut events = Vec::new();
+    let mut transport = fixture.transport(|event: StepEvent| {
+        if matches!(&event, StepEvent::StepStarted { .. } | StepEvent::Progress { .. }) {
+            events.push(describe(event));
+        }
+        Ok(())
+    }).with_provider(provider);
+    transport.set_role(StepRole::Side);
+    let payload = RawValue::from_string(r#"{"marker":"side"}"#.to_owned())?;
+    let hold = Duration::from_secs(engine_core::limits::PROVIDER_CREDENTIAL_WAIT_SECONDS + 2);
+    let started = time::Instant::now();
+    let (outcome, dispatched_early) = tokio::join!(transport.send(&payload, KEY), async {
+        time::sleep(hold).await;
+        let early = attempts.exists();
+        drop(holder);
+        early
+    });
+    outcome?;
+    drop(transport);
+    assert!(started.elapsed() >= hold && !dispatched_early);
+    assert_eq!(events, [
+        "progress:Waiting for the local model…", "step", "progress:Sending provider request…"
+    ]);
+    assert_eq!(std::fs::read_to_string(attempts)?.lines().count(), 1);
+    Ok(())
+}
+
+/// Local models compete for one engine, even if a receipt advertises independent grants.
+#[tokio::test]
+async fn on_device_keeps_one_slot_across_roles() -> Result<()> {
+    let provider = crate::roles::DispatchProvider::OnDevice;
+    let side = Fixture::new("local-side", &per_credential_shoal("side", "own"))?;
+    anyhow::ensure!(!side_finishes_while_core_holds(&side, provider).await?);
+    let delegate = Fixture::new("local-delegate", &per_credential_delegate_shoal("delegate", "own"))?;
+    let overlapped = lane_finishes_while_core_holds(
+        &delegate,
+        provider,
+        StepRole::Delegate,
+        r#"{"marker":"delegate"}"#,
+    )
+    .await?;
+    anyhow::ensure!(!overlapped);
     Ok(())
 }
 
@@ -814,7 +1036,7 @@ esac
     let mut side_transport = fixture.transport(|_: StepEvent| Ok(())).with_provider(provider);
     side_transport.set_role(StepRole::Side);
 
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(STARTED, async {
         while std::fs::read_to_string(fixture.state.join("admissions"))
             .unwrap_or_default()
             .lines()
@@ -849,7 +1071,7 @@ fn budget_fixture(label: &str, first: &str) -> Result<Fixture> {
         "#!/bin/sh\nread -r request\nprintf '%s\\n' \"$request\" >> '{state}/requests'\nn=$(cat '{state}/count' 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > '{state}/count'\nif [ $n -eq 1 ]; then\n{first}\nexit 0\nfi\n[ -f '{state}/settled' ] || exit 9\n{}\n",
         echo(&receipt(KEY, ""))
     );
-    std::fs::write(fixture.state.join("adapter.sh"), script)?;
+    crate::test_program::write_program(&fixture.state.join("adapter.sh"), &script)?;
     Ok(fixture)
 }
 
@@ -922,9 +1144,9 @@ async fn a_refused_carve_with_a_sibling_in_flight_resends_after_it_settles() -> 
 #[tokio::test]
 async fn a_refused_carve_with_no_sibling_in_flight_is_final() -> Result<()> {
     let fixture = budget_fixture("budget-alone", &echo(BUDGET_REFUSED))?;
-    let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_budget_settle_wait(Duration::from_secs(3));
-    let begun = std::time::Instant::now();
-    let error = time::timeout(Duration::from_secs(20), transport.send(&request()?, KEY))
+    let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_budget_settle_wait(Duration::from_secs(300));
+    // The step ends long before the wait for a sibling would, however slowly the adapter starts.
+    let error = time::timeout(Duration::from_secs(90), transport.send(&request()?, KEY))
         .await?
         .err()
         .ok_or_else(|| anyhow::anyhow!("accepted"))?;
@@ -932,7 +1154,6 @@ async fn a_refused_carve_with_no_sibling_in_flight_is_final() -> Result<()> {
         anyhow::bail!("expected the plain final refusal: {error:#}");
     };
     anyhow::ensure!(fault.code == FaultCode::Quota && fault.upstream_status == Some(402));
-    anyhow::ensure!(begun.elapsed() < Duration::from_secs(2), "waited {:?}", begun.elapsed());
     anyhow::ensure!(fixture.runs() == 1, "runs {}", fixture.runs());
     Ok(())
 }
@@ -1289,10 +1510,10 @@ async fn queued_agents_share_one_adapter_slot_and_cancel_without_dispatch() -> R
         );
         controlled?;
         let error = side.err().context("cancelled side turn returned a receipt")?;
-        assert!(matches!(typed(&error), Some(StepTransportError::Cancelled)), "{error:#}");
+        assert!(matches!(typed(&error), Some(StepTransportError::Cancelled { partial: None })), "{error:#}");
         anyhow::Ok(delegate?)
     };
-    let (core, delegate) = time::timeout(Duration::from_secs(8), async {
+    let (core, delegate) = time::timeout(STARTED, async {
         tokio::join!(core.send(&core_request, CORE_KEY), launch_agents)
     }).await?;
     assert_eq!(core?.request_idempotency_key, CORE_KEY);
@@ -1306,4 +1527,141 @@ fn to_agent_request(key: &str) -> Result<Box<RawValue>> {
     Ok(serde_json::value::to_raw_value(&serde_json::json!({
         "version": 3, "kind": "step", "idempotency_key": key,
     }))?)
+}
+
+/// The runtime's started adapter answers a step. One that dies on its request costs that step nothing but a
+/// new process, and nothing is left when the runtime stops.
+#[tokio::test]
+async fn a_started_adapter_that_dies_before_its_first_frame_is_replaced() -> Result<()> {
+    let died = "if [ ! -e \"$(dirname \"$0\")/died\" ]; then touch \"$(dirname \"$0\")/died\"; exit 3; fi";
+    let fixture = Fixture::new("ready", &format!("{died}\n{}", echo(&receipt(KEY, ""))))?;
+    let (program, custody) = (fixture.state.join("adapter.sh").into_os_string(), fixture.state.join("pgids"));
+    let waiting = async || {
+        for _ in 0..200 {
+            if ready_adapter::is_waiting(&program, &custody) {
+                return Ok(());
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::bail!("no adapter was started ahead of the step")
+    };
+    ready_adapter::prepare(&program, &custody, Ahead::Modules);
+    waiting().await?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(())).with_ready_adapter();
+    transport.send(&request()?, KEY).await?;
+    assert!(fixture.state.join("died").exists());
+
+    waiting().await?;
+    transport.send(&request()?, KEY).await?;
+    waiting().await?;
+    ready_adapter::release();
+    assert_eq!(std::fs::read_dir(&custody)?.count(), 0);
+    Ok(())
+}
+
+/// The receipt's token times count from the step's start, with the time before the adapter had its request.
+#[tokio::test]
+async fn token_times_count_from_the_start_of_the_step() -> Result<()> {
+    let timed = receipt(KEY, "").replace(
+        r#""usage":null"#,
+        r#""usage":null,"timing":{"accepted_ms":10,"first_token_ms":20,"last_token_ms":30,"answered_ms":40}"#,
+    );
+    let fixture = Fixture::new("timing", &format!("sleep 0.2\n{}", echo(&timed)))?;
+    let receipt = fixture.transport(|_: StepEvent| Ok(())).send(&request()?, KEY).await?;
+    let timing = receipt.timing.context("the receipt has no timing")?;
+    let before = timing.answered_ms - 40;
+    assert!((150..5_000).contains(&before), "{timing:?}");
+    assert_eq!(
+        (timing.accepted_ms, timing.first_token_ms, timing.last_token_ms),
+        (Some(before + 10), Some(before + 20), Some(before + 30)),
+    );
+    Ok(())
+}
+
+/// Only a step that went to Shoal has the next process open a connection there.
+#[test]
+fn the_next_process_connects_where_this_step_went() -> Result<()> {
+    let after = |provider: serde_json::Value| -> Result<Ahead> {
+        Ok(Ahead::after(&serde_json::value::to_raw_value(&serde_json::json!({ "provider": provider, "kind": "step" }))?))
+    };
+    assert_eq!(after("inkling-2-mini".into())?, Ahead::Connection);
+    assert_eq!(after("chatgpt-subscription".into())?, Ahead::Modules);
+    assert_eq!(after(serde_json::Value::Null)?, Ahead::Modules);
+    Ok(())
+}
+
+#[path = "step_transport/answer_lost_tests.rs"]
+mod answer_lost;
+
+#[tokio::test]
+async fn a_delegated_step_tells_the_adapter_which_turn_started_it() -> Result<()> {
+    let fixture = Fixture::new("started-by", "")?;
+    let heard = fixture.marker();
+    std::fs::write(
+        fixture.state.join("adapter.sh"),
+        format!("#!/bin/sh\nread -r request\nprintf '%s' \"$request\" > '{}'\n{}\n", heard.display(), echo(&receipt(KEY, ""))),
+    )?;
+    for turn in [Some("journal/run/turn-1"), None] {
+        let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+        transport.set_started_by(turn.map(str::to_owned));
+        transport.send(&request()?, KEY).await?;
+        let sent: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&heard)?)?;
+        assert_eq!(sent["started_by"].as_str(), turn, "{sent}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_lines_that_stay_on_this_mac_go_beside_the_request_and_not_into_its_journaled_bytes() -> Result<()> {
+    let fixture = Fixture::new("this-mac-only", "")?;
+    let heard = fixture.marker();
+    std::fs::write(
+        fixture.state.join("adapter.sh"),
+        format!("#!/bin/sh\nread -r request\nprintf '%s' \"$request\" > '{}'\n{}\n", heard.display(), echo(&receipt(KEY, ""))),
+    )?;
+    let request = request()?;
+    let mut transport = fixture.transport(|_: StepEvent| Ok(()));
+    transport.set_this_mac_only(vec!["a \"private\" line".to_owned()]);
+    transport.send(&request, KEY).await?;
+    let sent: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&heard)?)?;
+    assert_eq!(sent["this_mac_only"], serde_json::json!(["a \"private\" line"]));
+    assert!(!request.get().contains("private"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_while_synth_is_away_says_stopped_only_when_nothing_was_sent() -> Result<()> {
+    let waiting = r#"{"version":2,"kind":"turn.retrying","fault":{"code":"provider_unavailable","stage":"admission","retryable":true,"upstream_status":null,"cause":"Synth cannot be reached."},"state":"admission_backoff","attempt":2,"delay_seconds":10.0}"#;
+    for (cause, sent_before, stopped) in [
+        ("step_stopped_before_sending", false, true),
+        ("step_stopped_before_sending", true, false),
+        ("shoal_cancel_unconfirmed", false, false),
+    ] {
+        let last = format!(r#"{{"version":2,"kind":"fault","fault":{{"code":"cancel_requested","stage":"admission","retryable":false,"upstream_status":null,"cause":"{cause}"}}}}"#);
+        let fixture = Fixture::new("stop-waiting", &format!(
+            "stop() {{\n{}\nexit 0\n}}\ntrap stop USR1\n{}\nwhile :; do sleep 0.05; done", echo(&last), echo(waiting),
+        ))?;
+        let (heard_tx, heard_rx) = tokio::sync::oneshot::channel();
+        let mut heard = Some(heard_tx);
+        let mut transport = fixture.transport(move |event: StepEvent| {
+            if matches!(event, StepEvent::Retrying { .. }) && let Some(heard) = heard.take() {
+                let _ = heard.send(());
+            }
+            Ok(())
+        });
+        transport.asked_before = sent_before;
+        let cancel = transport.cancel_handle();
+        let canceller = tokio::spawn(async move {
+            let _ = heard_rx.await;
+            cancel.cancel();
+        });
+        let mut cancelled = transport.cancel.subscribe();
+        let ended = transport.attempt("stop-waiting", &mut cancelled, &*request()?, KEY).await;
+        canceller.await?;
+        let error = ended.err().ok_or_else(|| anyhow::anyhow!("accepted"))?;
+        anyhow::ensure!(matches!(error, StepTransportError::StoppedBeforeSending) == stopped, "{cause}: {error}");
+        let shown = error.engine_fault("shoal", Stage::Provider, FaultIds::turn("run", "turn"));
+        assert_eq!((shown.in_doubt, crate::side_angel::failure(&error.into()).0), (!stopped, stopped));
+    }
+    Ok(())
 }

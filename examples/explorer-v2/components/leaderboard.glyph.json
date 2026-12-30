@@ -1,0 +1,19 @@
+{
+  "strategy": "component.records_v1",
+  "inputs": {
+    "rows": "experiments.v1",
+    "selected_runs": "experiment_refs.v1"
+  },
+  "outputs": {
+    "ordered": "experiment_refs.v1"
+  },
+  "config": {
+    "columns": [
+      "name",
+      "status",
+      "reward",
+      "seed"
+    ],
+    "order": "reward_desc_nulls_last"
+  }
+}

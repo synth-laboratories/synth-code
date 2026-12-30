@@ -20,9 +20,9 @@ _IMPORTED = r"[A-Za-z_][A-Za-z_0-9']*(?:\.[A-Za-z_][A-Za-z_0-9']*)*"
 _DECLARED = r"(?:[^\W\d][\w'!?]*|«[^»\n]*»)(?:\.(?:[^\W\d][\w'!?]*|«[^»\n]*»))*"
 _MODIFIER = r"(?:private|protected|public|noncomputable|partial|nonrec|unsafe|scoped|local)\s+"
 _ATTRIBUTE = r"@\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*"
-_SCOPED_PREFIX = r"(?:open|set_option|variable|omit|include|attribute)\b[^\n]*?\bin[ \t]+"
+_SCOPED_PREFIX = r"(?:open|set_option|variable|universe|omit|include|attribute)\b[^\n]*?\bin\s+"
 _COMMAND = re.compile(
-    rf"(?m)^[ \t]*(?:{_SCOPED_PREFIX})*(?:"
+    rf"(?m)^[ \t]*(?P<scoped_prefix>(?:{_SCOPED_PREFIX})*)(?:"
     rf"(?:{_MODIFIER}|{_ATTRIBUTE})*(?P<scope>namespace|section|end|mutual)\b(?:[ \t]+(?P<scoped>{_DECLARED}))?|"
     rf"(?:{_MODIFIER}|{_ATTRIBUTE})*(?P<kind>theorem|lemma|axiom|def|abbrev|opaque|structure|inductive|"
     rf"class(?:[ \t]+inductive)?)\b\s+(?P<declared>{_DECLARED})|"
@@ -31,7 +31,7 @@ _COMMAND = re.compile(
     # Any other command at the left edge ends the declaration above it.
     rf"|^(?P<other>#[a-z_]+|open|export|variable|universe|set_option|attribute|omit|include|macro_rules|macro|syntax|"
     rf"notation3?|infix[lr]?|prefix|postfix|elab_rules|elab|initialize|builtin_initialize|deriving|import|"
-    rf"declare_syntax_cat|register_simp_attr|run_cmd|run_elab|run_meta|suppress_compilation|"
+    rf"declare_syntax_cat|register_simp_attr|run_cmd|run_elab|run_meta|suppress_compilation|alias|"
     rf"add_decl_doc|simproc|library_note)\b"
 )
 _IMPORT = re.compile(rf"(?m)^\s*import\s+({_IMPORTED})[ \t\r]*$")
@@ -59,7 +59,11 @@ class DeclarationKind(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Outlined:
-    """``name`` is None for an ``example`` or an instance that Lean names. Lines count from 1."""
+    """``name`` is None for an ``example`` or an instance that Lean names. Lines count from 1.
+
+    ``start`` to ``end`` is the whole declaration in the text, with its attributes and modifiers and
+    without the comments around it. The statement goes from ``name_start`` to ``proof_start``.
+    """
 
     kind: DeclarationKind
     name: str | None
@@ -69,6 +73,11 @@ class Outlined:
     line: int
     end_line: int
     statement: str
+    start: int
+    scoped_prefix_end: int
+    name_start: int
+    proof_start: int
+    end: int
     holes: tuple[int, ...]
     references: frozenset[str]
 
@@ -112,6 +121,17 @@ def _statement_end(masked: str, start: int, end: int) -> int:
                 return offset
         offset += 1
     return end
+
+
+def _declaration_end(text: str, comments: tuple[tuple[int, int], ...], start: int, limit: int) -> int:
+    """Where the last word before ``limit`` ends. What follows it are spaces and comments of the next declaration."""
+    begins = {end: begin for begin, end in comments if start <= begin and end <= limit}
+    end = limit
+    while True:
+        end = start + len(text[start:end].rstrip())
+        if end not in begins:
+            return end
+        end = begins[end]
 
 
 def _scoped(scopes: list[_Scope], keyword: str, name: str | None) -> None:
@@ -176,15 +196,23 @@ def outline(text: str) -> Outline:
         if declared is not None:
             rooted = declared.startswith("_root_.")
             name = ".".join([*([] if rooted else enclosing), declared.removeprefix("_root_.")]).replace("«", "").replace("»", "")
-        body = masked[start:limit].rstrip()
+        prefix_start = command.end() - len(command.group().lstrip())
+        scoped_prefix_end = command.end("scoped_prefix")
+        assert prefix_start <= scoped_prefix_end <= start
+        proof_start = _statement_end(masked, named_from, limit)
+        end = _declaration_end(text, source.comments, start, limit)
         found.append(Outlined(
             kind=kind, name=name, short_name=(name or "").rpartition(".")[2], namespace=".".join(enclosing),
             opened=tuple(dict.fromkeys([*file_opens.opened, *(item for scope in scopes for item in scope.opened)])),
-            line=line_of(start), end_line=line_of(max(start, start + len(body) - 1)),
-            statement=text[start : _statement_end(masked, named_from, limit)].strip(),
+            line=line_of(start), end_line=line_of(max(start, end - 1)),
+            statement=text[start:proof_start].strip(),
+            start=prefix_start, scoped_prefix_end=scoped_prefix_end,
+            name_start=start, proof_start=proof_start, end=end,
             holes=tuple(sorted({line_of(offset) for offset in mine})),
             references=frozenset(
-                ".".join(token.components) for token in source.tokens if named_from <= token.start < limit
+                ".".join(token.components)
+                for token in source.tokens
+                if (prefix_start <= token.start < scoped_prefix_end) or (named_from <= token.start < limit)
             ),
         ))
     return Outline(

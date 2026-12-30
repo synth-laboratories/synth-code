@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import os
 import sqlite3
+import stat
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
@@ -47,7 +48,8 @@ MAX_CONTROL_SOCKET_BYTES = MAX_UDS_PATH_BYTES
 STUDIO_PACK_VIEWS: Mapping[str, str] = MappingProxyType({"gridworld": "gridworld.glyph.toml", "optimizer": "optimizer.glyph.toml"})
 STUDIO_PACK_NAMES: tuple[str, ...] = ("gridworld", "optimizer")
 _BLOCKED_HOST_TOOLS: frozenset[str] = frozenset({"panel_export_svg", "panel_reload"})
-_DEFAULT_SOCK_DIR = Path("/tmp/sc-gs")
+_TMP_ROOT = Path("/tmp").resolve()
+_DEFAULT_SOCK_DIR = _TMP_ROOT / f"sc-gs-{os.getuid()}"
 _VISIBLE_MILESTONES = LIMITS.studio_milestone_rows
 _MILESTONE_SCAN_MAX = LIMITS.studio_milestone_scan_rows
 _MILESTONE_QUERY_TIMEOUT_MS = int(1000 * LIMITS.studio_milestone_query_seconds)
@@ -164,12 +166,36 @@ def resolve_pack_view(pack: str) -> Path:
     return candidate
 
 
+def _verify_control_socket_parent(parent: Path, *, require_exists: bool = False) -> None:
+    try:
+        info = parent.lstat()
+    except FileNotFoundError:
+        if require_exists:
+            raise ValueError("control_sock_parent_missing") from None
+        return
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("control_sock_parent_symlink_forbidden")
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("control_sock_parent_not_dir")
+    if info.st_uid != os.getuid():
+        raise ValueError("control_sock_parent_unowned")
+    if info.st_mode & 0o077:
+        raise ValueError("control_sock_parent_insecure_mode")
+
+
 def validate_control_socket_path(sock_path: Path | str) -> Path:
     """Validate a non-symlink control socket path fitting macOS's 103-byte ``AF_UNIX`` bound."""
     path = Path(_require_printable(str(sock_path), "control_sock"))
-    resolved = path.parent.resolve() / path.name
+    parent = path.parent
+    is_system_tmp = parent == Path("/tmp") or parent == _TMP_ROOT
+    if not is_system_tmp and parent.is_symlink():
+        raise ValueError("control_sock_parent_symlink_forbidden")
+    resolved_parent = parent.resolve()
+    resolved = resolved_parent / path.name
     if path.is_symlink() or resolved.is_symlink():
         raise ValueError("control_sock_symlink_forbidden")
+    if not is_system_tmp and resolved_parent != _TMP_ROOT:
+        _verify_control_socket_parent(resolved_parent)
     byte_len = max(len(os.fsencode(path)), len(os.fsencode(resolved)))
     if byte_len > MAX_CONTROL_SOCKET_BYTES:
         raise ValueError(f"control_sock_too_long:{byte_len}>{MAX_CONTROL_SOCKET_BYTES}")
@@ -179,7 +205,7 @@ def validate_control_socket_path(sock_path: Path | str) -> Path:
 def default_control_socket_path(panel_id: str = "studio", *, base_dir: Path | None = None) -> Path:
     """Derive a deterministic short Unix socket path (<= 103 bytes) for ``panel_id``."""
     pid = validate_panel_id(panel_id)
-    root = _DEFAULT_SOCK_DIR if base_dir is None else Path(base_dir)
+    root = _TMP_ROOT / f"sc-gs-{os.getuid()}" if base_dir is None else Path(base_dir)
     return validate_control_socket_path(root / f"{pid}.sock")
 
 
@@ -303,10 +329,12 @@ def run_studio_pane(
     checked_pack = _require_pack(pack)
     resolve_pack_view(checked_pack)
     pid = validate_panel_id(panel_id)
-    sock = validate_control_socket_path(control_sock)
-    if sock.parent.is_symlink():
+    raw_parent = Path(_require_printable(str(control_sock), "control_sock")).parent
+    if raw_parent.is_symlink():
         raise ValueError("control_sock_parent_symlink_forbidden")
+    sock = validate_control_socket_path(control_sock)
     sock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _verify_control_socket_parent(sock.parent, require_exists=True)
     db_path = materialize_fold_sqlite(source, refresh=refresh)
     from synth_glyph.domain_packs import get_domain_pack, render_domain_pack
     from synth_glyph.studio.ir import ColNode, CursorState, LinesNode, RowTarget, Size, TextSpan

@@ -10,7 +10,8 @@ struct NotebookService: Sendable {
     let code: String
     var detail: String?
     var errorDescription: String? {
-      detail ?? humanLabel(code)
+      if code == "code_folder_overlap" { return "The code folder overlaps notebook storage." }
+      return detail ?? humanLabel(code)
     }
     var reply: NotebookObject {
       var result: NotebookObject = ["error": code]
@@ -78,7 +79,8 @@ struct NotebookService: Sendable {
     worker.shutdown()
   }
 
-  func run(_ project: String, request: NotebookObject) throws -> NotebookObject {
+  func run(_ project: String, request: NotebookObject,
+           inventoryProgress: ((NotebookInventoryProgress) -> Void)? = nil) throws -> NotebookObject {
     let bytes = try JSONSerialization.data(withJSONObject: request)
     guard bytes.count <= 8 * 1024 * 1024, project.hasPrefix("/") else {
       throw Refusal(code: "invalid_request")
@@ -106,7 +108,8 @@ struct NotebookService: Sendable {
           project: project,
           requestJSON: bytes,
           timeout: Self.replySeconds,
-          maxReplyBytes: 48 * 1024 * 1024)
+          maxReplyBytes: 48 * 1024 * 1024,
+          inventoryProgress: inventoryProgress)
       }
     } catch NotebookPersistentWorker.WorkerError.refused(let code, let detail) {
       throw Refusal(code: code, detail: detail)
@@ -128,6 +131,23 @@ struct NotebookService: Sendable {
       throw Refusal(code: code, detail: result["detail"] as? String)
     }
     return result
+  }
+
+  /// Only the encoded request crosses to the worker. The parsed reply transfers once.
+  nonisolated(nonsending) static func background(_ request: NotebookObject,
+                         perform: @escaping @Sendable (NotebookObject) throws -> NotebookObject
+  ) async throws -> sending NotebookObject {
+    let data = try JSONSerialization.data(withJSONObject: request)
+    return try await withCheckedThrowingContinuation { continuation in
+      DispatchQueue.global(qos: .userInitiated).async {
+        do {
+          guard let local = try JSONSerialization.jsonObject(with: data) as? NotebookObject else {
+            throw Refusal(code: "invalid_request")
+          }
+          continuation.resume(returning: try perform(local))
+        } catch { continuation.resume(throwing: error) }
+      }
+    }
   }
 
   func community(_ request: NotebookObject) throws -> NotebookObject {

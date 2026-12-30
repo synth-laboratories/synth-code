@@ -16,6 +16,13 @@ synth-code rex run synth_code_keys --session SESSION --block BLOCK
 synth-code rex run synth_code_panel_close --args '{"name": "comparison"}' --session SESSION --block BLOCK  # refused: person_required
 ```
 
+## Notebook
+
+`synth_code_notebook_capture`, `synth_code_notebook_search` and `synth_code_notebook_open` are in the palette as Capture
+in notebook, Search notebook and Open notebook page. They use the notebook in the session's folder or the one you
+linked to it. A note goes to today's page. A page or note that you open is shown in the Synth Code app, the next time it
+runs when it is closed. All three are `person` actions: an agent, a hook and the command line are refused.
+
 ## Your own actions and keys
 
 `~/.synth-code/rex/actions.toml` holds steps from the list above, with fixed or named arguments, and keys.

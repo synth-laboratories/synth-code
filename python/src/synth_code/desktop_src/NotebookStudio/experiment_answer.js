@@ -4,8 +4,9 @@ const NotebookExperimentAnswer = (() => {
   "use strict";
 
   const { costText, elapsedText, scoreText } = NotebookExperimentOutputs;
-  const FIRST_ROWS = 8;
+  const FIRST_ROWS = 8, SMALL_TABLE = 64, PAGE_ROWS = 24, DOT_LIMIT = 128;
   const NORMAL_95 = 1.96;
+  const NO_SPREAD = "Same difference in every pair · no interval";
   // Pixels: a dot, the tallest pile of dots, the axis above the interval and the numbers.
   const DOT = 6, STACK = 72, AXIS = 38, BINS = 40;
   const finite = value => typeof value === "number" && Number.isFinite(value);
@@ -35,12 +36,18 @@ const NotebookExperimentAnswer = (() => {
     return { value: mean, mean: signed(mean, write(mean)), error: measured ? write(c.standard_error) : null, write };
   }
 
-  // The interval the evaluator reported, else one standard error each way. Never one made up here.
+  // Prefer the evaluator’s interval, then the paired t interval computed from complete rows. Label a lone SE separately.
   function intervalOf(c) {
     const { lower, upper, method } = c.reported_ci || { lower: c.reported_held_out?.ci_low,
       upper: c.reported_held_out?.ci_high, method: c.reported_held_out?.ci_method };
     if (finite(lower) && finite(upper) && lower < upper)
       return { lower, upper, reported: true, name: /_95_/.test(method) ? "95% interval" : "Interval" };
+    // Older snapshots kept a zero-width interval when every difference was the same.
+    const t = c.paired_interval;
+    if (c.comparison_status === "paired" && c.complete_pairs === c.denominator && c.denominator > 1
+        && t?.method === "paired_t" && t.confidence === 0.95 && finite(t.lower) && finite(t.upper)
+        && t.lower < t.upper && finite(c.mean_delta) && t.lower <= c.mean_delta && c.mean_delta <= t.upper)
+      return { lower: t.lower, upper: t.upper, computed: true, name: "95% paired t interval" };
     if (finite(c.mean_delta) && finite(c.standard_error) && c.standard_error > 0)
       return { lower: c.mean_delta - c.standard_error, upper: c.mean_delta + c.standard_error, reported: false, name: "± 1 SE" };
     return null;
@@ -88,20 +95,38 @@ const NotebookExperimentAnswer = (() => {
     const stacks = new Map();
     for (const item of rows) {
       const bin = Math.round(at(item.delta) / 100 * BINS);
-      stacks.set(bin, [...(stacks.get(bin) || []), item]);
+      // A bin may sit astride zero. Keep ties, gains and losses distinct.
+      const key = bin + ":" + directionOf(item);
+      if (!stacks.has(key)) stacks.set(key, []);
+      stacks.get(key).push(item);
     }
     const tallest = Math.max(...[...stacks.values()].map(items => items.length));
-    const step = Math.min(DOT + 1, STACK / tallest);
+    const dense = rows.length > DOT_LIMIT;
+    const step = dense ? STACK / tallest : Math.min(DOT + 1, STACK / tallest);
     const words = [plural(rows.length, "paired difference", "paired differences"), shown ? "mean " + shown.mean : null,
       interval ? `${interval.name} ${shown.write(interval.lower)} to ${shown.write(interval.upper)}` : null].filter(Boolean).join(", ");
     const chart = h("div", { class: "paired-chart", role: "img", "aria-label": words });
     chart.style.height = Math.ceil(AXIS + 6 + tallest * step) + "px";
     chart.append(h("span", { class: "axis" }), put("zero", 0, 14));
-    for (const items of stacks.values()) items.forEach((item, level) => {
-      const key = String(item.seed);
-      chart.append(put(`dot ${directionOf(item)}${key === pair ? " chosen" : ""}`, item.delta, AXIS + 3 + level * step,
-        { title: key + " · " + signed(item.delta, exact(item.delta)), ...(choose ? { onclick: () => choose(key) } : {}) }));
-    });
+    for (const items of stacks.values()) {
+      if (dense) {
+        const values = items.map(item => item.delta);
+        const first = Math.min(...values), last = Math.max(...values);
+        const selected = items.some(item => String(item.seed) === pair);
+        const range = first === last ? exact(first) : exact(first) + " to " + exact(last);
+        const bar = put(`bin ${directionOf(items[0])}${selected ? " chosen" : ""}`, (first + last) / 2, AXIS + 1, {
+          title: `Δ ${range} · ${plural(items.length, "pair", "pairs")}`, "data-pairs": items.length,
+        });
+        bar.style.height = Math.max(1, items.length * step) + "px";
+        chart.append(bar);
+        continue;
+      }
+      items.forEach((item, level) => {
+        const key = String(item.seed);
+        chart.append(put(`dot ${directionOf(item)}${key === pair ? " chosen" : ""}`, item.delta, AXIS + 3 + level * step,
+          { title: key + " · " + signed(item.delta, exact(item.delta)), ...(choose ? { onclick: () => choose(key) } : {}) }));
+      });
+    }
     if (interval) {
       const reachMark = put("interval", interval.lower, AXIS - 13);
       reachMark.style.width = at(interval.upper) - at(interval.lower) + "%";
@@ -162,21 +187,33 @@ const NotebookExperimentAnswer = (() => {
     function draw() {
       const kind = rows.some(DIRECTIONS[reading.kind]?.test || (() => true)) ? reading.kind ?? null : null;
       const matching = kind ? rows.filter(DIRECTIONS[kind].test) : rows;
-      const visible = reading.all ? matching : matching.slice(0, FIRST_ROWS);
+      const large = matching.length > SMALL_TABLE;
+      const last = Math.max(0, Math.ceil(matching.length / PAGE_ROWS) - 1);
+      const page = Math.max(0, Math.min(reading.page || 0, last));
+      const first = page * PAGE_ROWS;
+      const visible = large ? matching.slice(first, first + PAGE_ROWS)
+        : reading.all ? matching : matching.slice(0, FIRST_ROWS);
+      const change = step => { reading.page = page + step; draw(); };
+      const pages = large ? row(
+        status(`${first + 1}–${first + visible.length} of ${matching.length}`),
+        page > 0 ? button("Previous rows", () => change(-1), "quiet") : null,
+        page < last ? button("Next rows", () => change(1), "quiet") : null,
+      ) : null;
       const chosen = rows.find(item => String(item.seed) === pair);
       const tab = (key, label, tone) => h("button", { type: "button", class: "quiet " + tone + (key === kind ? " selected" : ""),
-        "aria-pressed": String(key === kind), onclick: () => { reading.kind = key; draw(); } }, label);
+        "aria-pressed": String(key === kind), onclick: () => { reading.kind = key; reading.page = 0; draw(); } }, label);
       body.replaceChildren(...[
         pairedChart(h, c, shown, pair, choose),
         h("div", { class: "row tabs", role: "group", "aria-label": "Rows" }, tab(null, "All " + rows.length, ""),
           ...counts.map(([key, direction, count]) => count ? tab(key, said(key, count), direction.tone) : status(said(key, count)))),
-        rowsTable(h, visible, rows, pair, choose),
-        matching.length > FIRST_ROWS ? button(reading.all ? "First " + FIRST_ROWS : "All " + matching.length + " rows",
+        pages, rowsTable(h, visible, rows, pair, choose),
+        !large && matching.length > FIRST_ROWS ? button(reading.all ? "First " + FIRST_ROWS : "All " + matching.length + " rows",
           () => { reading.all = !reading.all; draw(); }, "quiet") : null,
         chosen ? h("div", { class: "stack" }, row(h("strong", {}, String(chosen.seed)),
           status("Δ " + (finite(chosen.delta) ? signed(chosen.delta, exact(chosen.delta)) : "Missing")),
           path ? button(path + (chosen.line ? " · L" + chosen.line : ""),
             () => ui.show("source", { path, ...(chosen.line ? { line: chosen.line } : {}) }), "quiet") : null),
+          onPair && path ? globalThis.NotebookQuestions?.answer(ui, path, c.source_digest, pair) : null,
           detail("Trial and evaluator receipts", chosen)) : null,
       ].filter(Boolean));
     }
@@ -185,7 +222,8 @@ const NotebookExperimentAnswer = (() => {
     return h("div", { class: "stack answer" },
       paired && shown ? null : row(paired ? null : status(sentence(c.comparison_status), "warn"), shown ? null : verdict),
       shown ? headline(h, c, verdict) : null,
-      status([shown && interval?.reported ? `${interval.name} ${shown.write(interval.lower)} to ${shown.write(interval.upper)}` : null,
+      status([shown && (interval?.reported || interval?.computed) ? `${interval.name} ${shown.write(interval.lower)} to ${shown.write(interval.upper)}` :
+        paired && c.standard_error === 0 ? NO_SPREAD : null,
         (c.complete_pairs === c.denominator ? "" : (c.complete_pairs || 0) + " of ") + plural(c.denominator, "pair", "pairs"),
         c.slice ? sentence(c.slice) : null].filter(Boolean).join(" · ")),
       rows.length ? body : status(c.notice || "No individual rows retained", "warn"),
@@ -193,7 +231,7 @@ const NotebookExperimentAnswer = (() => {
         NotebookParts.facts(h, [["Mean paired change", exact(c.mean_delta)], ["Standard error", exact(c.standard_error)],
           ["Evaluation", c.slice || "Unmatched"], ...(seed ? [["Seed", seed]] : []), ["Elapsed", elapsedText(c.elapsed_seconds)], ["Cost", costText(c.cost)],
           ...(c.reported_development_score == null ? [] : [["Development score", exact(c.reported_development_score)]])]),
-        ...NotebookParts.recordParts(h, button, { "Reported interval": c.reported_ci, "Reported held-out aggregate": c.reported_held_out,
+        ...NotebookParts.recordParts(h, button, { "Paired t interval": c.paired_interval, "Reported interval": c.reported_ci, "Reported held-out aggregate": c.reported_held_out,
           "Score precision": rounded.length ? rounded.map(item => (
             { world: item.world, raw_difference: item.raw_delta, within_one_float_step: true })) : null,
           Provenance: {
@@ -203,12 +241,43 @@ const NotebookExperimentAnswer = (() => {
           } }))));
   }
 
-  // One line for a message to an agent.
-  function line(c, pair) {
-    return [c.run_id, c.trial_id, pair, c.comparison_status, c.protocol,
-      finite(c.mean_delta) ? "Paired mean Δ " + exact(c.mean_delta) : null, c.notice || null].filter(Boolean).join(" · ");
+  // A saved trial uses the same quote as a comparison of runs. Its numbers always describe all pairs.
+  function line(c, pair, includeRows = false) {
+    const clean = text => String(text ?? "").replace(/[\r\n\u2028\u2029]+/g, " ").replaceAll(" · ", " / ");
+    const number = value => finite(value) ? String(Number(value.toPrecision(7))) : "—";
+    const paired = c.comparison_status === "paired" && c.complete_pairs === c.denominator && finite(c.mean_delta);
+    const interval = paired ? intervalOf(c) : null;
+    const band = interval?.computed || interval?.reported
+      ? (interval.computed ? "95% interval" : interval.name) + " " + number(interval.lower) + " to " + number(interval.upper) : null;
+    const selected = pair == null ? null : c.rows?.find(item => String(item.seed) === String(pair));
+    const rows = selected ? [selected] : includeRows ? c.rows || [] : [];
+    const scope = selected ? String(pair).replace(/[\r\n\u2028\u2029]+/g, " ") + " selected." :
+      rows.length + " of " + (c.selected_rows ?? rows.length) + ((c.selected_rows ?? rows.length) < c.denominator ? " selected." : ".");
+    const describe = item => "  * " + (selected ? "" : clean(item.seed ?? item.world) + " ")
+      + "baseline=" + clean(observation(item.baseline, number)) + " candidate=" + clean(observation(item.candidate, number))
+      + (paired && finite(item.delta) ? " Δ=" + number(item.delta) : "");
+    const count = (paired ? "" : (c.complete_pairs || 0) + " of ") + plural(c.denominator, "pair", "pairs");
+    const { losses, ties, gains } = c.directions || {};
+    const counts = paired && [losses, ties, gains].every(n => Number.isSafeInteger(n) && n >= 0)
+      && losses + ties + gains === c.denominator
+      ? "Pairs: " + [plural(losses, "loss", "losses"), plural(ties, "tie", "ties"), plural(gains, "gain", "gains")].join(" · ")
+      : null;
+    const mean = paired ? "mean Δ " + signed(c.mean_delta, number(c.mean_delta))
+      + (finite(c.standard_error) && c.standard_error > 0 ? " ± " + number(c.standard_error) + " SE" : "") : "not comparable";
+    return [
+      ["Saved trial", clean(c.run_id), clean(c.trial_id), clean(c.source_digest)].filter(Boolean).join(" · "),
+      ["Result candidate", mean, band, interval?.computed ? "paired t" : interval?.reported ? "reported" : null,
+        paired && !interval && c.standard_error === 0 ? NO_SPREAD : null,
+        count, clean(c.objective), clean(c.slice), paired ? null : sentence(clean(c.comparison_status)), clean(c.notice)]
+        .filter(Boolean).join(" · "),
+      ["Baseline " + clean(c.baseline_policy_revision || "not named"), "candidate " + clean(c.policy_revision),
+        clean(c.protocol), clean(c.evaluator_revision)].join(" · "),
+      counts,
+      rows.length ? "Full comparison statistics above. Rows shown: " + scope : null,
+      ...rows.map(describe),
+    ].filter(Boolean).join("\n");
   }
 
-  return { estimate, headline, intervalOf, line, lossesFirst, pairedChart, said, view };
+  return { estimate, headline, intervalOf, line, lossesFirst, NO_SPREAD, pairedChart, said, view };
 })();
 if (typeof globalThis !== "undefined") globalThis.NotebookExperimentAnswer = NotebookExperimentAnswer;

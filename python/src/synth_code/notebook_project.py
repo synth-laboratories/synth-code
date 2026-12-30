@@ -10,8 +10,10 @@ import re
 import stat
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
+from functools import lru_cache
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
@@ -21,8 +23,9 @@ from .notebook_lock import let_go
 
 __all__ = [
     "Block",
-    "NotebookProject",
+    "DraftCommit",
     "NotebookChange",
+    "NotebookProject",
     "Page",
     "ProjectDraft",
     "ProjectError",
@@ -43,6 +46,7 @@ _MAX_BLOCKS = LIMITS.notebook_project_max_blocks
 _MAX_REFERENCES = LIMITS.notebook_project_max_references
 _MAX_TEXT = LIMITS.notebook_project_max_text
 _MAX_METADATA_ENTRIES = LIMITS.notebook_project_max_metadata_entries
+_CHECKED_METADATA = LIMITS.notebook_project_checked_metadata
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 
@@ -100,6 +104,14 @@ class ProjectDraft:
 
 
 @dataclass(frozen=True, slots=True)
+class DraftCommit:
+    """Whether this call replaced the manifest, decided under the writer lock."""
+
+    snapshot: ProjectSnapshot
+    replaced: bool
+
+
+@dataclass(frozen=True, slots=True)
 class NotebookChange:
     """What became of a change whose sender got no answer. The revisions and the new line are there when it was made."""
 
@@ -128,7 +140,7 @@ class NotebookProject:
         payload = _payload(new_id(), title, ())
         raw = _canonical_json_bytes(payload)
         _decode(raw)
-        _check_root(project.root)
+        _check_root(project.root, reject_symlink_parents=new_directory)
         try:
             project.root.mkdir(mode=0o700, parents=not new_directory, exist_ok=not new_directory)
             with _open_root(project.root) as root_directory:
@@ -177,9 +189,8 @@ class NotebookProject:
                 _exists(directory, name(change_id)) for name in (_draft_name, _receipt_name)
             ):
                 raise ProjectError(ProjectErrorCode.CONFLICT, "change was sent before")
-            payload = _payload(current.project_id, title, pages)
+            raw, payload = _draft(base_revision, current.project_id, title, pages)
             _decode(_canonical_json_bytes(payload))
-            raw = _canonical_json_bytes({"base_revision": base_revision, "candidate": payload})
             _write(directory, _draft_name(draft_id), raw)
             return draft_id
 
@@ -204,11 +215,14 @@ class NotebookProject:
             return self._read_draft(directory, draft_id)
 
     def commit_draft(self, draft_id: str) -> ProjectSnapshot:
+        return self.commit_draft_result(draft_id).snapshot
+
+    def commit_draft_result(self, draft_id: str) -> DraftCommit:
         with self._write_lock() as directory:
             receipt = self._receipt(directory, draft_id)
             if receipt is not None:
                 self._remove_pending(directory, draft_id)
-                return receipt.candidate
+                return DraftCommit(receipt.candidate, replaced=False)
             draft = self._read_draft(directory, draft_id)
             current_raw = _read(directory, _MANIFEST)
             current = _decode(current_raw)
@@ -220,7 +234,7 @@ class NotebookProject:
                 raise ProjectError(ProjectErrorCode.UNSUPPORTED, "restage legacy draft explicitly")
             if current.revision == draft.candidate.revision:
                 self._finish_draft(directory, draft)
-                return current
+                return DraftCommit(current, replaced=False)
             if current.revision != draft.base_revision:
                 raise ProjectError(ProjectErrorCode.CONFLICT, f"retained draft {draft_id}")
             raw = _canonical_json_bytes(
@@ -230,7 +244,7 @@ class NotebookProject:
                 raise ProjectError(ProjectErrorCode.INVALID, "draft candidate is not canonical")
             self._replace(directory, current_raw, raw)
             self._finish_draft(directory, draft)
-            return draft.candidate
+            return DraftCommit(draft.candidate, replaced=True)
 
     def save(
         self, base_revision: str, *, title: str, pages: Sequence[Page], change_id: str | None = None
@@ -426,6 +440,7 @@ def _parse(raw: bytes) -> Any:
         raise ProjectError(ProjectErrorCode.INVALID, "project JSON") from exc
 
 
+@lru_cache(maxsize=LIMITS.notebook_project_read_revisions)
 def _decode(raw: bytes) -> ProjectSnapshot:
     payload = _parse(raw)
     if not isinstance(payload, dict):
@@ -479,8 +494,12 @@ def _decode(raw: bytes) -> ProjectSnapshot:
 def _metadata(value: Any) -> str:
     """An inert, optional canonical JSON object for presentation metadata."""
     text = _string(value, "block metadata", maximum=_MAX_TEXT)
-    if not text:
-        return text
+    return text if not text else _canonical_metadata(text)
+
+
+@lru_cache(maxsize=_CHECKED_METADATA)
+def _canonical_metadata(text: str) -> str:
+    """TEXT if it is canonical. One change of a page reads each line's many times over, and it seldom differs."""
     try:
         payload = _parse(text.encode())
     except UnicodeEncodeError as exc:
@@ -498,6 +517,20 @@ def _claim_id(identifier: str, seen: set[str]) -> None:
     if len(seen) >= _MAX_BLOCKS + _MAX_PAGES + 1:
         raise ProjectError(ProjectErrorCode.LIMIT, "too many identifiers")
     seen.add(identifier)
+
+
+def _draft(base: str, project_id: str, title: str, pages: Sequence[Page]) -> tuple[bytes, dict[str, Any]]:
+    """The draft and its candidate. Where a line or the notebook is full, the record of writers gives way to words."""
+    from .notebook_authorship import fitted, make_room
+
+    pages = [replace(page, blocks=tuple(fitted(block, _MAX_TEXT) for block in page.blocks)) for page in pages]
+    payload = _payload(project_id, title, pages)
+    raw = _canonical_json_bytes({"base_revision": base, "candidate": payload})
+    if (over := len(raw) - _MAX_BYTES) > 0:
+        room = iter(make_room([block for page in pages for block in page.blocks], over))
+        payload = _payload(project_id, title, [replace(p, blocks=tuple(islice(room, len(p.blocks)))) for p in pages])
+        raw = _canonical_json_bytes({"base_revision": base, "candidate": payload})
+    return raw, payload
 
 
 def _payload(project_id: str, title: str, pages: Sequence[Page]) -> dict[str, Any]:
@@ -537,7 +570,8 @@ def _read(directory: int, filename: str) -> bytes:
 def _write(directory: int, filename: str, raw: bytes, *, expected: bytes | None = None) -> None:
     if len(raw) > _MAX_BYTES:
         raise ProjectError(ProjectErrorCode.LIMIT, filename)
-    temporary = f".{filename}.{new_id()}.tmp"
+    # It keeps the ending: what is closed by its name stays closed while it is written.
+    temporary = f".{new_id()}.{filename}"
     descriptor = os.open(
         temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory
     )
@@ -560,12 +594,33 @@ def _write(directory: int, filename: str, raw: bytes, *, expected: bytes | None 
             os.unlink(temporary, dir_fd=directory)
 
 
-def _check_root(root: Path) -> None:
+def _is_system_root_symlink(path: Path) -> bool:
+    """True only for root-owned top-level OS directory aliases (e.g. macOS `/tmp` -> `/private/tmp`)."""
+    if path.parent != Path(path.anchor) or os.getuid() == 0:
+        return False
     try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) and info.st_uid == 0
+
+
+def _check_root(root: Path, *, reject_symlink_parents: bool = False) -> None:
+    try:
+        if root.is_symlink():
+            raise ProjectError(ProjectErrorCode.UNSAFE_PATH, "project root contains symlink")
+        if reject_symlink_parents:
+            for ancestor in root.parents:
+                if ancestor.is_symlink() and not _is_system_root_symlink(ancestor):
+                    raise ProjectError(ProjectErrorCode.UNSAFE_PATH, "project root contains symlink")
+        parent = root.parent.resolve(strict=False)
         resolved = root.resolve(strict=False)
+    except ProjectError:
+        raise
     except (OSError, RuntimeError) as exc:
         raise ProjectError(ProjectErrorCode.UNSAFE_PATH, "project root resolution") from exc
-    if resolved != root:
+    expected = parent / root.name if root.name else parent
+    if resolved != expected:
         raise ProjectError(ProjectErrorCode.UNSAFE_PATH, "project root contains symlink")
 
 

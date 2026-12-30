@@ -1,0 +1,26 @@
+{
+  "strategy": "source.evaluations_v1",
+  "inputs": {},
+  "outputs": {
+    "rows": "experiments.v1",
+    "selected_runs": "experiment_refs.v1"
+  },
+  "config": {
+    "binding": "evaluation.v1",
+    "metric": "reward",
+    "units": "ratio",
+    "direction": "max",
+    "project": "root",
+    "fields": [
+      "id",
+      "name",
+      "status",
+      "seed",
+      "attempt",
+      "revision",
+      "series",
+      "reward",
+      "reason"
+    ]
+  }
+}

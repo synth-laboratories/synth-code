@@ -14,6 +14,8 @@ final class Pill: NSObject, NSTextFieldDelegate {
   private let card = ConversationCard()
   private let proposal = SessionProposal()
   let panelMux = VisualPanelMux()
+  /// The panels that the person let float over other apps as pills.
+  private(set) lazy var pillWindows = PanelPillWindows(panelMux.pills, manager: window)
   var draftPanel = DraftPanel()
   let chipStrip = PanelChipStrip()
   let evidenceLine = EvidenceLine()
@@ -57,6 +59,9 @@ final class Pill: NSObject, NSTextFieldDelegate {
   var onManagerDraftChange: () -> Void = {}
   var onPanels: () -> Void = {}
   var onCardDismiss: () -> Void = {}
+  /// No account can run an agent: the sign-in stands in place of the field, and the draft is kept.
+  var needsAccount = false { didSet { if needsAccount != oldValue { updateSend() } } }
+  private(set) lazy var signIn = Button("Sign in") { [weak self] in self?.onWorkspace() }
   private(set) lazy var workspace = Button("Open Synth Code") { [weak self] in self?.onWorkspace() }
   var onProposal: (String) -> Void = { _ in }
   var onOpen: (String) -> Void = { _ in }
@@ -199,6 +204,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
       guard let self, let chip = self.chipStrip.items.first(where: { $0.document?.id == document }) else { return }
       _ = self.panelMux.show(chip.panelId, beside: self.window, orderWindow: self.window.isVisible)
     }
+    pillWindows.open(in: panelMux, pill: window)
     panelMux.onChange = { [weak self] items in
       self?.syncVisualPanelChips(items)
     }
@@ -207,7 +213,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
     }
     for view: NSView in [
       meter, progress, title, managerOwner, panelNote, cost, status, recovery, arrow, draft, partial, turn,
-      self.send, self.record, self.attach, workspace, sessions, needs, sessionChoices, chipStrip, evidenceLine, card, proposal,
+      self.send, self.record, self.attach, workspace, signIn, sessions, needs, sessionChoices, chipStrip, evidenceLine, card, proposal,
     ] { shell.addSubview(view) }
     setDestination(false)
     showEditor(false, questions: 0, managerSession: nil)
@@ -422,7 +428,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
       let width = proposal.isHidden ? Self.size.width : 456
     var height = Self.size.height
     let recording = voice != .idle
-    let hasDraft = (!draft.stringValue.isEmpty && !recording && !busy) || voiceSend
+    let hasDraft = !needsAccount && ((!draft.stringValue.isEmpty && !recording && !busy) || voiceSend)
     let working = busy && !recording && !hasDraft
     let inset: CGFloat = 9
     let trailing = width - inset
@@ -454,6 +460,8 @@ final class Pill: NSObject, NSTextFieldDelegate {
     let edge = working ? progress.frame.minX : controlEdge
     let start = workspace.frame.maxX + 4
     draft.frame = NSRect(x: start, y: 15, width: edge - start - 5, height: 21)
+    draft.isHidden = recording || needsAccount
+    (signIn.frame, signIn.isHidden, record.isHidden) = (NSRect(x: start, y: 13, width: 64, height: 24), !needsAccount || recording, needsAccount)
     partial.frame = NSRect(x: 17, y: 15, width: meter.frame.minX - 24, height: 21)
     let external = delivery != "manager"
     title.isHidden = !external
@@ -701,7 +709,7 @@ final class Pill: NSObject, NSTextFieldDelegate {
     logDraftChange(length: text.count)
     onDraftsChange()
     send.isEnabled =
-      !busy
+      !busy && !needsAccount
       && (voiceSend
         || (canSend && choices.contains(delivery) && voice == .idle && text.utf8.count <= 4096
           && !text.utf8.contains(0)

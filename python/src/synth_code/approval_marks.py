@@ -44,9 +44,13 @@ class CardFault(Enum):
     MALFORMED_BEFORE = "malformed_before"
     MALFORMED_NAME = "malformed_name"
     MALFORMED_SOURCE = "malformed_source"
+    MALFORMED_MCP = "malformed_mcp"
     MALFORMED_PROFILE_DIFF = "malformed_profile_diff"
     MALFORMED_MONITOR_PROBE = "malformed_monitor_probe"
+    MALFORMED_SWARM = "malformed_swarm"
     MALFORMED_AUTOMATION = "malformed_automation"
+    MALFORMED_SECURITY = "malformed_security"
+    MALFORMED_OUTSIDE_WRITE = "malformed_outside_write"
 
 
 class FaultWords(NamedTuple):
@@ -64,9 +68,13 @@ FAULT_WORDS: Final[Mapping[CardFault, FaultWords]] = MappingProxyType({
     CardFault.MALFORMED_BEFORE: FaultWords("the text it replaces is missing", _ASK_AGAIN),
     CardFault.MALFORMED_NAME: FaultWords("its file name is missing", _ASK_AGAIN),
     CardFault.MALFORMED_SOURCE: FaultWords("what asked for it is missing", _ASK_AGAIN),
+    CardFault.MALFORMED_MCP: FaultWords("the connected tool request is incomplete", _ASK_AGAIN),
     CardFault.MALFORMED_PROFILE_DIFF: FaultWords("its agent settings are not complete", _ASK_AGAIN),
     CardFault.MALFORMED_MONITOR_PROBE: FaultWords("its check is not complete", _ASK_AGAIN),
+    CardFault.MALFORMED_SWARM: FaultWords("it does not say who pays or how much", _ASK_AGAIN),
     CardFault.MALFORMED_AUTOMATION: FaultWords("its automation is not complete", _ASK_AGAIN),
+    CardFault.MALFORMED_SECURITY: FaultWords("its security change is not complete", _ASK_AGAIN),
+    CardFault.MALFORMED_OUTSIDE_WRITE: FaultWords("what it would send is not complete", _ASK_AGAIN),
 })
 
 

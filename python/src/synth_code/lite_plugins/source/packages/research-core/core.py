@@ -13,6 +13,14 @@ from pathlib import Path
 from schema import FIELDS, require_arguments
 
 
+class RefusalError(ValueError):
+    """A refusal that says more than its code. `facts` go beside the code and never hold source text."""
+
+    def __init__(self, code, **facts):
+        super().__init__(code)
+        self.facts = facts
+
+
 def check(condition, reason):
     if not condition:
         raise ValueError(reason)

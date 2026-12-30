@@ -12,10 +12,24 @@ from ..plugin_sdk.runtime import LocalPluginHost
 def _answer(request: dict[str, object]) -> dict[str, object]:
     package = Path(str(request["package_path"]))
     verified = verify_bundle(package, expected_digest=str(request["revision"]))
+    plugin_id = verified.metadata.plugin_id
+    if plugin_id != request["package"]:
+        raise ValueError("staged package differs from the requested package")
     host = LocalPluginHost()
-    plugin_id = str(request["package"])
     host.load(package, approved_grants=verified.metadata.requested_grants.capabilities)
     try:
+        if "trigger" in request:
+            message = request["message"]
+            manifest = host.get_manifest(plugin_id)
+            triggers = [item for item in manifest.triggers if item.event_type == message["name"]]
+            if (
+                len(triggers) != 1
+                or triggers[0].id != request["trigger"]
+                or tuple(triggers[0].target_roles) != (request["role"],)
+            ):
+                raise ValueError("unexpected trigger")
+            (delivery,) = host.dispatch_event(message["name"], message, dedupe_key=request["operation"])
+            return {"status": delivery.status}
         state = host.project(plugin_id, str(request["projection"]), request["state"], request["events"])
         return {"state": state}
     finally:

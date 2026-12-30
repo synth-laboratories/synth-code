@@ -129,6 +129,39 @@ struct NativeDataPanel: Equatable, Sendable {
   let rows: [Row]
   let scale: Double
 
+  /// Distinguish genuine failure labels ("failed", "error: timeout", "exit 1") from numeric metrics
+  /// whose label starts with "err" or "fail" (e.g. "error 0.02", "error rate 0.03%", "err = 0.01").
+  static func valueIndicatesFailure(_ value: String) -> Bool {
+    let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !lower.isEmpty else { return false }
+    if lower == "unscored" || lower.hasPrefix("exit ") || lower.hasPrefix("timeout")
+      || lower.hasPrefix("timed out")
+    {
+      return true
+    }
+    let hasNumericMetric: (String) -> Bool = { rest in
+      let cleaned = rest.trimmingCharacters(in: CharacterSet(charactersIn: " :=-"))
+      if cleaned.hasPrefix("rate ") || cleaned.hasPrefix("rate:") || cleaned.hasPrefix("bound") {
+        return true
+      }
+      guard let first = cleaned.first else { return false }
+      return first.isNumber || first == "." || first == "+" || first == "-"
+    }
+    if lower == "err" || lower == "error" || lower == "fail" || lower == "failed" || lower == "failure" {
+      return true
+    }
+    for prefix in ["error", "err", "failure", "failed", "fail"] {
+      if lower.hasPrefix(prefix) {
+        let rest = String(lower.dropFirst(prefix.count))
+        guard let next = rest.first, next == " " || next == ":" || next == "=" || next == "-" else {
+          continue
+        }
+        return !hasNumericMetric(rest)
+      }
+    }
+    return false
+  }
+
   private static let failedStatuses: Set<String> = [
     "failed", "errored", "error", "timeout", "timed_out",
     "cancelled", "canceled", "unscored", "refused",
@@ -178,12 +211,7 @@ struct NativeDataPanel: Equatable, Sendable {
       let exitCode = fields["exit_status"]?.doubleValue ?? fields["exit_code"]?.doubleValue
       let hasFailedExit = exitCode.map { $0.isFinite && $0 != 0 } ?? false
       let rawString = fields["value"]?.stringValue
-      let stringIndicatesFailure = rawString.map { value in
-        let lower = value.lowercased()
-        return lower.hasPrefix("fail") || lower.hasPrefix("err")
-          || lower.hasPrefix("exit ") || lower.hasPrefix("timeout")
-          || lower.hasPrefix("timed out") || lower == "unscored"
-      } ?? false
+      let stringIndicatesFailure = rawString.map(Self.valueIndicatesFailure) ?? false
       let isFailed =
         Self.failedStatuses.contains(rawStatus)
         || hasFailedExit

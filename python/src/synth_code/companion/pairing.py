@@ -10,6 +10,8 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from .. import session
+from ..agent_accounts import PROVIDER_ROUTES, SYNTH
+from ..model_routes import model_route, provider_routes
 from ..review_agents import review_agent
 from .storage import Closed, Local, digest, key
 
@@ -18,6 +20,7 @@ Sha = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
 Count = Annotated[int, Field(ge=0, le=2**63-1)]
 Checkpoint = Literal["kickoff", "draft_ready"]
 READ_TOOLS = ("advisor_read", "advisor_list", "advisor_count")
+_REGISTERED_PROVIDERS = frozenset(PROVIDER_ROUTES.values())
 
 
 class Agreement(Closed):
@@ -31,7 +34,7 @@ class Agreement(Closed):
     spec_date: Id
     spec_revision: Id
     spec_sha256: Sha
-    provider: Literal["inkling-2-mini", "chatgpt-subscription"]
+    provider: Literal["inkling-2-mini", "chatgpt-subscription", "morph-subscription", "reflection-subscription", "on-device"]
     model: Id
     roots: list[str] = Field(max_length=8)
     cap_micros: Count
@@ -49,11 +52,17 @@ class Agreement(Closed):
             raise ValueError("checkpoint_duplicated")
         if self.questions and not self.roots:
             raise ValueError("questions_require_evidence")
-        if self.provider == "chatgpt-subscription":
-            if self.cap_micros != 0 or not self.subscription_steps:
-                raise ValueError("subscription_quota_required")
-        elif self.subscription_steps or self.model != "inkling-2-mini":
-            raise ValueError("metered_binding_invalid")
+        if self.provider not in _REGISTERED_PROVIDERS or provider_routes(self.provider) is None:
+            raise ValueError("provider_invalid")
+        if model_route(self.provider, self.model) is None:
+            if self.provider == SYNTH.provider:
+                raise ValueError("metered_binding_invalid")
+            raise ValueError("model_invalid")
+        if self.provider == SYNTH.provider:
+            if self.subscription_steps:
+                raise ValueError("metered_binding_invalid")
+        elif self.cap_micros != 0 or not self.subscription_steps:
+            raise ValueError("subscription_quota_required")
         return self
 
 

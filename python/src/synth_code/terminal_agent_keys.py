@@ -100,6 +100,12 @@ def agent_key(
     """
     if not panels.focused or panels.group not in ("side", "subagents") or draft:
         return None
+    if panels.group == "side" and not panels.detail and key == "u" and panels.selected and client.viewer is None:
+        panels.focused = False
+        return AgentKeyOutcome(draft=f"/agents disable {message_name(panels.selected)}")
+    if panels.group == "side" and not panels.detail and key in ("p", "d"):
+        panels.focused = False
+        return AgentKeyOutcome(draft="/providers" if key == "p" else "/agents all")
     if key == STOP_KEY and (stop := panels.stoppable()) is not None:
         name, turn = stop
         return AgentKeyOutcome(live.request_cancel(worker, client, turn, None, says=f"Stopping {name}"))

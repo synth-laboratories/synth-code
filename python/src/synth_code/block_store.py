@@ -19,9 +19,11 @@ from .blocks import (
     BlockEvent,
     BlockId,
     BlockRefused,
+    DataChanged,
     MethodName,
     Outcome,
     Panel,
+    Pill,
     Refused,
     Request,
     Stage,
@@ -124,7 +126,8 @@ def restore(surface: SurfaceId, title: str, payload: Mapping[str, object]) -> Bl
     for part in (view.filter, view.sort):
         if part is not None and (wrong := misfit(fresh, part)) is not None:
             raise BlockRefused(BlockCode.VIEW_CORRUPT, Stage.RESTORE, wrong)
-    return replace(fresh, view=view, answers=tuple(map(decode_answer, saved["answers"])))
+    return replace(fresh, view=view, answers=tuple(map(decode_answer, saved["answers"])),
+                   pill=Pill.decode(payload.get("pill")))
 
 
 def is_current(record: SurfaceRecord) -> bool:
@@ -141,8 +144,11 @@ def is_current(record: SurfaceRecord) -> bool:
 def _seal(record: SurfaceRecord, block: Block) -> SurfaceRecord:
     """Put the block beside its rows, and refuse text that the graph's secret filter would change."""
     projected = project(block)
-    sealed = replace(record, payload={**record.to_dict()["payload"], "block": projected})
-    if sealed.to_dict()["payload"]["block"] != projected:
+    kept = {name: value for name, value in record.to_dict()["payload"].items() if name != "pill"}
+    wanted = {"block": projected, **({} if block.pill is None else {"pill": block.pill.to_json()})}
+    sealed = replace(record, payload=kept | wanted)
+    saved = sealed.to_dict()["payload"]
+    if any(saved[name] != value for name, value in wanted.items()):
         raise BlockRefused(BlockCode.TEXT_SECRET, Stage.STORE, "The text looks like it holds a secret")
     return sealed
 
@@ -210,6 +216,26 @@ class BlockStore:
             return _seal(fresh, outcome.block), outcome
 
         return self._rewrite(surface, ActorKind.AGENT, step)
+
+    def opened(self, record: SurfaceRecord) -> None:
+        """RECORD was just registered: its first rows are news to a script like every later one."""
+        block = load(record)
+        self._changes.append(BlockChange(ActorKind.AGENT, record, block, (DataChanged(block.id, block.data_revision),)))
+
+    def settle_pills(self) -> None:
+        """Drop each pill's face that is about older rows, once the scripts had their turn to say a new one."""
+        def step(record: SurfaceRecord) -> tuple[SurfaceRecord, Outcome]:
+            block = load(_live(record, SurfaceId(record.surface_id)))
+            return _seal(record, replace(block, pill=None)), Outcome(block)
+
+        for record in self.graph.list_surfaces():
+            if is_core_panel(record) and "pill" in record.payload:
+                try:
+                    block = load(record)
+                except BlockRefused:
+                    continue  # Its panel names the fault. No face is read from it.
+                if block.pill is None or block.pill.about != block.data_revision:
+                    self._rewrite(SurfaceId(record.surface_id), ActorKind.SYSTEM, step)
 
     def take_changes(self) -> tuple[BlockChange, ...]:
         """Every change with events since the last take, in order. The script host reads them here."""

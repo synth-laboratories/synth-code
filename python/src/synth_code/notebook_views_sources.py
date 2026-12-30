@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -119,6 +119,8 @@ class Claim:
     complete: int
     mean_delta: int | float | None
     standard_error: int | float | None = None
+    paired_interval: Mapping[str, object] | None = None
+    reported_ci: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,7 +250,10 @@ def _claim(saved: Mapping[str, object]) -> Claim:
         return Claim(ClaimState.INCONCLUSIVE, pairs, complete, None)
     assert isinstance(mean, (int, float))
     state = ClaimState.IMPROVEMENT if mean > 0 else ClaimState.REGRESSION if mean < 0 else ClaimState.NO_CHANGE
-    return Claim(state, pairs, complete, mean, saved["standard_error"])  # type: ignore[arg-type]
+    # Keep reported and calculated intervals distinct. They describe every
+    # paired observation, even while the view shows a subset of the rows.
+    return Claim(state, pairs, complete, mean, saved["standard_error"],  # type: ignore[arg-type]
+                 saved.get("paired_interval"), saved.get("reported_ci"))  # type: ignore[arg-type]
 
 
 _TRIAL_STATUS = {"failed": Absence.FAILED, "missing": Absence.MISSING}
@@ -417,7 +422,7 @@ def _dump_read(read: _Read) -> str:
         ],
         "split": read.split,
         "claim": None if claim is None else [str(claim.state), claim.pairs, claim.complete, claim.mean_delta,
-                                           claim.standard_error],
+                                           claim.standard_error, claim.paired_interval, claim.reported_ci],
     })
 
 
@@ -435,8 +440,13 @@ def _load_read(raw: str) -> _Read:
             )
             for row in data["rows"]
         )
-        claim = data["claim"]
-        return _Read(rows, data["split"], None if claim is None else Claim(ClaimState(claim[0]), *claim[1:]))
+        stored = data["claim"]
+        claim = None if stored is None else Claim(ClaimState(stored[0]), *stored[1:])
+        # Older snapshots calculated identical endpoints for a constant difference.
+        # Only change the projection. Keep the stored bytes and any reported interval.
+        if claim is not None and claim.standard_error == 0 and claim.paired_interval is not None:
+            claim = replace(claim, paired_interval=None)
+        return _Read(rows, data["split"], claim)
     except (ValueError, KeyError, TypeError) as exc:
         raise ViewError(
             ViewErrorCode.STORAGE, ViewStage.STORE, "kept rows are damaged", cause=type(exc).__name__

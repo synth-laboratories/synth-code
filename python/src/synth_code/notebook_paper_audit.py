@@ -7,12 +7,16 @@ import json
 import os
 import re
 import unicodedata
+from dataclasses import asdict
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from .notebook_evidence import EvidencePin, EvidenceStatus, EvidenceStore
+from .notebook_conjecture import DeclarationRole, witnessed_by
+from .notebook_evidence import EvidencePin, EvidenceRelation, EvidenceStatus, EvidenceStore
 from .notebook_evidence_source import EvidenceError, SourceMissing
+from .notebook_lean_assumptions import AssumptionState, WitnessTarget, stored_assumptions
+from .notebook_outline import block_metadata
 from .notebook_paper import (
     _EXTENSIONS,
     _MAX_FILES,
@@ -27,13 +31,23 @@ from .notebook_paper import (
     relative,
 )
 from .notebook_paper_audit_inputs import Unchecked, UncheckedCode, experiment_run_inputs, lean_catalog
+from .notebook_paper_authors import author_notices
 from .notebook_paper_bib import ENTRIES_LEFT, NOT_TEXT, bib_cite, bib_search, parse_bib, project_bib
+from .notebook_paper_blocks import SAFE_GRAPHIC_PATH
 from .notebook_paper_evidence import _EV_REF, _pin_status_map
-from .notebook_paper_insert import _SAFE_GRAPHIC_PATH, insert_apply, insert_preview
+from .notebook_paper_insert import insert_apply, insert_preview
 from .notebook_paper_refs import lean_references
-from .notebook_project import NotebookProject, _open_root
+from .notebook_paper_scope import QuestionState, question_source, question_state
+from .notebook_project import NotebookProject, ProjectSnapshot, _open_root
 from .notebook_theory import _project_receipts
-from .notebook_theory_epistemic import epistemic_summary
+from .notebook_theory_epistemic import (
+    AxiomState,
+    CompileState,
+    claim_block,
+    current_judgment,
+    epistemic_summary,
+    latest_receipt,
+)
 
 __all__ = [
     "AuditKind",
@@ -64,6 +78,12 @@ _DANGEROUS_TEX_RE = re.compile(
 _INPUT_BRACED_SCAN = re.compile(r"\\(?:input|include)\s*\{([^{}\n]{1,1024})\}")
 _INPUT_BARE_SCAN = re.compile(r"\\input[ \t]+([^\s%{}\n]{1,1024})")
 _BIB_UNCHECKED = {NOT_TEXT: UncheckedCode.BIB_NOT_TEXT, ENTRIES_LEFT: UncheckedCode.BIB_ENTRIES_LEFT}
+
+
+_QUESTION_LABELS = {
+    QuestionState.CHANGED: "Assumptions changed",
+    QuestionState.MISSING: "Question missing",
+}
 
 
 class AuditStatus(StrEnum):
@@ -163,6 +183,112 @@ def _issue(
     }
 
 
+def _check_pinned_review(
+    snapshot: ProjectSnapshot, receipts: dict[str, dict[str, Any]], pin: EvidencePin, file: str, line: int, target: str
+) -> dict[str, Any] | None:
+    """A review recorded after its check was pinned: the pin, and so the paper, still says the earlier one."""
+    if pin.kind != "formal" or pin.run_id not in receipts:
+        return None
+    if current_judgment(snapshot, receipts[pin.run_id]) in (None, pin.review):
+        return None
+    label = "Correspondence review changed"
+    return _issue(AuditKind.STALE_EVIDENCE_REF, file, line, target, "review_changed", label)
+
+
+def _check_question(
+    snapshot: ProjectSnapshot, raw_line: str, file: str, line: int, unchecked: Unchecked
+) -> dict[str, Any] | None:
+    """Assumptions that the paper took from a question which now states others, or is gone."""
+    source = question_source(raw_line)
+    if source is None:
+        return None
+    state = question_state(snapshot, source)
+    if state is QuestionState.NOT_RECORDED:
+        unchecked.add(UncheckedCode.ASSUMPTIONS_NOT_RECORDED, f"{file}:{line}")
+    if state not in _QUESTION_LABELS:
+        return None
+    label = _QUESTION_LABELS[state]
+    return _issue(AuditKind.STALE_EVIDENCE_REF, file, line, source.block_id, state.value, label)
+
+
+def _check_pin_relation(
+    pin: EvidencePin, file: str, line: int, target: str
+) -> dict[str, Any] | None:
+    if pin.relation == EvidenceRelation.SUPPORTING:
+        return None
+    if pin.relation == EvidenceRelation.CONTRARY:
+        return _issue(
+            AuditKind.STALE_EVIDENCE_REF, file, line, target, "evidence_contrary",
+            "Contrary evidence", severity="error", detail={"relation": pin.relation},
+        )
+    if pin.relation == EvidenceRelation.FAILED:
+        return _issue(
+            AuditKind.STALE_EVIDENCE_REF, file, line, target, "evidence_failed",
+            "Failed evidence", severity="error", detail={"relation": pin.relation},
+        )
+    if pin.relation == EvidenceRelation.INCONCLUSIVE:
+        return _issue(
+            AuditKind.STALE_EVIDENCE_REF, file, line, target, "evidence_inconclusive",
+            "Inconclusive evidence", severity="warn", detail={"relation": pin.relation},
+        )
+    return _issue(
+        AuditKind.STALE_EVIDENCE_REF, file, line, target, f"evidence_{pin.relation}",
+        f"Evidence {pin.relation}", severity="warn", detail={"relation": pin.relation},
+    )
+
+
+def _is_counterexample_decl(
+    snapshot: ProjectSnapshot, block_id: str | None, target_file: str, decl_name: str
+) -> bool:
+    block = claim_block(snapshot, block_id)
+    if block is None:
+        return False
+    links = block_metadata(block).get("declaration_links", ())
+    return any(
+        isinstance(entry, dict)
+        and entry.get("file") == target_file
+        and entry.get("name") == decl_name
+        and entry.get("role") == DeclarationRole.COUNTEREXAMPLE.value
+        for entry in links
+    )
+
+
+def _assumptions_witnessed(
+    project: NotebookProject,
+    snapshot: ProjectSnapshot,
+    receipts: list[dict[str, Any]],
+    latest: dict[str, Any],
+    source_cache: dict[str, str | None],
+) -> bool:
+    plan = latest["preview"]
+    target = plan["target"]
+    block_id = plan.get("block_id")
+    block = claim_block(snapshot, block_id)
+    if block is None:
+        return False
+    links = block_metadata(block).get("declaration_links", ())
+    theorem = WitnessTarget(target["file"], target["name"])
+    ours_libs = (plan.get("tool_digest"), (plan.get("lean_project") or {}).get("compiled_stat_sha256"))
+    for w_file, w_name in {(entry.get("file"), entry.get("name")) for entry in links if isinstance(entry, dict)}:
+        if theorem not in witnessed_by(links, w_file, w_name):
+            continue
+        found = latest_receipt(receipts, file=w_file, name=w_name, block_id=block_id)
+        if found is None or asdict(theorem) not in found["preview"].get("witness_of", ()):
+            continue
+        theirs = found["preview"]
+        theirs_libs = (theirs.get("tool_digest"), (theirs.get("lean_project") or {}).get("compiled_stat_sha256"))
+        summary, _, _ = epistemic_summary(project, snapshot, found, source_cache=source_cache)
+        if (
+            summary["compiles"]["check_status"] == "checked"
+            and summary["compiles"]["state"] == CompileState.COMPILED
+            and summary["axioms"]["state"] == AxiomState.CLEAN
+            and plan["source_digests"].items() <= theirs["source_digests"].items()
+            and ours_libs == theirs_libs
+        ):
+            return True
+    return False
+
+
 def _check_lean_declaration(
     project: NotebookProject,
     snapshot,
@@ -171,8 +297,15 @@ def _check_lean_declaration(
     file: str,
     line: int,
     source_cache: dict[str, str | None],
+    *,
+    decl_file: str | None = None,
+    block_id: str | None = None,
 ) -> dict[str, Any] | None:
-    matching = [r for r in receipts if r["preview"]["target"]["name"] == decl_name]
+    matching = [
+        r for r in receipts
+        if r["preview"]["target"]["name"] == decl_name
+        and (decl_file is None or r["preview"]["target"]["file"] == decl_file)
+    ]
     if not matching:
         return _issue(
             AuditKind.UNVERIFIED_FORMAL_CLAIM,
@@ -189,6 +322,22 @@ def _check_lean_declaration(
     axioms = epistemic["axioms"]
     corr = epistemic["correspondence"]
     meta = {"receipt_id": latest["receipt_id"], "epistemic_summary": epistemic}
+    target_file = latest["preview"]["target"]["file"]
+    resolved_block = block_id or latest["preview"].get("block_id")
+    if (
+        epistemic["question_scope"].get("link_role") == DeclarationRole.COUNTEREXAMPLE.value
+        or _is_counterexample_decl(snapshot, resolved_block, target_file, decl_name)
+    ):
+        return _issue(
+            AuditKind.UNVERIFIED_FORMAL_CLAIM,
+            file,
+            line,
+            decl_name,
+            "counterexample_declaration",
+            "Declaration is a counterexample",
+            severity="error",
+            detail=meta,
+        )
     if compiles["state"] in {"stale", "unavailable"}:
         return _issue(
             AuditKind.UNVERIFIED_FORMAL_CLAIM,
@@ -233,6 +382,53 @@ def _check_lean_declaration(
             severity="error",
             detail=meta,
         )
+    try:
+        assumed = stored_assumptions(latest)
+    except ValueError:
+        return _issue(
+            AuditKind.UNVERIFIED_FORMAL_CLAIM,
+            file,
+            line,
+            decl_name,
+            "assumptions_unread",
+            "Assumptions unreadable",
+            severity="error",
+            detail=meta,
+        )
+    if assumed is not None and assumed.state not in {AssumptionState.NONE, AssumptionState.INHABITED}:
+        if assumed.state is AssumptionState.CONTRADICTION:
+            return _issue(
+                AuditKind.UNVERIFIED_FORMAL_CLAIM,
+                file,
+                line,
+                decl_name,
+                "assumptions_contradict",
+                "Assumptions contradict",
+                severity="error",
+                detail=meta,
+            )
+        if assumed.state is AssumptionState.UNREAD:
+            return _issue(
+                AuditKind.UNVERIFIED_FORMAL_CLAIM,
+                file,
+                line,
+                decl_name,
+                "assumptions_unread",
+                "Assumptions not read",
+                severity="error",
+                detail=meta,
+            )
+        if not _assumptions_witnessed(project, snapshot, receipts, latest, source_cache):
+            return _issue(
+                AuditKind.UNVERIFIED_FORMAL_CLAIM,
+                file,
+                line,
+                decl_name,
+                "unwitnessed_assumptions",
+                f"Assumptions not witnessed ({assumed.state.value})",
+                severity="error",
+                detail=meta,
+            )
     if corr["state"] == "unreviewed":
         return _issue(
             AuditKind.UNVERIFIED_FORMAL_CLAIM,
@@ -342,7 +538,7 @@ def _figure_exists_or_escape(
         or "\\" in clean
         or ":" in clean
         or "\0" in clean
-        or not _SAFE_GRAPHIC_PATH.fullmatch(clean)
+        or not SAFE_GRAPHIC_PATH.fullmatch(clean)
     ):
         return "outside_project_root"
     for cand in _candidates("includegraphics", clean, tex_path, mains):
@@ -399,6 +595,7 @@ def audit_manuscript(
     runs = experiment_run_inputs(owner, snapshot.project_id, unchecked)
     source_hashes: dict[str, str | None] = {}
     lean_receipts = _project_receipts(owner, snapshot.project_id) if owner.is_dir() else []
+    lean_by_id = {receipt["receipt_id"]: receipt for receipt in lean_receipts}
     lean_names = lean_catalog(project, unchecked) | {r["preview"]["target"]["name"] for r in lean_receipts}
     qualified_lean = {name for name in lean_names if "." in name}
     lean_cache: dict[str, str | None] = {}
@@ -419,8 +616,11 @@ def audit_manuscript(
     for path in target_paths:
         raw_text = tex_sources[path]
         static_text = _static_source(raw_text)
-        anchor_eids_seen: set[str] = set()
+        anchor_revs_seen: set[tuple[str, str]] = set()
         for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
+            question_issue = _check_question(snapshot, raw_line, path, line_no, unchecked)
+            if question_issue is not None:
+                add(question_issue)
             anchor = _SYNTH_EVIDENCE_RE.match(raw_line)
             if anchor:
                 ev_id, rev_prefix = anchor.group(1), anchor.group(2)
@@ -441,7 +641,8 @@ def audit_manuscript(
                     )
                 else:
                     head = chain[-1]
-                    anchor_eids_seen.add(head.evidence_id)
+                    if not rev_prefix or head.revision.startswith(rev_prefix.lower()):
+                        anchor_revs_seen.add((head.evidence_id, head.revision))
                     if head.withdrawn:
                         add(
                             _issue(
@@ -471,6 +672,8 @@ def audit_manuscript(
                             )
                         )
                     else:
+                        if rel_issue := _check_pin_relation(head, path, line_no, ev_id):
+                            add(rel_issue)
                         drift = _check_pin_experiment_drift(project, head, runs, source_hashes, unchecked)
                         if drift is not None:
                             code, changed = drift
@@ -525,16 +728,18 @@ def audit_manuscript(
                                     )
                                 )
                         if head.kind == "formal":
-                            rec = next(
-                                (r for r in lean_receipts if r["receipt_id"] == head.run_id),
-                                None,
-                            )
+                            rec = lean_by_id.get(head.run_id)
                             decl = rec["preview"]["target"]["name"] if rec else head.locator
+                            decl_file = rec["preview"]["target"]["file"] if rec else head.source_path
                             formal_issue = _check_lean_declaration(
-                                project, snapshot, lean_receipts, decl, path, line_no, lean_cache
+                                project, snapshot, lean_receipts, decl, path, line_no, lean_cache,
+                                decl_file=decl_file, block_id=head.block_id,
                             )
                             if formal_issue is not None:
                                 add(formal_issue)
+                            review_issue = _check_pinned_review(snapshot, lean_by_id, head, path, line_no, ev_id)
+                            if review_issue is not None:
+                                add(review_issue)
 
             for ev_match in _EV_REF.finditer(raw_line):
                 ref_id = ev_match.group(1)
@@ -554,7 +759,8 @@ def audit_manuscript(
                             severity="error",
                         )
                     )
-                elif pin.evidence_id not in anchor_eids_seen:
+                elif (pin.evidence_id, pin.revision) not in anchor_revs_seen:
+                    ev_target = f"ev:{pin.revision[:12]}"
                     drift = _check_pin_experiment_drift(project, pin, runs, source_hashes, unchecked)
                     cur = statuses[pin.revision]
                     if drift is not None:
@@ -564,7 +770,7 @@ def audit_manuscript(
                                 AuditKind.STALE_EVIDENCE_REF,
                                 path,
                                 line_no,
-                                f"ev:{pin.revision[:12]}",
+                                ev_target,
                                 code,
                                 (
                                     "Experiment parameters changed"
@@ -581,7 +787,7 @@ def audit_manuscript(
                                 AuditKind.STALE_EVIDENCE_REF,
                                 path,
                                 line_no,
-                                f"ev:{pin.revision[:12]}",
+                                ev_target,
                                 "revision_changed"
                                 if cur == EvidenceStatus.SUPERSEDED.value
                                 else f"evidence_{cur}",
@@ -589,6 +795,22 @@ def audit_manuscript(
                                 severity="error" if cur in {"missing", "withdrawn"} else "warn",
                             )
                         )
+                    else:
+                        if rel_issue := _check_pin_relation(pin, path, line_no, ev_target):
+                            add(rel_issue)
+                        if pin.kind == "formal":
+                            rec = lean_by_id.get(pin.run_id)
+                            decl = rec["preview"]["target"]["name"] if rec else pin.locator
+                            decl_file = rec["preview"]["target"]["file"] if rec else pin.source_path
+                            if formal_issue := _check_lean_declaration(
+                                project, snapshot, lean_receipts, decl, path, line_no, lean_cache,
+                                decl_file=decl_file, block_id=pin.block_id,
+                            ):
+                                add(formal_issue)
+                        if review_issue := _check_pinned_review(
+                            snapshot, lean_by_id, pin, path, line_no, ev_target
+                        ):
+                            add(review_issue)
 
             for decl_name in lean_references(raw_line, prose=raw_line, known=qualified_lean):
                 formal_issue = _check_lean_declaration(
@@ -664,6 +886,9 @@ def audit_manuscript(
     counts = {
         kind.value: sum(1 for item in issues if item["kind"] == kind.value) for kind in AuditKind
     }
+    claims = {name: chain[-1].block_id for name, chain in by_eid.items()} | {pin.revision: pin.block_id for pin in pins}
+    audited = {path: tex_sources[path] for path in target_paths}
+    notices = author_notices(project, owner, snapshot, audited, claims, unchecked)
     status = AuditStatus.ISSUES if issues else AuditStatus.CONSISTENT
     if status is AuditStatus.CONSISTENT and unchecked.wire():
         status = AuditStatus.INCOMPLETE
@@ -675,4 +900,5 @@ def audit_manuscript(
         "scanned_files": target_paths,
         "bib_warnings": bib_warnings,
         "issues": issues,
+        "notices": notices,
     }

@@ -57,6 +57,7 @@ class Scan:
     tokens: tuple[Token, ...]
     strings: tuple[Literal, ...]
     ambiguous: tuple[int, ...]
+    comments: tuple[tuple[int, int], ...]
 
 
 def _blank(text: str) -> str:
@@ -95,6 +96,7 @@ def scan(text: str) -> Scan:
     tokens: list[Token] = []
     strings: list[Literal] = []
     ambiguous: list[int] = []
+    comments: list[tuple[int, int]] = []
     offset = 0
     while offset < len(text):
         start = offset
@@ -107,6 +109,7 @@ def scan(text: str) -> Scan:
             else:
                 newline = text.find("\n", offset)
                 offset = len(text) if newline == -1 else newline
+            comments.append((start, offset))
             masked.append(_blank(text[start:offset]))
         elif raw := _RAW_STRING.match(text, offset):
             closing = '"' + raw.group(1)
@@ -156,4 +159,4 @@ def scan(text: str) -> Scan:
         else:
             masked.append(text[offset])
             offset += 1
-    return Scan("".join(masked), tuple(tokens), tuple(strings), tuple(ambiguous))
+    return Scan("".join(masked), tuple(tokens), tuple(strings), tuple(ambiguous), tuple(comments))

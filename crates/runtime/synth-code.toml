@@ -33,6 +33,10 @@ interrupt = []
 [temper.tools.core]
 allow = ["glyph_summarize", "run_bounded_comparison", "delegate_subagents", "queue_to", "playbook_promote", "playbook_strike", "memory_read",
   "resolve_handoff", "advance_review",
+  "schedule_wake", "cancel_wake",
+  "expand_subagent_capacity",
+  "update_plan",
+  "box_agent_status", "box_agent_launch",
   "monitor_create", "monitor_update", "monitor_delete", "monitor_list",
   "mcp_search", "mcp_describe", "mcp_call", # lane:mcpbridge (SYN-6466)
   "mcp_run", # lane:mcprun (SYN-6466)
@@ -55,6 +59,11 @@ allow = [
   "mcp_search", "mcp_describe", "mcp_call", "mcp_run", # lane:syn-6598 (pool only, read-only enforced in mcp_bridge & mcp_host)
   "agent_revise", "agent_rollback", # lane:revise (pool only: no shipped entry lists them; an owner-authored entry grants them)
 ]
+
+# One side agent's own grant, by its name, on top of the class. Only Advisor reads files: with a path
+# inside the opened folder, never a sensitive file (enforced: step_loop.rs, credential_read.rs).
+[temper.tools.advisor]
+allow = ["read_file", "count_bytes"]
 
 # Runtime-wide limits (SYN-6435, src/temper_config.rs). The values here mirror the generated
 # ceilings in limits.toml; a copy may set any key between 1 (0 for subagent counts) and

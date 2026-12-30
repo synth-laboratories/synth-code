@@ -7,7 +7,7 @@ window.Studio = (() => {
   const titles = {
     ask: "Ask", outline: "Outline", inbox: "Needs you", plan: "Plan and changes", review: "Review edits", access: "Agent access",
     palette: "Jump to", reading: "Reading view", graph: "Graph", source: "Files and changes", evidence: "Evidence", experiment: "Experiment",
-    theory: "Proof", views: "Views", widgets: "Agent tools", paper: "Paper", writeup: "Write-up", community: "Research brief", handoff: "Handoff", roam: "Roam import", tools: "Local tools"
+    theory: "Proof", views: "Views", widgets: "Agent tools", paper: "Paper", writeup: "Write-up", community: "Research brief", handoff: "Handoff", roam: "Roam import", history: "Version history", tools: "Local tools"
   };
   const shortcuts = [
     "ask", "graph", "evidence", "experiment", "theory", "paper", "handoff"
@@ -49,6 +49,12 @@ window.Studio = (() => {
       codex_auth_expired: "Codex session expired",
       codex_throttled: "Codex rate limited",
       codex_usage_limit_reached: "Codex usage limit reached",
+      core_sign_in_required: "Sign-in required",
+      model_closed: "This project's rule keeps its text from this model",
+      model_access_required: "Allow this model for the project first",
+      model_access_changed: "The companies behind this model have changed",
+      model_rule_unreadable: "The rules of your projects cannot be read, so nothing was sent",
+      sent_log_unusable: "The record of what was sent cannot be written, so nothing was sent",
       inkling_unauthenticated: "Synth sign-in required",
       inkling_session_expired: "Synth session expired",
       inkling_throttled: "Shoal rate limited",
@@ -71,6 +77,10 @@ window.Studio = (() => {
       python_prepared_invalid: "Preparation unreadable",
       model_input_limit: "Selection exceeds the local context limit",
       stale_selection: "The selection has changed",
+      stale_check: "Changed since the check",
+      lean_edit_outside_declaration: "Outside the declaration",
+      lean_edit_other_declaration: "More than this declaration",
+      lean_edit_unreadable: "Lean text unreadable",
       ambiguous_selection: "This excerpt occurs more than once",
       stale_project_revision: "New changes on disk",
       file_watch_unavailable: "File changes not followed",
@@ -81,6 +91,13 @@ window.Studio = (() => {
       place_not_in_source: "No source for this place",
       approval_changed: "The reviewed inputs have changed",
       project_changed: "Project changed",
+      concurrent_edit: "Project changed",
+      preview_missing: "Preview changed",
+      unsaved_text: "Unsaved text",
+      page_deleted: "Page deleted",
+      lines_on_another_page: "Lines now on another page",
+      lines_from_another_page: "Lines from another page",
+      the_day_has_another_page: "This day has another page",
       review_target_changed: "The review target changed on disk",
       native_file_changed: "New changes on disk",
       unsafe_owner: "Private storage unavailable",
@@ -150,7 +167,13 @@ window.Studio = (() => {
       swarms_bridge_brief_invalid: "Invalid investigation brief",
       swarms_bridge_receipt_invalid: "Invalid investigation receipt",
       swarms_bridge_not_found: "Investigation unavailable",
-      swarms_bridge_host_path_refused: "Host path refused"
+      swarms_bridge_host_path_refused: "Host path refused",
+      card_not_found: "Decision card unavailable",
+      card_action_not_found: "Card action unavailable",
+      card_stale_digest: "Decision target changed on disk",
+      card_invalid_params: "Invalid card request",
+      card_store_corrupt: "Decision log unreadable",
+      card_action_unsupported: "Card action unavailable"
     })[code] || error.message || "Action unavailable";
   }
   const ACTION_PAGES = new Set(["experiment","evidence","ask","paper","inbox","widgets","theory"]);
@@ -228,6 +251,12 @@ window.Studio = (() => {
   async function update(target) {
     const project = await callFor(target,"project/overview");
     if (session === target && project.id === target.project.id) target.project = project;
+    await readMacros(target);
+  }
+  // Formulas may use what the manuscript defines. One that cannot be read defines nothing, and the Paper page says why.
+  async function readMacros(target) {
+    const found = await callFor(target,"paper/macros").catch(() => null);
+    return session === target && NotebookMath.define((found?.sources || []).map(item => item.text));
   }
   // Files come, go and change their names in other programs. True: the list was another one than the page
   // shows, and the page is drawn again.
@@ -245,12 +274,19 @@ window.Studio = (() => {
     return false;
   }
   function navigateTo(target, name, patch = {}, fresh = false) {
+    // The app itself marks the words of the page: no panel opens, and the one before Jump to comes back.
+    if (target === session && name === "authors") {
+      return native("escapePalette",{},target).then(() => native("show",{name,patch},target));
+    }
     if (target !== session || !panels.has(name)) return;
     if ((position === "agents" && name !== "ask") ||
         (position === "inspector" && name === "ask" && target.sharedConversation)) {
       return native("show",{name,patch},target);
     }
-    if (name === "palette" && target.panel !== "palette") Object.assign(target,{previousPanel:target.panel,place:heldPlace()});
+    if (name === "palette" && target.panel !== "palette") {
+      dismissReview();
+      Object.assign(target,{previousPanel:target.panel,place:heldPlace()});
+    }
     if (position === "inspector" && name !== "palette") {
       void native("saveDraft",{key:"last-inspector",value:name},target);
     }
@@ -339,8 +375,7 @@ window.Studio = (() => {
     const close = button("×",() => native("close"),"quiet icon");
     close.title = "Hide inspector";
     close.setAttribute("aria-label","Hide inspector");
-    const find = button("⌘K",() => navigateTo(target,"palette"),"quiet");
-    find.title = "Jump to";
+    const find = button(titles.palette,() => navigateTo(target,"palette"),"quiet");
     find.addEventListener("mousedown",event => event.preventDefault()); // the page keeps the keyboard until the palette has it
     const head = row(picker,find,close);
     head.classList.add("top");
@@ -398,11 +433,29 @@ window.Studio = (() => {
     if (wanted || ending) void action(() => native("lean-watch",{on:!!wanted},target));
   }
   // `fresh` also reads the project again, behind the new page's own tab and "Loading…".
+  // Private previews are local to one rendering. Drop them before heldTyping
+  // can carry text between unrelated controls with the same field label.
+  let reviewEpoch = 0, reviewHidden = false, reviewTimer;
+  function dismissReview() {
+    clearTimeout(reviewTimer);
+    reviewEpoch++;
+    main.querySelector("[data-question-review]")?.remove();
+    const review = main.querySelector("dialog.question-review");
+    if (review) { review.close(); review.remove(); }
+  }
   async function render(reset = false, fresh = false) {
+    dismissReview();
     const target = session;
     if (!target) return;
     const panel = target.panel;
     const version = ++sequence;
+    const epoch = reviewEpoch;
+    const reviewActive = () => !reviewHidden && epoch === reviewEpoch && session === target && version === sequence;
+    function expireReview(expires, close) {
+      if (!reviewActive()) return;
+      clearTimeout(reviewTimer);
+      reviewTimer = setTimeout(() => { if (reviewActive()) close(); }, Math.max(0, expires * 1000 - Date.now()));
+    }
     const previous = reset ? 0 : main.scrollTop;
     const root = h("div",{class:"stack panel "+panel});
     const state = target.panels[panel] ||= {};
@@ -426,9 +479,9 @@ window.Studio = (() => {
       await native("changed",{},target);
       return refresh();
     };
-    const ask = selection => show("ask",{
+    const ask = (selection,intent="answer") => show("ask",{
       context:{revision:target.project.revision,...selection},plan:null,
-      intent:"answer",pendingTurn:null
+      intent,pendingTurn:null
     });
     const pdf = async (base64,page=1,callback=null,point=null) => {
       const id = uid();
@@ -445,7 +498,7 @@ window.Studio = (() => {
       if (version !== sequence) return;
       shown = JSON.stringify(target.project.files);
       await panels.get(panel)({
-        root,state,project:target.project,get selection() {return target.selection;},position,entering:reset,
+        root,state,reviewActive,expireReview,project:target.project,get selection() {return target.selection;},position,entering:reset,
         openFile:target.panels.source,
         h,row,button,status,card,field,detail,input,select,uid,
         call,show,ask,changed,refresh,reload,action,notice:notify,pdf,
@@ -455,6 +508,7 @@ window.Studio = (() => {
         active:() => session === target && target.panel===panel && version===sequence,
         community:target.community ? (operation,params={}) => native("community",{operation,...params},target) : null,
         repository:target.repository ? (operation,params={}) => native("repository",{operation,...params},target) : null,
+        questionFile:params => native("questionFile",{params},target),
         choose:(kind,suggestedName="") => native("choose",{kind,suggestedName},target),
         navigate:(pageID,blockID=null) => native("navigate",{pageID,blockID},target),
         switchMode:mode => native("mode",{mode},target),
@@ -468,7 +522,11 @@ window.Studio = (() => {
         focusThread:thread_id => native("thread",{thread_id},target),
         syncTree:(threads,active) => native("tree",{threads,active},target),
         beside:(pageID,blockID) => native("beside",{pageID,blockID},target),
-        ...(target.liveAgentBridge ? { sendToCodingAgent: handoff => native("sendToCodingAgent", { handoff }, target) } : {})
+        ...(target.liveAgentBridge ? { sendToCodingAgent: handoff => {
+          // Preserve the service receipt byte for byte. Format only its resolved selection for the draft.
+          const trial = handoff.selection?.kind === "trial" ? { trialQuote: NotebookQuote.text(handoff.selection) } : {};
+          return native("sendToCodingAgent", { handoff, ...trial }, target);
+        } } : {})
       });
     } catch (error) {
       if (version !== sequence) return;
@@ -477,7 +535,8 @@ window.Studio = (() => {
         panel === "tools" ? null : button("Local tools",() => show("tools"),"quiet"))));
     } finally { clearTimeout(loading); }
     if (version !== sequence) return;
-    typed?.(root);
+    if (!reviewActive()) root.querySelector("[data-question-review]")?.remove();
+    if (!root.querySelector("[data-question-review]")) typed?.(root);
     listed = shown;
     const focused = document.activeElement;
     const nextInput = root.querySelector("textarea[data-editor]");
@@ -524,6 +583,7 @@ window.Studio = (() => {
   }
   async function receive(evt) {
     if (evt.type === "init") {
+      dismissReview();
       position = evt.position;
       document.body.className = position;
       const key = JSON.stringify([evt.project.id,evt.project.path]);
@@ -540,7 +600,10 @@ window.Studio = (() => {
         if (initial!==session || initial.panel!=="palette" || initial.shown) return;
         if (panels.has(previous) && previous!=="ask" && (previous!=="community" || initial.community)) initial.panel = previous;
       }
-      if (initial===session) return render(false);
+      if (initial!==session) return;
+      await render(false);
+      if (await readMacros(initial)) return render(false);
+      return;
     }
     if (evt.type === "empty") {
       ++sequence; session = null;
@@ -581,9 +644,10 @@ window.Studio = (() => {
     if (evt.type === "pdf-closed") pdfCallbacks.delete(evt.id);
     if (evt.type === "notice") return notice(evt.message);
     if (evt.type === "stale") {
+      dismissReview();
       if (FILE_PAGES.has(target.panel)) { if (await lookAgain(target)) return; } else await update(target);
       if (target===session && !document.activeElement.matches("input,select,textarea") &&
-          ["inbox","review","ask","evidence","access","graph","views","widgets"].includes(target.panel)) return render();
+          ["inbox","review","ask","evidence","access","graph","views","widgets","history"].includes(target.panel)) return render();
     }
     if (evt.type === "anchor") {
       const historical=await callFor(target,"project/revision",{revision:evt.revision});
@@ -592,10 +656,11 @@ window.Studio = (() => {
       ++sequence;
       main.replaceChildren(card("Historical reference",status(evt.revision),
         h("h2",{},page.title),...page.blocks.filter(b=>!evt.blockID||evt.blockID===b.id)
-          .map(b=>h("p",{},b.text)),button("Back",()=>render(true))));
+          .map(b=>NotebookMath.prose(h,b.text)),button("Back",()=>render(true))));
     }
   }
   function ready() {
+    NotebookParts.copiesWith((text,from)=>native("copy",{text,...(from ? {from} : {})}));
     banner.addEventListener("click",()=>{banner.hidden=true;});
     window.addEventListener("unhandledrejection",ev=>notice(explain(ev.reason),"bad"));
     window.addEventListener("error",()=>notice("Panel failed to load","bad"));
@@ -608,11 +673,17 @@ window.Studio = (() => {
         await lookAgain(session);
       } finally { returning=false; }
     });
-    window.addEventListener("focus",back);
+    window.addEventListener("focus", () => {
+      if (main.querySelector("[data-question-review]")) return action(() => render());
+      return back();
+    });
     document.addEventListener("visibilitychange",()=>{
       if (!session) return;
       watchLean(session);
-      if (document.visibilityState!=="hidden") return back();
+      reviewHidden = document.visibilityState === "hidden";
+      if (reviewHidden) return dismissReview();
+      if (session.panel === "ask") return action(() => render());
+      return back();
     });
     document.addEventListener("mouseenter",event=>{ if (event.target===document.documentElement) return back(); },true);
     document.addEventListener("keydown",event => {
@@ -631,10 +702,6 @@ window.Studio = (() => {
         return;
       }
       if (event.key==="Escape" && !banner.hidden) { banner.hidden=true; return; }
-      if (event.metaKey && event.key.toLowerCase()==="k") {
-        event.preventDefault();
-        if (session) action(()=>native("show",{name:"palette"}));
-      }
     });
     for (const type of ["dragover","drop"]) document.addEventListener(type,e=>e.preventDefault());
     return action(()=>native("ready"));

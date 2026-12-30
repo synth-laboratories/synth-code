@@ -5,24 +5,65 @@ use super::probe_command::ScriptOperand;
 use super::{PROBE_STDERR_BYTES_MAX, SAFE_PATH, VerifiedScript, is_executable_file, sanitize_line};
 use crate::child_deadline::{Exit, Output, read_output, wait_exit};
 use std::ffi::OsString;
-use std::fs::{self, File, Permissions};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use super::socket_filter::SOCKET_FILTER;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const GROUP_CLEANUP_WAIT: Duration = Duration::from_millis(500);
 const GROUP_CLEANUP_POLL: Duration = Duration::from_millis(5);
 const STDERR_DRAIN_CHUNK: usize = 1_024;
+const DIR_CREATE_ATTEMPTS_MAX: usize = engine_core::limits::DIR_CREATE_ATTEMPTS_MAX;
+
+/// Linux `ENOSYS` is `38` (`0x26`) on both x86_64 and aarch64, whereas macOS `ENOSYS` is `78`
+/// (`0x4e`, which Linux interprets as `EREMCHG`).
+#[cfg(any(target_os = "linux", test))]
+const LINUX_ENOSYS: u8 = 0x26;
+#[cfg(any(target_os = "linux", test))]
+const MACOS_ENOSYS: u8 = 0x4e;
+#[cfg(any(target_os = "linux", test))]
+const BPF_INSN_BYTES: usize = 8;
+#[cfg(any(target_os = "linux", test))]
+const BPF_RET_ERRNO_MACOS_ENOSYS: [u8; BPF_INSN_BYTES] =
+    [0x06, 0x00, 0x00, 0x00, MACOS_ENOSYS, 0x00, 0x05, 0x00];
+#[cfg(any(target_os = "linux", test))]
+const BPF_RET_ERRNO_LINUX_ENOSYS: [u8; BPF_INSN_BYTES] =
+    [0x06, 0x00, 0x00, 0x00, LINUX_ENOSYS, 0x00, 0x05, 0x00];
+
+/// Normalize `SECCOMP_RET_ERRNO | ENOSYS` instructions in a BPF socket filter to Linux `ENOSYS`
+/// (`0x26` / 38) so bytecode generated on macOS (`0x4e`) never returns Linux `EREMCHG`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_enosys_socket_filter(rules: &[u8]) -> Vec<u8> {
+    assert_eq!(
+        rules.len() % BPF_INSN_BYTES,
+        0,
+        "seccomp BPF filter must be 8-byte instruction aligned"
+    );
+    let mut normalized = Vec::with_capacity(rules.len());
+    for insn in rules.chunks_exact(BPF_INSN_BYTES) {
+        if insn == BPF_RET_ERRNO_MACOS_ENOSYS {
+            normalized.extend_from_slice(&BPF_RET_ERRNO_LINUX_ENOSYS);
+        } else {
+            normalized.extend_from_slice(insn);
+        }
+    }
+    normalized
+}
 
 #[cfg(target_os = "macos")]
 const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 #[cfg(target_os = "linux")]
 const BWRAP_BIN: &str = "/usr/bin/bwrap";
+/// Bubblewrap reads its filter from a descriptor, which a shell can open for it.
+#[cfg(target_os = "linux")]
+const START_WITH_FILTER: &str = "exec 9<\"$1\" && shift && exec \"$@\"";
 
 #[cfg(target_os = "macos")]
 const MAC_SEATBELT_PROFILE: &str = r#"(version 1)
@@ -45,7 +86,17 @@ const MAC_SEATBELT_PROFILE: &str = r#"(version 1)
   (literal "/dev/zero"))
 (allow file-read-metadata)
 (allow file-write-data (literal "/dev/null"))
+(deny file-read* (regex #"/([.][sS][yY][nN][tT][hH]-[nN][oO][tT][eE][bB][oO][oO][kK]|[.][sS][yY][nN][tT][hH]-[eE][vV][iI][dD][eE][nN][cC][eE])/"))
+(deny file-read-data file-read-xattr file-write* (regex #"/([.][sS][yY][nN][tT][hH]-[nN][oO][tT][eE][bB][oO][oO][kK]|[.][sS][yY][nN][tT][hH]-[eE][vV][iI][dD][eE][nN][cC][eE])(/|$)"))
 "#;
+
+fn private_file(path: &Path) -> io::Result<fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
 
 static NEXT_PROBE_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -62,14 +113,30 @@ impl EphemeralProbeDir {
         let spawn_err = |err: io::Error| ProbeObservationError::ProbeSpawnFailed {
             cause: sanitize_line(&err.to_string()),
         };
-        let nonce = NEXT_PROBE_NONCE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("sc-probe-{}-{nonce}", std::process::id()));
-        fs::create_dir_all(&root).map_err(spawn_err)?;
-        fs::set_permissions(&root, Permissions::from_mode(0o700)).map_err(spawn_err)?;
+        let mut created_root = None;
+        for _ in 0..DIR_CREATE_ATTEMPTS_MAX {
+            let nonce = NEXT_PROBE_NONCE.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                std::env::temp_dir().join(format!("sc-probe-{}-{nonce}", std::process::id()));
+            match DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    created_root = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(spawn_err(err)),
+            }
+        }
+        let root = created_root.ok_or_else(|| {
+            spawn_err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "probe_temp_dir_exhausted",
+            ))
+        })?;
         let root_real = fs::canonicalize(&root).map_err(spawn_err)?;
         let (tmpdir, staged_dir) = (root_real.join("tmp"), root_real.join("staged"));
-        fs::create_dir(&tmpdir).map_err(spawn_err)?;
-        fs::create_dir(&staged_dir).map_err(spawn_err)?;
+        DirBuilder::new().mode(0o700).create(&tmpdir).map_err(spawn_err)?;
+        DirBuilder::new().mode(0o700).create(&staged_dir).map_err(spawn_err)?;
         let mut guard = Self {
             root: root_real,
             tmpdir,
@@ -78,7 +145,7 @@ impl EphemeralProbeDir {
         };
         if let Some(verified) = script {
             let file_path = guard.staged_dir.join("probe_script");
-            let mut file = File::create(&file_path).map_err(spawn_err)?;
+            let mut file = private_file(&file_path).map_err(spawn_err)?;
             file.write_all(&verified.bytes).map_err(spawn_err)?;
             file.sync_all().map_err(spawn_err)?;
             drop(file);
@@ -105,6 +172,7 @@ impl Drop for EphemeralProbeDir {
 #[cfg(target_os = "macos")]
 pub(super) fn build_sandboxed_command(
     workspace_real: &Path,
+    closed: &[PathBuf],
     rel_cwd: Option<&str>,
     ephemeral: &EphemeralProbeDir,
     argv: &[String],
@@ -138,6 +206,12 @@ pub(super) fn build_sandboxed_command(
         profile.push_str(concat!(
             r#"(allow file-read* (subpath (param "python_framework")))"#,
             "\n",
+        ));
+    }
+    for (index, folder) in closed.iter().enumerate() {
+        cmd.arg("-D").arg(param_kv(&format!("closed{index}="), folder));
+        profile.push_str(&format!(
+            "(deny file-read-data file-read-xattr (subpath (param \"closed{index}\")))\n"
         ));
     }
     cmd.args([
@@ -176,6 +250,7 @@ fn param_kv(prefix: &str, path: &Path) -> OsString {
 #[cfg(target_os = "linux")]
 pub(super) fn build_sandboxed_command(
     workspace_real: &Path,
+    closed: &[PathBuf],
     rel_cwd: Option<&str>,
     ephemeral: &EphemeralProbeDir,
     argv: &[String],
@@ -193,7 +268,22 @@ pub(super) fn build_sandboxed_command(
         Some(rel) if !rel.is_empty() => format!("/workspace/{rel}"),
         _ => "/workspace".to_owned(),
     };
-    let mut cmd = Command::new(BWRAP_BIN);
+    let mut cmd = match SOCKET_FILTER {
+        Some(rules) => {
+            let path = ephemeral.root.join("socket_filter");
+            let rules = linux_enosys_socket_filter(rules);
+            fs::write(&path, rules).map_err(|err| ProbeObservationError::ProbeSpawnFailed {
+                cause: sanitize_line(&err.to_string()),
+            })?;
+            let mut started = Command::new("/bin/sh");
+            started
+                .args(["-c", START_WITH_FILTER, "sh"])
+                .arg(path)
+                .args([BWRAP_BIN, "--seccomp", "9"]);
+            started
+        }
+        None => Command::new(BWRAP_BIN),
+    };
     cmd.args([
         "--unshare-all",
         "--die-with-parent",
@@ -230,6 +320,16 @@ pub(super) fn build_sandboxed_command(
         if Path::new(sys_dir).exists() {
             cmd.args(["--ro-bind", sys_dir, sys_dir]);
         }
+    }
+    // After the script, so that no mount opens a notebook again.
+    for folder in closed.iter().filter_map(|folder| folder.strip_prefix(workspace_real).ok()) {
+        // One labelled file, or a whole folder.
+        if workspace_real.join(folder).is_file() {
+            cmd.args(["--ro-bind", "/dev/null"]);
+        } else {
+            cmd.arg("--tmpfs");
+        }
+        cmd.arg(Path::new("/workspace").join(folder));
     }
     let inner = inner_argv(argv, resolved_prog, script_op, mounted_script.as_deref())?;
     cmd.args([
@@ -271,6 +371,7 @@ pub(super) fn build_sandboxed_command(
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) fn build_sandboxed_command(
     _workspace_real: &Path,
+    _closed: &[PathBuf],
     _rel_cwd: Option<&str>,
     _ephemeral: &EphemeralProbeDir,
     _argv: &[String],
@@ -572,4 +673,64 @@ fn stderr_preview(bytes: &[u8]) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("");
     sanitize_line(&redact_line(last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_probe_dir_is_created_atomically_with_0700_and_cleaned_up() -> anyhow::Result<()> {
+        let root_path = {
+            let dir = EphemeralProbeDir::create(None).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+            let root_mode = fs::symlink_metadata(&dir.root)?.permissions().mode() & 0o777;
+            let tmp_mode = fs::symlink_metadata(&dir.tmpdir)?.permissions().mode() & 0o777;
+            let staged_mode = fs::symlink_metadata(&dir.staged_dir)?.permissions().mode() & 0o777;
+            assert_eq!(root_mode, 0o700);
+            assert_eq!(tmp_mode, 0o500);
+            assert_eq!(staged_mode, 0o500);
+            dir.root.clone()
+        };
+        assert!(!root_path.exists(), "ephemeral dir must be removed on drop");
+        Ok(())
+    }
+
+    #[test]
+    fn linux_enosys_socket_filter_rewrites_macos_enosys_0x4e_to_linux_0x26() {
+        let sample = [
+            // SECCOMP_RET_ERRNO | 0x4e (macOS ENOSYS / Linux EREMCHG)
+            0x06, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x05, 0x00,
+            // SECCOMP_RET_ERRNO | 0x01 (EPERM) — must stay unchanged
+            0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x05, 0x00,
+            // SECCOMP_RET_ALLOW — must stay unchanged
+            0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x7f,
+        ];
+        let fixed = linux_enosys_socket_filter(&sample);
+        assert_eq!(&fixed[0..8], &BPF_RET_ERRNO_LINUX_ENOSYS);
+        assert_eq!(fixed[4], 38);
+        assert_eq!(&fixed[8..16], &sample[8..16]);
+        assert_eq!(&fixed[16..24], &sample[16..24]);
+        // Idempotent when already normalized.
+        assert_eq!(linux_enosys_socket_filter(&fixed), fixed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn probe_staging_is_exclusive_and_private() -> io::Result<()> {
+    let first = EphemeralProbeDir::create(None).map_err(|_| io::Error::other("probe staging"))?;
+    let second = EphemeralProbeDir::create(None).map_err(|_| io::Error::other("probe staging"))?;
+    assert_ne!(first.root, second.root);
+    assert_eq!(
+        fs::metadata(&first.root)?.permissions().mode() & 0o777,
+        0o700
+    );
+    let path = first.root.join("file");
+    let file = private_file(&path)?;
+    assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        private_file(&path).err().map(|refused| refused.kind()),
+        Some(io::ErrorKind::AlreadyExists)
+    );
+    Ok(())
 }

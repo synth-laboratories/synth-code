@@ -9,6 +9,9 @@ runs in a sandbox where it can start nothing but itself and write nothing.
 :class:`OwnRepository` is for a repository that Synth Code made and commits to. It refuses to run
 when the configuration holds a setting that neither git nor a plain remote writes.
 
+:class:`Outgoing` holds the commits that a person may let out. It gets them as a pack from the project, so no
+setting, attribute or hook of the project has a say in what is checked or in where it goes.
+
 ``tests/test_project_git.py`` fails when another module names git as a program.
 """
 
@@ -23,16 +26,18 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from functools import lru_cache
 from pathlib import Path
-from typing import Final
+from typing import BinaryIO, Final
 
+from . import bubblewrap, bubblewrap_filter
 from .limits import LIMITS
 
-__all__ = ("GitCode", "GitRead", "GitRefused", "GitReply", "GitStage", "OwnRepository", "ProjectRepository", "opened")
+__all__ = ("GitCode", "GitRead", "GitRefused", "GitReply", "GitStage", "Outgoing", "OwnRepository", "ProjectRepository", "Remote",
+           "opened", "outgoing", "outside_folders")
 
 
 class GitCode(StrEnum):
@@ -47,6 +52,7 @@ class GitCode(StrEnum):
     POINTER_INVALID = "git_folder_pointer_invalid"
     HEAD_INVALID = "git_head_invalid"
     SETTING_REFUSED = "git_setting_refused"
+    TOO_LARGE = "git_output_too_large"
 
 
 class GitStage(StrEnum):
@@ -78,6 +84,8 @@ class GitRead(Enum):
     BLOB = ("cat-file", "blob")
     STATUS = ("status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=all")
     DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3", "--ignore-submodules=all")
+    COMMIT = ("rev-parse", "--verify")
+    PACK = ("pack-objects", "--revs", "--stdout", "-q", "--delta-base-offset")
     CHANGED_PATHS = ("diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--ignore-submodules=all", "HEAD")
 
 
@@ -100,6 +108,17 @@ _PROGRAMS: Final = (
     else (Path("/usr/bin/git"), Path("/usr/local/bin/git"), Path("/bin/git"))
 )
 _SANDBOX: Final = Path("/usr/bin/sandbox-exec")
+_LINUX_RO_SYSTEM: Final = (
+    "/usr",
+    "/bin",
+    "/lib",
+    "/lib64",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/passwd",
+)
 _PROFILE: Final = "\n".join((
     "(version 1)",
     "(deny default)",
@@ -179,31 +198,62 @@ def _program() -> Path:
     raise GitRefused(GitCode.MISSING, GitStage.RUN, "no git at the system paths")
 
 
-def _confined(readable: Sequence[Path]) -> list[str]:
-    if sys.platform != "darwin":
-        return []
-    if not _SANDBOX.is_file():
-        raise GitRefused(GitCode.SANDBOX_MISSING, GitStage.RUN, str(_SANDBOX))
-    definitions = [part for index, place in enumerate(readable) for part in ("-D", f"place{index}={place}")]
-    rules = [f'(allow file-read* (subpath (param "place{index}")))' for index in range(len(readable))]
-    return [str(_SANDBOX), *definitions, "-p", "\n".join((_PROFILE, *rules))]
+def _confined(readable: Sequence[Path], *, folder: Path | None = None) -> list[str]:
+    if sys.platform == "darwin":
+        if not _SANDBOX.is_file():
+            raise GitRefused(GitCode.SANDBOX_MISSING, GitStage.RUN, str(_SANDBOX))
+        definitions = [part for index, place in enumerate(readable) for part in ("-D", f"place{index}={place}")]
+        rules = [f'(allow file-read* (subpath (param "place{index}")))' for index in range(len(readable))]
+        return [str(_SANDBOX), *definitions, "-p", "\n".join((_PROFILE, *rules))]
+    if sys.platform == "linux":
+        try:
+            bwrap = bubblewrap.require()
+        except bubblewrap.SandboxRefused as error:
+            raise GitRefused(GitCode.SANDBOX_MISSING, GitStage.RUN, str(error)) from error
+        argv = [
+            bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+            "--dev", "/dev", "--proc", "/proc",
+        ]
+        for system_path in _LINUX_RO_SYSTEM:
+            argv.extend(("--ro-bind-try", system_path, system_path))
+        argv.extend(("--tmpfs", "/tmp"))
+        for place in dict.fromkeys(Path(entry) for entry in readable):
+            bound = str(place)
+            argv.extend(("--ro-bind", bound, bound))
+        if folder is not None:
+            argv.extend(("--chdir", str(folder)))
+        argv.append("--")
+        return bubblewrap_filter.closed(argv)
+    raise GitRefused(GitCode.SANDBOX_MISSING, GitStage.RUN, f"unsupported platform: {sys.platform}")
 
 
 def _spawn(
     arguments: Sequence[str], *, stage: GitStage, folder: Path, environment: Mapping[str, str],
     seconds: float, bytes_max: int, readable: Sequence[Path] | None, flags: Sequence[str] = (),
-    errors: int = subprocess.DEVNULL,
+    errors: int = subprocess.DEVNULL, given: bytes | BinaryIO = b"", into: int | None = None, descriptors: Sequence[int] = (),
 ) -> GitReply:
-    """Start git once and read at most ``bytes_max``. ``readable`` is None only for our own repository."""
-    launcher = [] if readable is None else _confined(readable)
-    try:
-        process = subprocess.Popen(
-            [*launcher, str(_program()), *_FLAGS, *flags, *arguments], cwd=folder, env={**_ENVIRONMENT, **environment},
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
-        )
-    except OSError as error:
-        raise GitRefused(GitCode.START_FAILED, stage, f"errno {error.errno}") from error
+    """Start git once and read at most ``bytes_max``. ``readable`` is None only for our own repository. With ``into``
+    the output goes to that file, and ``bytes_max`` does not count."""
+    launcher = [] if readable is None else _confined(readable, folder=folder)
     deadline = time.monotonic() + seconds
+    with tempfile.TemporaryFile() if isinstance(given, bytes) else nullcontext(given) as entry:
+        if isinstance(given, bytes):
+            entry.write(given)
+            entry.seek(0)
+        try:
+            process = subprocess.Popen(
+                [*launcher, str(_program()), *_FLAGS, *flags, *arguments], cwd=folder, env={**_ENVIRONMENT, **environment},
+                stdin=entry, stdout=subprocess.PIPE if into is None else into, stderr=errors, pass_fds=descriptors,
+            )
+        except OSError as error:
+            raise GitRefused(GitCode.START_FAILED, stage, f"errno {error.errno}") from error
+    if into is not None:
+        with process:
+            try:
+                return GitReply(process.wait(timeout=seconds), b"", False)
+            except subprocess.TimeoutExpired as error:
+                process.kill()
+                raise GitRefused(GitCode.TIMED_OUT, stage, f"{arguments[0]} ran past {seconds} s") from error
     kept = bytearray()
     with process:
         assert process.stdout is not None
@@ -319,6 +369,19 @@ def _locate(root: Path, user: int) -> _Places:
     return _Places(root, private, shared)
 
 
+def outside_folders(root: Path) -> tuple[Path, ...]:
+    """The git folders of the repository whose work tree is ROOT, when they lie outside it: a linked work tree or a
+    submodule. Each names ROOT as its own, so a changed pointer opens nothing else. None when there is no such folder,
+    and none for a project inside a larger repository, whose history holds what lies outside the project.
+    """
+    real = root.resolve()
+    try:
+        places = _locate(real, os.getuid())
+    except (GitRefused, OSError):
+        return ()
+    return tuple(dict.fromkeys(place for place in (places.shared, places.private) if not place.is_relative_to(real)))
+
+
 def _write_private_folder(folder: Path, places: _Places) -> None:
     settings = _settings(places.shared, confined=True)
     values: dict[str, str] = {}
@@ -354,7 +417,18 @@ class ProjectRepository:
     _places: _Places
     _folder: Path
 
-    def read(self, command: GitRead, *arguments: str, seconds: float, bytes_max: int) -> GitReply:
+    def pack(self, commit: str, into: BinaryIO, *, seconds: float) -> None:
+        """Write COMMIT with all that it needs. Refuses a store with links: they could lead to another repository."""
+        objects = self._places.shared / "objects"
+        if any(entry.is_symlink() for folder in (objects, *(path for path in objects.iterdir() if path.is_dir()))
+               for entry in folder.iterdir()):
+            raise GitRefused(GitCode.LINKED, GitStage.LOCATE, "the object store holds a link")
+        reply = self.read(GitRead.PACK, seconds=seconds, bytes_max=0, given=f"{commit}\n".encode(), into=into.fileno())
+        if reply.status:
+            raise GitRefused(GitCode.EXITED, GitStage.RUN, "the commits are not all here", status=reply.status)
+
+    def read(self, command: GitRead, *arguments: str, seconds: float, bytes_max: int, given: bytes = b"",
+             into: int | None = None) -> GitReply:
         places = self._places
         objects = places.shared / "objects"
         # An alternates file makes git read another repository's objects. Without a store, a
@@ -363,7 +437,7 @@ class ProjectRepository:
             objects = self._folder / "objects"
         return _spawn(
             (*command.value, *arguments), stage=GitStage.RUN, folder=places.root, seconds=seconds,
-            bytes_max=bytes_max, readable=(places.root, places.private, places.shared, self._folder),
+            bytes_max=bytes_max, given=given, into=into, readable=(places.root, places.private, places.shared, self._folder),
             environment={
                 "GIT_DIR": str(self._folder),
                 "GIT_WORK_TREE": str(places.root),
@@ -429,3 +503,116 @@ class OwnRepository:
         if reply.status or reply.truncated:
             raise GitRefused(GitCode.EXITED, GitStage.RUN, f"{arguments[0]} exited {reply.status}: {detail}", status=reply.status)
         return reply.output
+
+
+_REMOTE_SCHEME: Final = re.compile(r"^[a-z][a-z0-9+.-]*://", re.ASCII)
+_OID: Final = re.compile(r"^[0-9a-f]{40,64}\Z", re.ASCII)
+
+
+@dataclass(frozen=True, slots=True)
+class Remote:
+    """Where commits go. PASSWORD is asked for each time git speaks to it, and git gets it through a pipe."""
+
+    url: str = field(repr=False)
+    password: Callable[[], str] | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            not self.url
+            or self.url.startswith("-")
+            or not _REMOTE_SCHEME.match(self.url)
+            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in self.url)
+        ):
+            raise ValueError("invalid remote url")
+
+    @property
+    def protocol(self) -> str:
+        return self.url.partition(":")[0]
+
+
+_REMOTE_FLAGS: Final = ("-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", f"core.hooksPath={os.devnull}")
+_USER: Final = "x-access-token"
+
+
+@dataclass(frozen=True, slots=True)
+class Outgoing:
+    """A private repository that holds commits of one project until they went out."""
+
+    folder: Path
+    seconds: float
+
+    def take(self, project: ProjectRepository, commit: str) -> None:
+        with tempfile.TemporaryFile() as pack:
+            project.pack(commit, pack, seconds=self.seconds)
+            pack.seek(0)
+            self._git("index-pack", "--stdin", bytes_max=_SETTINGS_BYTES_MAX, given=pack)
+
+    def has(self, commit: str) -> bool:
+        return self._run("cat-file", "-e", f"{commit}^{{commit}}", bytes_max=0).status == 0
+
+    def follows(self, commit: str, before: str) -> bool:
+        """Whether COMMIT keeps all that BEFORE has."""
+        if not _OID.fullmatch(commit) or not _OID.fullmatch(before):
+            raise ValueError("invalid commit object id")
+        return self._run("merge-base", "--is-ancestor", "--", before, commit, bytes_max=0).status == 0
+
+    def log(self, *arguments: str, commit: str, known: Sequence[str], bytes_max: int) -> bytes:
+        """`git log` of what COMMIT adds to the KNOWN commits, as this repository's own settings show it."""
+        revisions = "".join((f"{commit}\n", *(f"^{each}\n" for each in known))).encode()
+        return self._git("log", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-m", *arguments,
+                         "--ignore-missing", "--stdin", bytes_max=bytes_max, given=revisions)
+
+    def branches(self, remote: Remote) -> dict[str, str]:
+        """The commit of each branch of REMOTE."""
+        lines = self._git("ls-remote", "--heads", "--", remote.url, bytes_max=_SETTINGS_BYTES_MAX, remote=remote).decode().splitlines()
+        return {name.removeprefix("refs/heads/"): commit for commit, name in (line.split("\t", 1) for line in lines)}
+
+    def push(self, remote: Remote, branch: str, commit: str, before: str | None) -> None:
+        """Move BRANCH of REMOTE to COMMIT if it is still at BEFORE, None for a branch that does not exist."""
+        if not _OID.fullmatch(commit) or (before is not None and not _OID.fullmatch(before)):
+            raise ValueError("invalid commit object id")
+        name = f"refs/heads/{branch}"
+        self._git("push", "--porcelain", "--no-verify", "--no-signed", "--no-follow-tags", "--recurse-submodules=no",
+                  f"--force-with-lease={name}:{before or ''}", "--", remote.url, f"{commit}:{name}",
+                  bytes_max=_SETTINGS_BYTES_MAX, remote=remote)
+
+    def _git(self, *arguments: str, bytes_max: int, given: bytes | BinaryIO = b"", remote: Remote | None = None) -> bytes:
+        reply = self._run(*arguments, bytes_max=bytes_max, given=given, remote=remote)
+        if reply.truncated:
+            raise GitRefused(GitCode.TOO_LARGE, GitStage.RUN, f"{arguments[0]} gave more than {bytes_max} bytes")
+        if reply.status:
+            raise GitRefused(GitCode.EXITED, GitStage.RUN, f"{arguments[0]} exited {reply.status}", status=reply.status)
+        return reply.output
+
+    def _run(self, *arguments: str, bytes_max: int, given: bytes | BinaryIO = b"", remote: Remote | None = None) -> GitReply:
+        with _asked(self.folder, remote) as (environment, descriptors):
+            return _spawn(arguments, stage=GitStage.RUN, folder=self.folder, environment={"GIT_DIR": str(self.folder)} | environment,
+                          seconds=self.seconds, bytes_max=bytes_max, readable=None, flags=_REMOTE_FLAGS, given=given,
+                          descriptors=descriptors)
+
+
+@contextmanager
+def _asked(folder: Path, remote: Remote | None) -> Iterator[tuple[dict[str, str], tuple[int, ...]]]:
+    """How git reaches REMOTE. The password is in no argument, variable or file."""
+    if remote is None or remote.password is None:
+        yield ({} if remote is None else {"GIT_ALLOW_PROTOCOL": remote.protocol}), ()
+        return
+    out, into = os.pipe()
+    try:
+        with os.fdopen(into, "w", encoding="ascii") as pipe:
+            pipe.write(f"{remote.password()}\n")
+        ask = folder / "ask"
+        ask.write_text(f'#!/bin/sh\ncase "$1" in Username*) echo {_USER};; *) exec cat /dev/fd/{out};; esac\n', encoding="ascii")
+        ask.chmod(0o700)
+        yield {"GIT_ALLOW_PROTOCOL": remote.protocol, "GIT_ASKPASS": str(ask)}, (out,)
+    finally:
+        os.close(out)
+
+
+@contextmanager
+def outgoing(seconds: float) -> Iterator[Outgoing]:
+    """An empty one, which is gone afterwards. SECONDS is for each step of git."""
+    with tempfile.TemporaryDirectory(prefix="synth-out-") as name:
+        made = Outgoing(Path(name).resolve(strict=True), seconds)
+        made._git("init", "--bare", "--quiet", "--template=", str(made.folder), bytes_max=_SETTINGS_BYTES_MAX)
+        yield made

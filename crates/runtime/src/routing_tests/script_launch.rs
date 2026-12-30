@@ -155,8 +155,10 @@ fn script_launch_settles_started_and_wakes_core_on_finished_and_failed() -> Resu
         let tx = db.transaction()?;
         let core = ToolRegistry::for_edition().step_definitions(&tx, &crate::turn_steps::StepKey { run: RUN, turn: TURN, step: 0 }, "core")?;
         for name in ["script_launch", "script_result", "credential_list"] {
-            assert!(core.iter().any(|tool| tool.name == name), "missing core tool {name}");
+            assert!(crate::tool_groups::ToolGroup::Scripts.tools().contains(&name), "no group opens {name}");
+            assert!(crate::research_actions::definitions()?.iter().any(|tool| tool.name == name), "missing core tool {name}");
         }
+        assert!(core.iter().any(|tool| tool.name == crate::tool_groups::TOOL), "Core cannot open the script tools");
         drop(tx);
 
         let complete = launched(&mut db, &dir, "l1", &complete_op)?;

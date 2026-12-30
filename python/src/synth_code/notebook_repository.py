@@ -19,6 +19,7 @@ from pathlib import Path
 from .limits import LIMITS
 from .notebook_handoff import _derive, _inspect, _load
 from .notebook_handoff_archive import publish_bytes, read_selected
+from .share_check import Audience, Piece, ShareKind, Sharing, look, require
 
 __all__ = ("local",)
 
@@ -89,6 +90,17 @@ def _remember_transport(owner: Path, pin: dict, content: bytes) -> None:
     publish_bytes(original, content)
 
 
+def _sharing(project: Path, selected: Path, content: bytes, files: dict[str, bytes]) -> Sharing:
+    """The package as its files, so that a refusal names one. The first piece binds the archive itself, whose name is
+    where it lies; its packed bytes say nothing about secrets, and the files in it do."""
+    if not project.is_absolute():
+        raise ValueError("invalid_repository_project")
+    digest = hashlib.sha256(content).hexdigest()
+    pieces = (Piece(selected.name, f"SHA-256 {digest}\n".encode(), selected),
+              *(Piece(name, data) for name, data in sorted(files.items())))
+    return Sharing(ShareKind.REPOSITORY, project, Audience.PUBLIC, selected.name, pieces)
+
+
 def _source(owner: Path, selected: Path, received: bool, params: dict) -> dict:
     # Hold a single bounded read across validation and selection. The original
     # path is never reopened to obtain the bytes after checking them.
@@ -129,8 +141,11 @@ def _source(owner: Path, selected: Path, received: bool, params: dict) -> dict:
             _record(owner, f"snapshot-{release}", pin)
             publish_bytes(destination, content)
             return {"pin": pin, "snapshot": info}
+        sharing = _sharing(Path(params["project"]), selected, content, files)
         if params.get("expected") is not None:
             _same(selection, params["expected"], selection)
+            # The bytes leave this process only for the card that the person said yes to.
+            require(sharing, lambda _: _value(params["agreed"], _HASH))
             return {"bytes": base64.b64encode(content).decode("ascii")}
         parent = manifest["parent_revision"]
         upstream = ""
@@ -142,8 +157,10 @@ def _source(owner: Path, selected: Path, received: bool, params: dict) -> dict:
                 if pin["package_revision"] != parent:
                     raise ValueError("repository_parent_changed")
                 upstream = pin["release_id"]
+        card = look(sharing)
         return {
             "selection": selection,
+            "card": {"title": card.title, "text": card.text, "shown": card.shown},
             "parent": parent,
             "upstream": upstream,
             "authors": manifest["authors"],

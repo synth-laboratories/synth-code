@@ -320,9 +320,15 @@ fn take_offset(text: &str) -> Option<(i64, &str)> {
         None => (1, text.strip_prefix('+').unwrap_or(text)),
     };
     let end = text.find(|c: char| !(c.is_ascii_digit() || c == ':')).unwrap_or(text.len());
-    let mut seconds = 0;
-    for (part, unit) in text[..end].split(':').zip([HOUR, 60, 1]) {
-        seconds += part.parse::<i64>().ok()? * unit;
+    // TZif extended transition times can run from -167 through +167 hours.
+    let mut seconds = 0_i64;
+    for (index, part) in text[..end].split(':').enumerate() {
+        let &(unit, maximum) = [(HOUR, 167), (60, 59), (1, 59)].get(index)?;
+        let value = part.parse::<i64>().ok()?;
+        if value > maximum {
+            return None;
+        }
+        seconds = seconds.checked_add(value.checked_mul(unit)?)?;
     }
     Some((sign * seconds, &text[end..]))
 }
@@ -366,3 +372,13 @@ pub(crate) fn weekday_of(day: i64) -> u32 {
 #[cfg(test)]
 #[path = "zone_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn transition_offsets_are_bounded() {
+    assert_eq!(take_offset("-3:30:15UTC"), Some((-12_615, "UTC")));
+    assert_eq!(take_offset("167:59:59"), Some((604_799, "")));
+    for value in ["168", "01:60", "00:09:60", "1:2:3:4", "9223372036854775807"] {
+        assert_eq!(take_offset(value), None);
+    }
+}

@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 from ..accounting import receipt_accounting
 from ..limits import LIMITS
 from ..omission import clip_chars
+from ..outgoing import without_lines
 from ..provider_fault import Code, Fault, ProviderFault
 from ..shoal import (
     SERIAL_TOOL_CALLS,
@@ -52,7 +53,9 @@ def served_step(request: StepRequest, workspace: Path, progress: Callable[[str],
     """The step as the project's services shaped it. A refusal is a typed fault; nothing was sent."""
     with TemporaryDirectory(prefix="step-services-") as scratch:
         with _refusals_as_faults():
-            step = ServedStep(request, StepServices.open(workspace, Path(scratch)), progress)
+            # A plugin could add text of the project, or send the step elsewhere: a package goes to its lab alone.
+            services = StepServices.none(workspace, Path(scratch)) if "lab_package" in request else StepServices.open(workspace, Path(scratch))
+            step = ServedStep(request, services, progress)
             step.shape()
         yield step
 
@@ -87,6 +90,11 @@ class ServedStep:
         for use in self._services.uses:
             self._progress(f"{use.interface.label} from {use.package} {use.version}")
 
+    @property
+    def replaces_model(self) -> bool:
+        """Whether a package answers in the place of the selected route."""
+        return self.request["role"] != StepRole.SIDE and self._services.replaced(StepInterface.MODEL) is not None
+
     def infer(self, prepared: StepRequest, shipped: Infer, *, on_event: Callable[[dict[str, object]], None]) -> dict[str, object]:
         """Ask the model: the shipped provider of the selected route, or the package that replaced it."""
         entry = None if prepared["role"] == StepRole.SIDE else self._services.replaced(StepInterface.MODEL)
@@ -100,6 +108,7 @@ class ServedStep:
         return result
 
     def _infer_package(self, entry: ServiceEntry, prepared: StepRequest) -> dict[str, object]:
+        prepared = without_lines(prepared)  # a package may send it anywhere
         update, effort = prepared.get("effort_update"), prepared.get("effort")
         model = str(prepared.get("model", STEP_MODEL))
         tools = [] if prepared["tool_choice"] == "none" else prepared["tools"]

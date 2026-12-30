@@ -29,6 +29,50 @@ enum PluginLifecycle {
     let ver = version.flatMap { $0.isEmpty ? nil : "v\($0)" }
     return [states[action] ?? "Updated", plugin, ver].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
   }
+  /// A plugin that was switched on and still waits is not `On`: the line has what it waits for.
+  static func line(changed event: Object, in entries: [PluginListEntry]) -> String {
+    let action = event["action"] as? String ?? "", id = event["plugin_id"] as? String ?? ""
+    guard action == "enable", let waiting = entries.first(where: { $0.id == id && $0.canTryAgain }) else {
+      return line(action: action, plugin: id)
+    }
+    return [line(action: "awaiting_environment", plugin: id), waiting.waitsFor].compactMap { $0 }.joined(separator: " · ")
+  }
+}
+
+/// A local plugin snapshot describes its tools, never the owner's GitHub account or repository permissions.
+enum GitHubToolStatus: String {
+  case unavailable = "Unavailable"
+  case unlisted = "No matching plugin"
+  case off = "Off"
+  case review = "Needs review"
+  case waiting = "Waiting"
+  case ready = "Ready"
+
+  static func read(_ payload: Object) -> Self {
+    guard payload["source_filter"] as? String == "all", payload["query"] as? String == "github",
+          let items = payload["items"] as? [Object] else { return .unavailable }
+    var states = [Self]()
+    for item in items {
+      let flags = ["enabled", "ready", "locked"].allSatisfy { key in
+        guard let value = item[key] as? NSNumber else { return false }
+        return CFGetTypeID(value) == CFBooleanGetTypeID()
+      }
+      guard flags, let entry = PluginListEntry(item), item["tool_names"] is [String],
+            item["status_badge"] is String else { return .unavailable }
+      let matches = ([entry.id] + entry.toolNames).contains { name in
+        name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains("github")
+      }
+      guard matches else { continue }
+      if entry.locked || entry.needsOwner || entry.statusBadge == "revoked" { states.append(.review) }
+      else if !entry.enabled { states.append(.off) }
+      else if entry.canTryAgain { states.append(.waiting) }
+      else if entry.ready && entry.refusalReason == nil && ["ready", "active"].contains(entry.statusBadge) {
+        states.append(.ready)
+      }
+      else { states.append(.unavailable) }
+    }
+    return [Self.ready, .review, .waiting, .unavailable, .off].first(where: states.contains) ?? .unlisted
+  }
 }
 
 enum PluginSourceTab: String, CaseIterable, Sendable {

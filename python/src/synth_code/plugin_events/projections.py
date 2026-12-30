@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from synth_code_plugins._sdk.backend_process import BackendRefused, invoke_backend
 
 from ..limits import LIMITS
-from ..plugin_runtime.active_packages import ActivePackages, read_activation, stage_package
+from ..plugin_runtime.active_packages import Activation, ActivePackages, read_activation, stage_package
 from ..plugin_sdk.approvals import approves
 from ..plugin_sdk.bundle_models import InstalledPackageRecord
 from ..plugin_sdk.contracts import Capability, JsonObject, ProjectionContract
@@ -53,40 +53,65 @@ class Projections:
 
     def current(self, package: str, projection: str) -> ProjectionState:
         """The projection after every event in the journal now. Progress is kept page by page."""
-        record, declared = self._approved(package, projection)
+        record, declared, activation = self._approved(package, projection)
+        # Never hold flock across journal IPC or sandbox execution; serialize only state I/O.
         with one_writer(self._workspace, package, projection):
             try:
                 state = load_state(self._workspace, package, record.content_digest, projection, self._source)
             except (OSError, ValueError) as error:
                 raise EventRefused(EventCode.STATE_INVALID, package, 0, str(error)) from error
-            return self._advance(record, declared, state, None, save=True)
+        return self._advance(record, declared, state, None, activation=activation, save=True)
 
     def rebuilt(self, live: ProjectionState) -> ProjectionState:
         """The same projection computed again from the first event to ``live``'s cursor. Nothing is saved."""
-        record, declared = self._approved(live.package, live.projection)
+        record, declared, activation = self._approved(live.package, live.projection)
         start = replace(live, revision=record.content_digest, cursor=0, state=None)
-        return self._advance(record, declared, start, live.cursor, save=False)
+        return self._advance(record, declared, start, live.cursor, activation=activation, save=False)
 
     def _advance(
         self, record: InstalledPackageRecord, declared: ProjectionContract, state: ProjectionState,
-        until: int | None, *, save: bool,
+        until: int | None, *, activation: Activation, save: bool,
     ) -> ProjectionState:
+        def check_authority() -> None:
+            if read_activation(self._workspace) != activation:
+                # Preserve specific off / grant errors. An identical renewed grant also ends this read.
+                self._approved(record.plugin_id, declared.id)
+                raise EventRefused(EventCode.PACKAGE_CHANGED, record.plugin_id, state.cursor, "grant changed")
+
         with TemporaryDirectory(prefix="plugin-events-") as scratch:
             folder = Path(scratch).resolve() / "package"
             staged = False
             while until is None or state.cursor < until:
+                check_authority()
                 page = self._page(state, until)
+                check_authority()
                 if not page:
                     return state
                 wanted = [event for event in page if event.kind in declared.source_events]
                 if wanted and not staged:
                     self._stage(record, folder, state.cursor)
                     staged = True
+                    check_authority()
                 reduced = self._reduce(record, folder, state, wanted) if wanted else state.state
-                state = replace(state, cursor=page[-1].seq, state=reduced)
+                check_authority()
+                next_state = replace(state, cursor=page[-1].seq, state=reduced)
                 if save:
-                    self._approved(record.plugin_id, declared.id)
-                    save_state(self._workspace, state)
+                    with one_writer(self._workspace, record.plugin_id, declared.id):
+                        check_authority()
+                        try:
+                            persisted = load_state(
+                                self._workspace, record.plugin_id, record.content_digest, declared.id, self._source
+                            )
+                        except (OSError, ValueError) as error:
+                            raise EventRefused(EventCode.STATE_INVALID, record.plugin_id, state.cursor, str(error)) from error
+                        if persisted.cursor >= next_state.cursor:
+                            state = persisted
+                        else:
+                            save_state(self._workspace, next_state)
+                            state = next_state
+                else:
+                    state = next_state
+        check_authority()
         return state
 
     def _page(self, state: ProjectionState, until: int | None) -> list[JournalEvent]:
@@ -127,7 +152,7 @@ class Projections:
             raise EventRefused(EventCode.STATE_INVALID, record.plugin_id, state.cursor, "the state is not an object")
         return reduced
 
-    def _approved(self, package: str, projection: str) -> tuple[InstalledPackageRecord, ProjectionContract]:
+    def _approved(self, package: str, projection: str) -> tuple[InstalledPackageRecord, ProjectionContract, Activation]:
         """Read again before each page is saved, so a package that was turned off stops there."""
         activation = read_activation(self._workspace)
         active = None if activation is None else ActivePackages.decode(self._workspace, activation)
@@ -138,7 +163,8 @@ class Projections:
             raise EventRefused(EventCode.NOT_GRANTED, package, 0, "event_subscribe was not approved")
         for declared in active.manifests[package].projections:
             if declared.id == projection:
-                return record, declared
+                assert activation is not None
+                return record, declared, activation
         raise EventRefused(EventCode.PROJECTION_UNKNOWN, package, 0, projection)
 
     def _stage(self, record: InstalledPackageRecord, folder: Path, cursor: int) -> None:

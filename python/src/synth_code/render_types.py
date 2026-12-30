@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
-from rich.style import Style
+if TYPE_CHECKING:
+    from rich.style import Style
 
 __all__ = ["Attention", "DisplayRole", "NodePhase", "PanelState", "Row", "Span"]
 

@@ -34,7 +34,7 @@ class PermissionMode(Enum):
 _TITLES = {PermissionMode.MANUAL: "Manual", PermissionMode.YOLO: "YOLO"}
 _LABELS = {
     PermissionMode.MANUAL: "Manual · Approve proposed file edits",
-    PermissionMode.YOLO: "YOLO · Write and run commands in the workspace",
+    PermissionMode.YOLO: "YOLO · Write, run, send and spend without asking",
 }
 
 

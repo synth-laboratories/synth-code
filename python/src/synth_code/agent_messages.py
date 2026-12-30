@@ -20,6 +20,7 @@ MESSAGE_LABELS = {
     OwnerSteerStatus.CLAIMED: "Waiting",
     OwnerSteerStatus.DELIVERED: "Read",
     OwnerSteerStatus.NOT_DELIVERED: "Not delivered · it had finished",
+    OwnerSteerStatus.REJECTED: "Rejected",
     OwnerSteerStatus.WITHDRAWN: "Not delivered · it was stopped",
     OwnerSteerStatus.UNKNOWN: "Delivery unknown",
 }

@@ -1,0 +1,35 @@
+{
+ "schema": "synth.route-trust.v1",
+ "companies": [
+  {"id": "openai", "name": "OpenAI", "security": "high", "training": "assumed", "claims": "",
+   "source": "Owner's default for labs, 2026-12-24", "review_by": "2027-03-24"},
+  {"id": "anthropic", "name": "Anthropic", "security": "high", "training": "assumed", "claims": "",
+   "source": "Owner's default for labs, 2026-12-24", "review_by": "2027-03-24"},
+  {"id": "synth", "name": "Synth", "security": "lower", "training": "probably_not", "claims": "Free-plan text is kept in memory for a short time",
+   "source": "Owner's default for hosts, 2026-12-24; model_privacy.py, read 2026-12-11", "review_by": "2027-03-24"},
+  {"id": "openrouter", "name": "OpenRouter", "security": "lower", "training": "probably_not", "claims": "Synth asks for zero retention and no data collection",
+   "source": "Owner's default for hosts, 2026-12-24; openrouter.ai zero-retention guide, read 2026-12-11", "review_by": "2027-03-24"},
+  {"id": "prime-intellect", "name": "Prime Intellect", "security": "lower", "training": "probably_not", "claims": "",
+   "source": "Owner's default, 2026-12-24", "review_by": "2027-03-24"},
+  {"id": "morph", "name": "Morph", "security": "lower", "training": "probably_not", "claims": "",
+   "source": "Owner's default for hosts, 2026-12-24", "review_by": "2027-03-24"},
+  {"id": "reflection", "name": "Reflection AI", "security": "lower", "training": "probably_not", "claims": "",
+   "source": "Owner's default for hosts, 2026-12-25", "review_by": "2027-03-25"},
+  {"id": "this-mac", "name": "This Mac", "security": "this_mac", "training": "never", "claims": "Runs on 127.0.0.1 alone; text stays on this Mac",
+   "source": "On-device loopback engine, 2026-12-25", "review_by": "2027-03-25"},
+  {"id": "github", "name": "GitHub", "security": "unknown", "training": "unknown", "claims": "",
+   "source": "Waits for the owner's rating", "review_by": null}
+ ],
+ "routes": [
+  {"provider": "inkling-2-mini", "model": "inkling-2-mini", "companies": ["synth", "openrouter", "prime-intellect"]},
+  {"provider": "inkling-2-mini", "model": "ember-1.1", "companies": ["synth", "unknown"]},
+  {"provider": "chatgpt-subscription", "model": null, "companies": ["openai"]},
+  {"provider": "morph-subscription", "model": null, "companies": ["morph"]},
+  {"provider": "reflection-subscription", "model": null, "companies": ["reflection"]},
+  {"provider": "reflection", "model": null, "companies": ["reflection"]},
+  {"provider": "on-device", "model": null, "companies": ["this-mac"]},
+  {"provider": "openai", "model": null, "companies": ["openai"]},
+  {"provider": "anthropic", "model": null, "companies": ["anthropic"]},
+  {"provider": "openrouter", "model": null, "companies": ["openrouter", "unknown"]}
+ ]
+}

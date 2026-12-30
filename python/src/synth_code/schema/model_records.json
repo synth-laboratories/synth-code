@@ -143,7 +143,7 @@
   "description": null,
   "visibility": {
    "hidden": false,
-   "default": false,
+   "default": true,
    "lifecycle": "active"
   },
   "authorization": {
@@ -160,7 +160,7 @@
     "xhigh",
     "max"
    ],
-   "default": null,
+   "default": "medium",
    "rejected": [
     "none"
    ]
@@ -211,7 +211,7 @@
   "description": null,
   "visibility": {
    "hidden": false,
-   "default": true,
+   "default": false,
    "lifecycle": "active"
   },
   "authorization": {
@@ -643,6 +643,654 @@
   },
   "commercial": {
    "funding_source": "chatgpt_subscription",
+   "price_units": null,
+   "privacy_policy_ref": null
+  }
+ },
+ {
+  "identity": {
+   "provider_id": "morph-subscription",
+   "model_id": "morph-dsv41flash-1214"
+  },
+  "display_name": "Morph DeepSeek V4.1",
+  "description": null,
+  "visibility": {
+   "hidden": false,
+   "default": true,
+   "lifecycle": "active"
+  },
+  "authorization": {
+   "authorized": false,
+   "availability": "unavailable",
+   "authority_source": "provider_advisory",
+   "reason_detail": "bundled documentation does not grant route eligibility"
+  },
+  "efforts": {
+   "supported": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "default": "medium",
+   "rejected": []
+  },
+  "service_tiers": {
+   "supported": [
+    "standard"
+   ],
+   "default": "standard"
+  },
+  "modalities": {
+   "inputs": [
+    "text"
+   ],
+   "outputs": [
+    "text"
+   ]
+  },
+  "features": {
+   "streaming": "unknown",
+   "tool_calling": "unknown",
+   "structured_output": "unknown",
+   "parallel_tool_calls": "unknown"
+  },
+  "limits": {
+   "context_tokens": 131072,
+   "max_input_tokens": null,
+   "max_output_tokens": 65536,
+   "step_output_tokens": 32768,
+   "auto_compaction_threshold_tokens": null,
+   "long_context_threshold_tokens": null,
+   "wire_enforces_output_limit": "supported"
+  },
+  "commercial": {
+   "funding_source": "byok",
+   "price_units": null,
+   "privacy_policy_ref": null
+  }
+ },
+ {
+  "identity": {
+   "provider_id": "morph-subscription",
+   "model_id": "morph-dsv41flash-1214-fast"
+  },
+  "display_name": "Morph DeepSeek V4.1 Fast",
+  "description": null,
+  "visibility": {
+   "hidden": false,
+   "default": false,
+   "lifecycle": "active"
+  },
+  "authorization": {
+   "authorized": false,
+   "availability": "unavailable",
+   "authority_source": "provider_advisory",
+   "reason_detail": "bundled documentation does not grant route eligibility"
+  },
+  "efforts": {
+   "supported": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "default": "medium",
+   "rejected": []
+  },
+  "service_tiers": {
+   "supported": [
+    "standard"
+   ],
+   "default": "standard"
+  },
+  "modalities": {
+   "inputs": [
+    "text"
+   ],
+   "outputs": [
+    "text"
+   ]
+  },
+  "features": {
+   "streaming": "unknown",
+   "tool_calling": "unknown",
+   "structured_output": "unknown",
+   "parallel_tool_calls": "unknown"
+  },
+  "limits": {
+   "context_tokens": 131072,
+   "max_input_tokens": null,
+   "max_output_tokens": 65536,
+   "step_output_tokens": 32768,
+   "auto_compaction_threshold_tokens": null,
+   "long_context_threshold_tokens": null,
+   "wire_enforces_output_limit": "supported"
+  },
+  "commercial": {
+   "funding_source": "byok",
+   "price_units": null,
+   "privacy_policy_ref": null
+  }
+ },
+ {
+  "identity": {
+   "provider_id": "morph-subscription",
+   "model_id": "morph-glm53-744b"
+  },
+  "display_name": "Morph GLM 5.3 744B",
+  "description": null,
+  "visibility": {
+   "hidden": false,
+   "default": false,
+   "lifecycle": "active"
+  },
+  "authorization": {
+   "authorized": false,
+   "availability": "unavailable",
+   "authority_source": "provider_advisory",
+   "reason_detail": "bundled documentation does not grant route eligibility"
+  },
+  "efforts": {
+   "supported": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "default": "medium",
+   "rejected": []
+  },
+  "service_tiers": {
+   "supported": [
+    "standard"
+   ],
+   "default": "standard"
+  },
+  "modalities": {
+   "inputs": [
+    "text"
+   ],
+   "outputs": [
+    "text"
+   ]
+  },
+  "features": {
+   "streaming": "unknown",
+   "tool_calling": "unknown",
+   "structured_output": "unknown",
+   "parallel_tool_calls": "unknown"
+  },
+  "limits": {
+   "context_tokens": 131072,
+   "max_input_tokens": null,
+   "max_output_tokens": 65536,
+   "step_output_tokens": 32768,
+   "auto_compaction_threshold_tokens": null,
+   "long_context_threshold_tokens": null,
+   "wire_enforces_output_limit": "supported"
+  },
+  "commercial": {
+   "funding_source": "byok",
+   "price_units": null,
+   "privacy_policy_ref": null
+  }
+ },
+ {
+  "identity": {
+   "provider_id": "morph-subscription",
+   "model_id": "morph-glm53-744b-fast"
+  },
+  "display_name": "Morph GLM 5.3 744B Fast",
+  "description": null,
+  "visibility": {
+   "hidden": false,
+   "default": false,
+   "lifecycle": "active"
+  },
+  "authorization": {
+   "authorized": false,
+   "availability": "unavailable",
+   "authority_source": "provider_advisory",
+   "reason_detail": "bundled documentation does not grant route eligibility"
+  },
+  "efforts": {
+   "supported": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "default": "medium",
+   "rejected": []
+  },
+  "service_tiers": {
+   "supported": [
+    "standard"
+   ],
+   "default": "standard"
+  },
+  "modalities": {
+   "inputs": [
+    "text"
+   ],
+   "outputs": [
+    "text"
+   ]
+  },
+  "features": {
+   "streaming": "unknown",
+   "tool_calling": "unknown",
+   "structured_output": "unknown",
+   "parallel_tool_calls": "unknown"
+  },
+  "limits": {
+   "context_tokens": 131072,
+   "max_input_tokens": null,
+   "max_output_tokens": 65536,
+   "step_output_tokens": 32768,
+   "auto_compaction_threshold_tokens": null,
+   "long_context_threshold_tokens": null,
+   "wire_enforces_output_limit": "supported"
+  },
+  "commercial": {
+   "funding_source": "byok",
+   "price_units": null,
+   "privacy_policy_ref": null
+  }
+ },
+ {
+  "identity": {
+   "provider_id": "morph-subscription",
+   "model_id": "morph-kimik31"
+  },
+  "display_name": "Morph Kimi K3.1",
+  "description": null,
+  "visibility": {
+   "hidden": false,
+   "default": false,
+   "lifecycle": "active"
+  },
+  "authorization": {
+   "authorized": false,
+   "availability": "unavailable",
+   "authority_source": "provider_advisory",
+   "reason_detail": "bundled documentation does not grant route eligibility"
+  },
+  "efforts": {
+   "supported": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "default": "medium",
+   "rejected": []
+  },
+  "service_tiers": {
+   "supported": [
+    "standard"
+   ],
+   "default": "standard"
+  },
+  "modalities": {
+   "inputs": [
+    "text"
+   ],
+   "outputs": [
+    "text"
+   ]
+  },
+  "features": {
+   "streaming": "unknown",
+   "tool_calling": "unknown",
+   "structured_output": "unknown",
+   "parallel_tool_calls": "unknown"
+  },
+  "limits": {
+   "context_tokens": 131072,
+   "max_input_tokens": null,
+   "max_output_tokens": 65536,
+   "step_output_tokens": 32768,
+   "auto_compaction_threshold_tokens": null,
+   "long_context_threshold_tokens": null,
+   "wire_enforces_output_limit": "supported"
+  },
+  "commercial": {
+   "funding_source": "byok",
+   "price_units": null,
+   "privacy_policy_ref": null
+  }
+ },
+ {
+  "identity": {
+   "provider_id": "morph-subscription",
+   "model_id": "morph-kimik31-fast"
+  },
+  "display_name": "Morph Kimi K3.1 Fast",
+  "description": null,
+  "visibility": {
+   "hidden": false,
+   "default": false,
+   "lifecycle": "active"
+  },
+  "authorization": {
+   "authorized": false,
+   "availability": "unavailable",
+   "authority_source": "provider_advisory",
+   "reason_detail": "bundled documentation does not grant route eligibility"
+  },
+  "efforts": {
+   "supported": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "default": "medium",
+   "rejected": []
+  },
+  "service_tiers": {
+   "supported": [
+    "standard"
+   ],
+   "default": "standard"
+  },
+  "modalities": {
+   "inputs": [
+    "text"
+   ],
+   "outputs": [
+    "text"
+   ]
+  },
+  "features": {
+   "streaming": "unknown",
+   "tool_calling": "unknown",
+   "structured_output": "unknown",
+   "parallel_tool_calls": "unknown"
+  },
+  "limits": {
+   "context_tokens": 131072,
+   "max_input_tokens": null,
+   "max_output_tokens": 65536,
+   "step_output_tokens": 32768,
+   "auto_compaction_threshold_tokens": null,
+   "long_context_threshold_tokens": null,
+   "wire_enforces_output_limit": "supported"
+  },
+  "commercial": {
+   "funding_source": "byok",
+   "price_units": null,
+   "privacy_policy_ref": null
+  }
+ },
+ {
+  "identity": {
+   "provider_id": "morph-subscription",
+   "model_id": "morph-qwen4-35b-a3b"
+  },
+  "display_name": "Morph Qwen 4 35B",
+  "description": null,
+  "visibility": {
+   "hidden": false,
+   "default": false,
+   "lifecycle": "active"
+  },
+  "authorization": {
+   "authorized": false,
+   "availability": "unavailable",
+   "authority_source": "provider_advisory",
+   "reason_detail": "bundled documentation does not grant route eligibility"
+  },
+  "efforts": {
+   "supported": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "default": "medium",
+   "rejected": []
+  },
+  "service_tiers": {
+   "supported": [
+    "standard"
+   ],
+   "default": "standard"
+  },
+  "modalities": {
+   "inputs": [
+    "text"
+   ],
+   "outputs": [
+    "text"
+   ]
+  },
+  "features": {
+   "streaming": "supported",
+   "tool_calling": "supported",
+   "structured_output": "supported",
+   "parallel_tool_calls": "supported"
+  },
+  "limits": {
+   "context_tokens": 131072,
+   "max_input_tokens": null,
+   "max_output_tokens": 65536,
+   "step_output_tokens": 32768,
+   "auto_compaction_threshold_tokens": null,
+   "long_context_threshold_tokens": null,
+   "wire_enforces_output_limit": "supported"
+  },
+  "commercial": {
+   "funding_source": "byok",
+   "price_units": null,
+   "privacy_policy_ref": null
+  }
+ },
+ {
+  "identity": {
+   "provider_id": "reflection-subscription",
+   "model_id": "Beam-501B-A23B"
+  },
+  "display_name": "Beam 1.0",
+  "description": null,
+  "visibility": {
+   "hidden": false,
+   "default": true,
+   "lifecycle": "active"
+  },
+  "authorization": {
+   "authorized": false,
+   "availability": "unavailable",
+   "authority_source": "provider_advisory",
+   "reason_detail": "bundled documentation does not grant route eligibility"
+  },
+  "efforts": {
+   "supported": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "default": "max",
+   "rejected": [
+    "none"
+   ]
+  },
+  "service_tiers": {
+   "supported": [
+    "standard"
+   ],
+   "default": "standard"
+  },
+  "modalities": {
+   "inputs": [
+    "text"
+   ],
+   "outputs": [
+    "text"
+   ]
+  },
+  "features": {
+   "streaming": "unknown",
+   "tool_calling": "unknown",
+   "structured_output": "unknown",
+   "parallel_tool_calls": "unknown"
+  },
+  "limits": {
+   "context_tokens": 1048576,
+   "max_input_tokens": null,
+   "max_output_tokens": 131072,
+   "step_output_tokens": 32768,
+   "auto_compaction_threshold_tokens": null,
+   "long_context_threshold_tokens": null,
+   "wire_enforces_output_limit": "supported"
+  },
+  "commercial": {
+   "funding_source": "byok",
+   "price_units": null,
+   "privacy_policy_ref": null
+  }
+ },
+ {
+  "identity": {
+   "provider_id": "on-device",
+   "model_id": "Inkling-2-Mini-UD-Q4_K_M"
+  },
+  "display_name": "Inkling 2 Mini (on this Mac)",
+  "description": null,
+  "visibility": {
+   "hidden": false,
+   "default": true,
+   "lifecycle": "active"
+  },
+  "authorization": {
+   "authorized": false,
+   "availability": "unavailable",
+   "authority_source": "provider_advisory",
+   "reason_detail": "bundled documentation does not grant route eligibility"
+  },
+  "efforts": {
+   "supported": [
+    "low",
+    "medium",
+    "high"
+   ],
+   "default": "low",
+   "rejected": []
+  },
+  "service_tiers": {
+   "supported": [
+    "standard"
+   ],
+   "default": "standard"
+  },
+  "modalities": {
+   "inputs": [
+    "text"
+   ],
+   "outputs": [
+    "text"
+   ]
+  },
+  "features": {
+   "streaming": "supported",
+   "tool_calling": "supported",
+   "structured_output": "unknown",
+   "parallel_tool_calls": "unknown"
+  },
+  "limits": {
+   "context_tokens": null,
+   "max_input_tokens": null,
+   "max_output_tokens": 32768,
+   "step_output_tokens": 32768,
+   "auto_compaction_threshold_tokens": null,
+   "long_context_threshold_tokens": null,
+   "wire_enforces_output_limit": "supported"
+  },
+  "commercial": {
+   "funding_source": "local",
+   "price_units": null,
+   "privacy_policy_ref": null
+  }
+ },
+ {
+  "identity": {
+   "provider_id": "on-device",
+   "model_id": "Inkling-2-Mini-DFlash2"
+  },
+  "display_name": "Inkling 2 Mini DFlash2 (on this Mac)",
+  "description": null,
+  "visibility": {
+   "hidden": true,
+   "default": false,
+   "lifecycle": "shut_down"
+  },
+  "authorization": {
+   "authorized": false,
+   "availability": "shut_down",
+   "authority_source": "provider_advisory",
+   "reason_detail": "bundled documentation does not grant route eligibility"
+  },
+  "efforts": {
+   "supported": [],
+   "default": null,
+   "rejected": []
+  },
+  "service_tiers": {
+   "supported": [
+    "standard"
+   ],
+   "default": "standard"
+  },
+  "modalities": {
+   "inputs": [
+    "text"
+   ],
+   "outputs": [
+    "text"
+   ]
+  },
+  "features": {
+   "streaming": "supported",
+   "tool_calling": "supported",
+   "structured_output": "unknown",
+   "parallel_tool_calls": "unknown"
+  },
+  "limits": {
+   "context_tokens": 1048576,
+   "max_input_tokens": null,
+   "max_output_tokens": 32768,
+   "step_output_tokens": 32768,
+   "auto_compaction_threshold_tokens": null,
+   "long_context_threshold_tokens": null,
+   "wire_enforces_output_limit": "supported"
+  },
+  "commercial": {
+   "funding_source": "local",
    "price_units": null,
    "privacy_policy_ref": null
   }

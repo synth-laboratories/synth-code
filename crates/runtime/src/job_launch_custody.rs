@@ -186,6 +186,17 @@ fn open_core_turn(tx: &Transaction, run: &str) -> Result<Option<String>> {
     ).optional()?)
 }
 
+/// Core's turn that was open when the job was launched whose end is the fact at `settled`.
+pub(crate) fn launched_by(db: &Connection, run: &str, settled: i64) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT core_turn FROM launcher_job_custody_v1 WHERE run=?1 AND terminal_seq=?2",
+            params![run, settled],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
+}
 
 #[derive(Debug, Serialize)]
 struct Receipt<'a> {

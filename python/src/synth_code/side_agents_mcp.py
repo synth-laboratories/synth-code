@@ -3,22 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import fcntl
 import json
 import math
 import os
-from collections.abc import AsyncIterator, Iterator, Sequence
+import sys
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from uuid import UUID, uuid4
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
+from mcp.types import CallToolResult, ToolAnnotations
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -32,6 +32,7 @@ from .advisor_outbox import AdvisorOutbox, OutboxMessage
 from .advisor_sandbox import SandboxRefused, side_inference
 from .advisor_spend_cap import (
     SpendCapError,
+    SpendCapExceededError,
     SpendCapLedger,
     format_shoal_max_charge_usd,
     usd_to_micros_ceil,
@@ -40,7 +41,6 @@ from .block_mcp import block_tools
 from .client import Client, Rejected
 from .edition import Feature, require_feature
 from .history import events
-from .limits import LIMITS
 from .outside_panel_server import PanelServer
 from .outside_panels import STATE_FILE, run_key, run_state_dir
 from .panel_mux_runner import (
@@ -51,12 +51,7 @@ from .panel_mux_runner import (
     TrustState,
 )
 from .panel_proposal import PanelPrograms
-from .panel_screenshot import (
-    DEFAULT_MAX_SCREENSHOT_BYTES,
-    capture_multiplexer_overview_screenshot,
-    capture_panel_screenshot,
-    validate_png_bytes,
-)
+from .panel_screenshot import DEFAULT_MAX_SCREENSHOT_BYTES
 from .redact import redact
 from .review_agents import AdvisorProfile, Role, agent_digest, review_agent
 from .scoped_root_reader import (
@@ -66,10 +61,15 @@ from .scoped_root_reader import (
     ScopedRootReader,
 )
 from .session import connect, starter, validate_message
+from .side_agents_panel_capture import (
+    build_panel_screenshot_result,
+    build_panel_snapshot_result,
+)
 from .side_grant import GrantRefused
 from .subscriptions import BINDINGS
 
 if TYPE_CHECKING:
+    from .mcp_serve_workspace import WorkspaceMcpStore, WorkspaceProfile
     from .notebook_mcp import NotebookGrantBinding
 
 __all__ = [
@@ -87,6 +87,7 @@ __all__ = [
     "open_binding_spend_ledger",
     "panel_mux_state_path",
     "require_active_binding",
+    "require_review_budget",
     "review_result_for",
     "revoke_binding",
     "run_state_dir",
@@ -404,6 +405,19 @@ def require_active_binding(client: Client) -> BindReceipt | None:
     if receipt is not None and receipt.status == "revoked":
         raise _revoked_error(receipt)
     return receipt
+
+
+def require_review_budget(binding: BindReceipt | None) -> None:
+    """A queue acknowledgment carries neither a cost ceiling nor a settlement receipt."""
+    if binding is None or binding.spend_cap_usd_micros is None:
+        return
+    if binding.spend_cap_usd_micros == 0:
+        raise SpendCapExceededError("No review budget remains")
+    raise SpendCapError(
+        "This session has a spend cap, and a review has no price before it runs, so nothing was sent. "
+        "Connect without a cap to allow reviews.",
+        code="spend_cap_unpriced",
+    )
 
 
 def revoke_binding(client: Client, *, reason: str | None = None) -> BindReceipt:
@@ -811,8 +825,51 @@ def serve(
     advisor_profile: str = "evidence",
     inference_grant: Path | None = None,
     confined: bool = False,
+    workspace_objects: bool = False,
+    workspace_store: WorkspaceMcpStore | None = None,
+    workspace_profile: WorkspaceProfile | None = None,
+    protocol_version: str | None = None,
+    read_only: bool = False,
+    workspace_from_env: bool = True,
+    http: bool = False,
+    port: int | None = None,
 ) -> None:
-    """Bind once, then serve review requests, bind status, and outbox receipts over stdio."""
+    """Serve a standalone workspace or bind one review run over stdio."""
+    if http or port is not None:
+        require_feature(Feature.MCP)
+        from .mcp_cli_support import resolve_serve_mcp_http_options
+
+        try:
+            http, port = resolve_serve_mcp_http_options(http=http, port=port)
+        except ValueError as exc:
+            raise BindingRefused(str(exc)) from exc
+        if not workspace_objects or client.run != "main" or roles is not None or structured_verifier or notebook_grant is not None:
+            raise BindingRefused("--http requires standalone --workspace-objects")
+        if spend_cap_usd is not None or spend_cap_usd_micros is not None:
+            raise BindingRefused("Standalone HTTP cannot accept a review budget")
+    if workspace_objects or workspace_store is not None:
+        require_feature(Feature.MCP)
+        if client.run == "main" and roles is None and not structured_verifier and notebook_grant is None:
+            from .mcp_cli_support import resolve_serve_mcp_runtime_options
+            from .mcp_serve_workspace import serve_standalone_workspace_mcp
+
+            if inference_grant is not None or confined or read_only_roots or host or thread_id or attempt_id or spec_digest:
+                raise BindingRefused("Standalone workspace serving cannot accept review binding options")
+            try:
+                root, version, passive = resolve_serve_mcp_runtime_options(
+                    workspace, protocol_version=protocol_version, read_only=read_only, workspace_from_env=workspace_from_env,
+                )
+            except (ValueError, OSError, RuntimeError) as exc:
+                raise BindingRefused("Invalid standalone workspace or protocol version") from exc
+            if workspace_store is not None and workspace_store.workspace != root:
+                raise BindingRefused("Standalone store belongs to a different workspace")
+            serve_standalone_workspace_mcp(
+                root, workspace_store=workspace_store, workspace_profile=workspace_profile,
+                protocol_version=version, read_only=passive or http, http=http, port=port,
+            )
+            return
+    if read_only or protocol_version is not None:
+        raise BindingRefused("--read-only and --protocol-version require standalone --workspace-objects")
     selected = sorted(set(roles or ["advisor"]))
     if structured_verifier and "advisor" not in selected:
         raise BindingRefused("Structured verification requires enabling Advisor")
@@ -838,6 +895,9 @@ def serve(
             revision,
             structured_verifier,
             notebook_grant=notebook_grant,
+            workspace_objects=workspace_objects,
+            workspace_store=workspace_store,
+            workspace_profile=workspace_profile,
         )
 
 
@@ -894,6 +954,23 @@ def enqueue_verifier_result(
     )
 
 
+_Tool = TypeVar("_Tool")
+# What an outside agent has to know on Linux only.
+_PANEL_CONNECTION = """On Linux a `rune_app` program finds its panel on standard input: that socket is connected already,
+        `SYNTH_PANEL_MUX_SOCK` is `fd:0`, and the program opens no Unix socket itself."""
+
+
+def _told_on_linux(note: str) -> Callable[[_Tool], _Tool]:
+    """NOTE at the end of a tool's description, where it is true."""
+
+    def told(tool: _Tool) -> _Tool:
+        if sys.platform == "linux":
+            tool.__doc__ = f"{tool.__doc__}\n        {note}\n"
+        return tool
+
+    return told
+
+
 def build_server(
     client: Client,
     workspace: Path,
@@ -903,8 +980,13 @@ def build_server(
     structured_verifier: bool = False,
     *,
     notebook_grant: NotebookGrantBinding | None = None,
+    workspace_objects: bool = False,
+    workspace_store: WorkspaceMcpStore | None = None,
+    workspace_profile: WorkspaceProfile | None = None,
 ) -> FastMCP:
     """Build the FastMCP server for an already-bound standalone side-agent run."""
+    if workspace_objects or workspace_store is not None:
+        require_feature(Feature.MCP)
 
     def check_binding() -> BindReceipt | None:
         receipt = require_active_binding(client)
@@ -913,6 +995,24 @@ def build_server(
                 "The side-agent profile changed. Reconnect to the bound run."
             )
         return receipt
+
+    def enforce_spend_cap(binding: BindReceipt | None) -> None:
+        """Strictly enforce spend caps including $0 (0 / 0.0 / 0 micros) using explicit `is not None` checks."""
+        if binding is None or binding.spend_cap_usd_micros is None:
+            return
+        if binding.spend_cap_usd_micros <= 0:
+            raise SpendCapExceededError(
+                f"spend_cap_exceeded: binding {binding.binding_id!r} has a $0 spend cap"
+            )
+        run_dir = _client_run_dir(client)
+        if run_dir is None:
+            return
+        if (run_dir / _SPEND_CAP_LEDGER_FILENAME).exists():
+            ledger = open_binding_spend_ledger(binding, run_dir)
+            if ledger.available_micros <= 0:
+                raise SpendCapExceededError(
+                    f"spend_cap_exceeded: binding {binding.binding_id!r} spend cap exhausted"
+                )
 
     panel_server_box: list[PanelServer] = []
 
@@ -983,9 +1083,11 @@ def build_server(
         request_id: UUID, role: Role, brief: ReviewBrief, draft: str
     ) -> dict[str, object]:
         """Queue a dated draft review. Retry using the same request ID and exact content."""
-        check_binding()
+        binding = check_binding()
         if role not in selected:
             raise ValueError(f"{role} is disabled in this host session")
+        enforce_spend_cap(binding)
+        require_review_budget(binding)
         receipt = _submit(client, _input_id(role, request_id), role, brief, draft)
         return {"run": client.run, "receipt": receipt}
 
@@ -1307,6 +1409,7 @@ def build_server(
         return sorted(set(validated))
 
     @server.tool(structured_output=True, annotations=_WRITE_TOOL_ANNOTATIONS)
+    @_told_on_linux(_PANEL_CONNECTION)
     def panel_register(
         panel_id: str,
         title: str,
@@ -1425,41 +1528,15 @@ def build_server(
     ) -> CallToolResult:
         """Capture a redacted panel state snapshot, PNG artifact, and optional MCP image (read-only)."""
         binding, manager = _require_panel_manager()
-        try:
-            snap = manager.snapshot(panel_id, include_png=include_png)
-        except PanelMuxError as error:
-            raise ValueError(f"{error.code}: {error}") from error
-        require_active_binding(client)
-        payload: dict[str, Any] = {
-            "run": client.run,
-            "binding_id": binding.binding_id,
-            **snap,
-            "panel": panel_server_box[0].published(snap["panel"]),
-        }
-        content: list[TextContent | ImageContent] = [
-            TextContent(
-                type="text",
-                text=json.dumps(payload, ensure_ascii=False),
-            )
-        ]
-        if include_image:
-            raw_path = payload.get("screenshot_path") or payload.get("snapshot_png_path")
-            if isinstance(raw_path, str) and raw_path:
-                png_file = Path(raw_path)
-                if png_file.is_file():
-                    png_bytes = png_file.read_bytes()
-                    validate_png_bytes(png_bytes, max_bytes=DEFAULT_MAX_SCREENSHOT_BYTES)
-                    content.append(
-                        ImageContent(
-                            type="image",
-                            mimeType="image/png",
-                            data=base64.b64encode(png_bytes).decode("ascii"),
-                        )
-                    )
-        return CallToolResult(
-            content=content,
-            structuredContent=payload,
-            isError=False,
+        return build_panel_snapshot_result(
+            run_id=client.run,
+            binding_id=binding.binding_id,
+            manager=manager,
+            panel_server=panel_server_box[0],
+            panel_id=panel_id,
+            include_png=include_png,
+            include_image=include_image,
+            require_active=lambda: require_active_binding(client),
         )
 
     @server.tool(annotations=_READ_ONLY_TOOL_ANNOTATIONS)
@@ -1472,121 +1549,16 @@ def build_server(
     ) -> CallToolResult:
         """Capture a visual PNG screenshot + structured status for one panel or all panels (read-only)."""
         binding, manager = _require_panel_manager()
-        try:
-            use_overview = bool(overview) or panel_id is None or not str(panel_id).strip()
-            if use_overview:
-                panels = manager.list_panels(include_retired=include_retired)
-                shot = capture_multiplexer_overview_screenshot(
-                    manager.state_dir,
-                    panels,
-                    max_bytes=max_bytes,
-                )
-                any_stale = any(bool(p.get("stale")) for p in panels)
-                stale_reason = next(
-                    (
-                        p.get("invalidation_reason")
-                        for p in panels
-                        if p.get("stale") and p.get("invalidation_reason")
-                    ),
-                    "target_changed" if any_stale else None,
-                )
-                status_payload: dict[str, Any] = {
-                    "run": client.run,
-                    "binding_id": binding.binding_id,
-                    "overview": True,
-                    "panel_id": None,
-                    "kind": "overview",
-                    "visibility": "overview",
-                    "status": "overview",
-                    "trust_state": None,
-                    "stale": any_stale,
-                    "invalidated_reason": stale_reason,
-                    "invalidation_reason": stale_reason,
-                    "panel_count": len(panels),
-                    "panels": [
-                        {
-                            "panel_id": p["panel_id"],
-                            "title": p["title"],
-                            "kind": p["kind"],
-                            "visibility": p["visibility"],
-                            "status": p["status"],
-                            "trust_state": p["trust_state"],
-                            "stale": bool(p["stale"]),
-                            "invalidated_reason": p.get("invalidation_reason"),
-                        }
-                        for p in panels
-                    ],
-                    "screenshot_path": shot.path,
-                    "screenshot_sha256": shot.sha256,
-                    "width": shot.width,
-                    "height": shot.height,
-                    "byte_size": shot.byte_size,
-                    "source_mode": shot.source_mode,
-                    "derived_local_descriptor": shot.descriptor,
-                }
-            else:
-                clean_id = str(panel_id).strip()
-                panel = manager.poll_panel(clean_id)
-                child_state: dict[str, Any] | None = None
-                if panel["kind"] == "rune_app" and panel["status"] == "active":
-                    channel = manager.panel_channel(panel["panel_id"])
-                    if channel is not None:
-                        if channel.last_frame_seq == 0:
-                            channel.wait_for_frame(min_seq=1, timeout=LIMITS.panel_read_seconds)
-                        with channel._lock:
-                            child_state = dict(channel.child_state)
-                shot = capture_panel_screenshot(
-                    manager.state_dir,
-                    panel,
-                    child_state=child_state,
-                    composite_header=True,
-                    max_bytes=max_bytes,
-                )
-                status_payload = {
-                    "run": client.run,
-                    "binding_id": binding.binding_id,
-                    "overview": False,
-                    "panel_id": panel["panel_id"],
-                    "title": panel["title"],
-                    "kind": panel["kind"],
-                    "owner_role": panel["owner_role"],
-                    "visibility": panel["visibility"],
-                    "status": panel["status"],
-                    "trust_state": panel["trust_state"],
-                    "stale": bool(panel["stale"]),
-                    "invalidated_reason": panel.get("invalidation_reason"),
-                    "invalidation_reason": panel.get("invalidation_reason"),
-                    "invalidated_targets": list(panel.get("invalidated_targets") or []),
-                    "exit_code": panel.get("exit_code"),
-                    "screenshot_path": shot.path,
-                    "screenshot_sha256": shot.sha256,
-                    "width": shot.width,
-                    "height": shot.height,
-                    "byte_size": shot.byte_size,
-                    "source_mode": shot.source_mode,
-                    "derived_local_descriptor": shot.descriptor,
-                }
-        except PanelMuxError as error:
-            raise ValueError(f"{error.code}: {error}") from error
-        require_active_binding(client)
-        content: list[TextContent | ImageContent] = [
-            TextContent(
-                type="text",
-                text=json.dumps(status_payload, ensure_ascii=False),
-            )
-        ]
-        if include_image:
-            content.append(
-                ImageContent(
-                    type="image",
-                    mimeType="image/png",
-                    data=shot.base64_png,
-                )
-            )
-        return CallToolResult(
-            content=content,
-            structuredContent=status_payload,
-            isError=False,
+        return build_panel_screenshot_result(
+            run_id=client.run,
+            binding_id=binding.binding_id,
+            manager=manager,
+            panel_id=panel_id,
+            overview=overview,
+            include_image=include_image,
+            include_retired=include_retired,
+            max_bytes=max_bytes,
+            require_active=lambda: require_active_binding(client),
         )
 
     @server.tool(structured_output=True, annotations=_DESTRUCTIVE_IDEMPOTENT_TOOL_ANNOTATIONS)
@@ -1605,7 +1577,8 @@ def build_server(
         @server.tool(structured_output=True, annotations=_IDEMPOTENT_WRITE_TOOL_ANNOTATIONS)
         async def verify_draft(request: dict[str, object]) -> dict[str, object]:
             """Verify a dated draft and wait for its revision-bound Advisor receipt."""
-            check_binding()
+            binding = check_binding()
+            enforce_spend_cap(binding)
             result = await asyncio.to_thread(
                 draft_verifier.verify_bound_draft, client, workspace, request
             )
@@ -1617,11 +1590,29 @@ def build_server(
     if notebook_grant is not None:
         require_feature(Feature.NOTEBOOK)
         from .notebook_mcp import register_notebook_tools
+        from .run_reach import admit_unknown_agent
         from .writeup_advisor import advisor_reviewer
 
+        def check_reader() -> None:
+            check_binding()
+            admit_unknown_agent(notebook_grant.project_root)
+
         register_notebook_tools(
-            server, notebook_grant, require_active=check_binding, workspace=workspace,
+            server, notebook_grant, require_active=check_reader, workspace=workspace,
             reviewer=advisor_reviewer(client, enabled="advisor" in selected),
+        )
+
+    if workspace_objects or workspace_store is not None:
+        from .mcp_serve_workspace import register_bound_workspace_mcp
+
+        register_bound_workspace_mcp(
+            server,
+            workspace=workspace,
+            run_id=client.run,
+            workspace_store=workspace_store,
+            workspace_profile=workspace_profile,
+            require_active=check_binding,
+            read_only=True,
         )
 
     return server
@@ -1636,6 +1627,9 @@ def _serve_bound_run(
     structured_verifier: bool,
     *,
     notebook_grant: NotebookGrantBinding | None = None,
+    workspace_objects: bool = False,
+    workspace_store: WorkspaceMcpStore | None = None,
+    workspace_profile: WorkspaceProfile | None = None,
 ) -> None:
     server = build_server(
         client,
@@ -1645,6 +1639,9 @@ def _serve_bound_run(
         revision,
         structured_verifier,
         notebook_grant=notebook_grant,
+        workspace_objects=workspace_objects,
+        workspace_store=workspace_store,
+        workspace_profile=workspace_profile,
     )
     server.run(transport="stdio")
 

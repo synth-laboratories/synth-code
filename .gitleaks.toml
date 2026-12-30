@@ -1,0 +1,26 @@
+# The release scan (build-wheels.yml) reads this file. Each entry names one harmless value in one file.
+title = "Synth Code"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SHA-256 of the Lua source files"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^crates/lua-host/lua/SOURCE\.json$''']
+regexes = ['''^[0-9a-f]{64}$''']
+
+[[allowlists]]
+description = "The made-up value in the redaction tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^crates/runtime/src/secret_fields\.rs$''']
+regexes = ['''^abc123def456$''']
+
+[[allowlists]]
+description = "The F7 key of curses"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^python/src/synth_code/terminal\.py$''']
+regexes = ['''curses\.KEY_F7''']

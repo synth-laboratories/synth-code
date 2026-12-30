@@ -22,7 +22,7 @@ pub(crate) enum Custody {
     NotRecorded,
 }
 
-enum Lease {
+pub(crate) enum Lease {
     Held,
     Free,
     Absent,
@@ -40,7 +40,7 @@ pub(crate) fn of(root: &Path) -> Result<Custody> {
     })
 }
 
-fn lease(path: &Path) -> Result<Lease> {
+pub(crate) fn lease(path: &Path) -> Result<Lease> {
     let unreadable = || format!("command_lease_unreadable: {}", path.display());
     let file = match crate::script_result::open_regular(path) {
         Ok(file) => file,

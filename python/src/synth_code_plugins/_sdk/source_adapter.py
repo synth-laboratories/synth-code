@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from .backend_process import BackendRefused
-from .contracts import Health
+from .contracts import ContractError, Health, Refusal, RefusalCode
 
 _RESEARCH_OPERATION = re.compile(r"[a-f0-9]{64}")
 _SETTLED_STATUSES = frozenset(
@@ -56,18 +56,42 @@ def _is_research_glyph_output(path: Path, state: Path) -> bool:
     )
 
 
+def recorded_results(name, spec, endpoint):
+    return name == spec == "hillclimb" and urlsplit(endpoint or "").scheme == "file"
+
+
+def export_required(actual: str) -> ContractError:
+    """Keep recovery text on the trusted side of the worker boundary."""
+    if actual not in ("run directory", "legacy status"):
+        raise BackendRefused("plugin_output_invalid", "source", "results_format")
+    return ContractError(
+        Refusal(
+            RefusalCode.PAYLOAD_INVALID,
+            "hillclimb",
+            "results_export_required",
+            "Export the run with the Hillclimb version that created it. "
+            "For 0.1.0 run `hillclimb status RUN_ID --directory RUN_DIR --offline --json`. "
+            'Wrap the status in {"schema_version":"hillclimb.cli.results.v1",'
+            '"run_id":RUN_ID,"summary":STATUS}, then attach it with --results-file.',
+            expected="hillclimb.cli.results.v1 file",
+            actual=actual,
+        )
+    )
+
+
 class SampleReady(BaseException):
     """Unwind a continuous adapter after it publishes its first changed sample."""
 
 
 class Sample:
-    def __init__(self, request, spec):
+    def __init__(self, request, spec, *, recorded=False):
         self.identity = request["source"]
         self.spec = spec
         self.snapshot = request["snapshot"]
         self.gateway = self
         self.job_key = None
         self.events = []
+        self.recorded = recorded
 
     def send(self, operation, *, source):
         if operation != "source.snapshot" or source != self.identity:
@@ -86,7 +110,9 @@ class Sample:
 
     def update(self, payload):
         self.events.append(["update", payload])
-        raise SampleReady()
+        # A retained file returns after its health event. A live feed would block.
+        if not self.recorded:
+            raise SampleReady()
 
 
 def source_grant(endpoint, workspace, state, journal):
@@ -167,6 +193,13 @@ def follow_public(
         }
         result = _invoke(name, "sample", args, permissions=grants, read_paths=paths)
         authorize()
+        if (
+            paths
+            and recorded_results(name, source.spec.id, endpoint)
+            and isinstance(result, dict)
+            and set(result) == {"export_required"}
+        ):
+            raise export_required(result["export_required"])
         finished = result.get("finished") if isinstance(result, dict) else None
         if type(finished) is not bool:
             raise BackendRefused(

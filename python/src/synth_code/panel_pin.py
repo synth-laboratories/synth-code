@@ -26,6 +26,7 @@ from enum import StrEnum
 from . import artifacts
 from .history import events
 from .rex_canvas import score_canvas, trial_scores
+from .share_check import Consent, ShareKind
 from .wire import PanelOp
 
 PANEL_UPDATED = "panel.updated"
@@ -231,14 +232,16 @@ def snapshot(client, panel_id: str, cursor: int, receipt: TrialReceipt) -> tuple
     return manifest, render(manifest, view_state, trial)
 
 
-def pin(client, notebook: str, panel_id: str, *, cursor: int, receipt: TrialReceipt) -> dict:
+def pin(client, notebook: str, panel_id: str, consent: Consent, *, cursor: int, receipt: TrialReceipt) -> dict:
     """Pin one panel at ``cursor`` with its trial receipt as an immutable, parent-linked revision."""
     manifest, content = snapshot(client, panel_id, cursor, receipt)
-    published = artifacts.publish_content(client, notebook, cursor, content, f"Pinned panel {panel_id}")
+    published = artifacts.publish_content(client, notebook, cursor, content, f"Pinned panel {panel_id}", consent,
+                                          shared_as=ShareKind.PIN)
     return published | {"pin": asdict(manifest)}
 
 
-def pin_panel(client, notebook: str, panel_id: str, cursor: int, trial_seq: int, trial_sha256: str | None = None) -> dict:
+def pin_panel(client, notebook: str, panel_id: str, cursor: int, trial_seq: int, trial_sha256: str | None = None, *,
+              consent: Consent) -> dict:
     """The user entry point (CLI ``pin``, ``/pin``): a given digest is checked, an omitted one computed."""
     receipt = receipt_for(client, trial_seq) if trial_sha256 is None else TrialReceipt(trial_seq, trial_sha256)
-    return pin(client, notebook, panel_id, cursor=cursor, receipt=receipt)
+    return pin(client, notebook, panel_id, consent, cursor=cursor, receipt=receipt)

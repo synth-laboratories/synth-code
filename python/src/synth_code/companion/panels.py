@@ -20,8 +20,6 @@ from .storage import Closed, decode, key
 Name = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")]
 Target = Literal["tui", "floating", "rex", "text"]
 Panel = Literal["comparison", "question", "excerpt", "script"]
-# The program of these panels takes keys in a Rex pane.
-INTERACTIVE = frozenset({"excerpt", "script"})
 ACTIONS = ("inspect", "mirror", "open_evidence", "dismiss", "wait")
 PRESENCE_SECONDS = 18
 
@@ -110,6 +108,16 @@ def _excerpt(session, p, search, result, role):
     return result | {"status": found.status, "ref": search["ref"], "excerpt": found.wire(), "keys": [act.value for act in keys],
                      "offers": [{"act": act.value, "title": excerpt.KEYS[act][1].capitalize()} for act in acts],
                      "actions": ["inspect", *(["open_evidence"] if current else []), *held, *allowed, *result["actions"]]}
+
+
+def search_panel(head, data) -> dict | None:
+    """The panel that the owner's last search can have, or None when it stands already."""
+    search = data.get("search_by_role", {}).get("owner", {})
+    stands = any(p["panel"] == "excerpt" and p["target"] == "floating" and p["epoch"] == head.epoch and "pin" not in p
+                 for p in data.get("blocks", {}).values())
+    if stands or search.get("epoch") != head.epoch:
+        return None
+    return {"block": "search-" + head.epoch[:10], "query": cards.safe(search["query"])}
 
 
 def published(session: Session):
@@ -354,7 +362,7 @@ def side_agent_provenance(status: dict | None) -> dict | None:
     }
 
 
-def _project(session, data, head, p, role, width, height, now):
+def _project(session, data, head, p, role, width, height, now, first=None):
     base = _base(session, data, head, p, role, now)
     if role != "owner" and base["status"] in {"unavailable", "stale", "expired", "superseded"}:
         raise ValueError("panel_unavailable")
@@ -364,7 +372,7 @@ def _project(session, data, head, p, role, width, height, now):
     prefs = preferences.current(session, head, data,
                                 order=data["order"] if data.get("order_epoch") == head.epoch else None,
                                 pin=p.get("pin", {}).get("style"))
-    rendered = cards.render(base, preferences.panel_style(prefs["effective"]), width, height)
+    rendered = cards.render(base, preferences.panel_style(prefs["effective"]), width, height, first)
     identity = {k: base[k] for k in ("logical", "panel", "status", "ref", "peer", "case", "decision", "question", "document")
                 if k in base}
     # Owner-only delivery metadata must not change what a host can observe.
@@ -399,15 +407,16 @@ def _project(session, data, head, p, role, width, height, now):
     return summary | {k: v for k, v in base.items() if k not in ("comparison", "record", "question", "keys", "script")}
 
 
-def inspect(session: Session, block, *, role="owner", width=None, height=None):
+def inspect(session: Session, block, *, role="owner", width=None, height=None, first=None):
+    """The panel as it stands. FIRST is the first line, for a display that pages through a long one."""
     head, data = session.snapshot()
     p = _block(data, block)
     seen = _presence(session, head, p)
     return _project(session, data, head, p, role, width or seen.get("width", 80), height or seen.get("height", 20),
-                    int(session.clock()))
+                    int(session.clock()), seen.get("first") if width is None and first is None else first)
 
 
-def present(session: Session, block, target, frame, width, height, *, display=None):
+def present(session: Session, block, target, frame, width, height, *, display=None, first=None):
     """Only a local rendering adapter can attest that it flushed this exact viewport."""
     viewport = Command(action="inspect", block=block, target=target, width=width, height=height, frame=frame)
     head, data = session.snapshot()
@@ -419,10 +428,10 @@ def present(session: Session, block, target, frame, width, height, *, display=No
         if not display or receipt.get("status") != "created" or receipt.get("child") != display:
             raise ValueError("rex_block_unconfirmed")
     now = int(session.clock())
-    proof = _project(session, data, head, p, "owner", viewport.width, viewport.height, now)
+    proof = _project(session, data, head, p, "owner", viewport.width, viewport.height, now, first)
     if proof["frame"] != frame:
         raise ValueError("redraw_required")
-    observation = {"width": width, "height": height, "display": display, "frame": frame}
+    observation = {"width": width, "height": height, "display": display, "frame": frame, "first": first}
     with session.local.edit("surfaces-" + head.scope) as store:
         seen = store.setdefault("seen", {})
         prior = seen.get(block, {})
@@ -439,6 +448,13 @@ def detach(session: Session, block, frame):
         if seen.get(block, {}).get("frame") == frame:
             del seen[block]
     return {"block": block, "observed": False}
+
+
+def standings(session: Session) -> dict[str, dict]:
+    """What each panel of the owner stands for now, by its name. Nothing is drawn and no panel is claimed."""
+    head, data = session.snapshot()
+    now = int(session.clock())
+    return {name: _base(session, data, head, p, "owner", now) for name, p in data.get("blocks", {}).items()}
 
 
 def discover(session, role="owner"):
@@ -586,7 +602,7 @@ def command(session: Session, op: Command, role="owner"):
         p = _block(data, op.block)
         seen = _presence(session, head, p)
         card = _project(session, data, head, p, role, seen.get("width", op.width),
-                        seen.get("height", op.height), now)
+                        seen.get("height", op.height), now, seen.get("first"))
         if op.frame != card["frame"]:
             raise ValueError("frame_changed")
         if op.action not in card["actions"]:

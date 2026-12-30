@@ -235,8 +235,8 @@ struct NotebookConnectionPort {
   }
 
   let notebook: () -> Notebook?
-  let run: (_ action: String, _ arguments: Object) async throws -> Object
-  let studio: (_ notebook: Notebook, _ action: String, _ params: Object) async throws -> Object
+  let run: @MainActor (_ action: String, _ arguments: Object) async throws -> Object
+  let studio: @MainActor (_ notebook: Notebook, _ action: String, _ params: Object) async throws -> Object
 }
 
 @MainActor

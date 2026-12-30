@@ -73,8 +73,8 @@ impl fmt::Display for SettleEnd {
 /// which the adapter derives a fresh Idempotency-Key, `<step key>:budget-resend-<n>`
 /// (`shoal.py` `budget_resend_key`). Shoal replays a stored funding refusal for a key it has
 /// seen, so re-sending under the step's own key would only replay the 402. The count is the
-/// only input, so a replayed step derives the same keys. Safe only because a funding refusal
-/// executed nothing.
+/// only input, so a replayed step derives the same keys. Safe because a funding refusal executed
+/// nothing, and a lost answer (`step_transport` `answer_lost`) ran no tool.
 pub(crate) fn with_budget_resend(request: &RawValue, resend: u32) -> Result<Box<RawValue>, String> {
     let mut frame: std::collections::BTreeMap<String, Box<RawValue>> =
         serde_json::from_str(request.get()).map_err(|error| format!("step_request_frame: {error}"))?;

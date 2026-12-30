@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import curses
 import re
-import sqlite3
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from subprocess import TimeoutExpired
 from uuid import uuid4
 
+from .agent_accounts import ACCOUNTS
 from .client import Client
 from .history_wire import written_parts
 from .paste_blob import PasteBuffer, paste_tokens
@@ -17,8 +16,10 @@ from .view import InputEventKind, apply_composer_edit, composer_line_move, is_co
 
 __all__ = ["ManagerComposer"]
 
+_SHARED_DRAFT_FOLDER = "manager-drafts"
+
 _REFUSALS = {
-    "chatgpt_sign_in_required": "Manager needs ChatGPT sign-in",
+    **{account.sign_in_required: f"Manager needs {account.label} sign-in" for account in ACCOUNTS},
     "desktop_session_changed": "Manager session changed",
     "invalid_desktop_message": "Manager message is invalid",
     "manager_explicit_routing": "This composer sends only to Manager",
@@ -30,7 +31,7 @@ _REFUSALS = {
     "workspace_changed": "Manager workspace changed",
 }
 _TARGET_REFUSALS = {
-    "chatgpt_sign_in_required",
+    *(account.sign_in_required for account in ACCOUNTS),
     "manager_model_unverified",
     "manager_provider_unavailable",
     "manager_target_changed",
@@ -125,7 +126,7 @@ def _committed(attempt, timeline):
 class ManagerComposer:
     """Keep Manager's draft, cursor and in-doubt operation apart from Core's queue."""
 
-    def __init__(self, run, saved):
+    def __init__(self, run, saved, *, defer_empty: bool = False):
         self.run = run
         self.active = False
         self.text = ""
@@ -147,7 +148,19 @@ class ManagerComposer:
         self._shared_text = ""
         self._scanned = 0
         self._since = 0
-        if not isinstance(saved, dict) or saved.get("run") != run:
+        # None is also the failed-lookup state. Only an explicitly empty attachment may defer.
+        self._scope: str | None = None
+        self._deferred = defer_empty and saved is None
+        if self._deferred:
+            return
+        from .manager_drafts import account_scope
+
+        try:
+            self._scope = account_scope(run)
+        except (OSError, ValueError):
+            self.status = "Manager draft unavailable"
+            return
+        if not isinstance(saved, dict) or saved.get("run") != run or saved.get("scope", "") != self._scope:
             return
         since = saved.get("since")
         self._since = since if type(since) is int and since >= 0 else 0
@@ -189,21 +202,66 @@ class ManagerComposer:
         )
         self.status = "Manager delivery uncertain · Draft retained"
 
+    def _idle_deferred(self) -> bool:
+        return self._deferred and not self.has_state and self._work is None and self._paste is None
+
+    def _same_account(self) -> bool:
+        from .manager_drafts import account_scope
+
+        if self._deferred:
+            # Never attribute unbound text or an operation to whoever happens to sign in next.
+            if not self._idle_deferred():
+                self.__init__(self.run, None, defer_empty=True)
+                return False
+            try:
+                self._scope = account_scope(self.run)
+            except (OSError, ValueError):
+                self.status = "Manager draft unavailable"
+                return False
+            self._deferred = False
+            self.status = ""
+            return True
+        try:
+            if self._scope is not None and account_scope(self.run) == self._scope:
+                return True
+        except (OSError, ValueError):
+            self.status = "Manager draft unavailable"
+        # Discard the previous account's in-memory projection, including pending sends.
+        # Its durable copy and unsettled operation stay under their original scope.
+        self.__init__(self.run, None)
+        return False
+
     def sync_draft(self, state: Path, *, writing: bool = False) -> bool:
         from .manager_drafts import exchange
 
+        if self._idle_deferred():
+            if writing:
+                return False
+            # No shared draft is possible before the store exists. Recheck on each frame.
+            try:
+                (state / _SHARED_DRAFT_FOLDER).lstat()
+            except FileNotFoundError:
+                return False
+            except OSError:
+                self.status = "Manager draft unavailable"
+                return False
+        if (not self._same_account() and writing) or self._scope is None:
+            return False
         if self._work is not None or self._invalid_attempt or self.attempt is not None or self._paste is not None:
             return False
         changed = self.text != self._shared_text
         if writing and not changed:
             return False
         try:
-            reply = exchange(state, self.run, revision=self._shared_revision, text=self.text if changed else None)
+            revision = self._shared_revision or self._scope[:32]
+            reply = exchange(state, self.run, revision=revision, text=self.text if changed else None)
         except (ValueError, OSError):
             self.status = "Manager draft unavailable"
             return False
         if reply["conflict"]:
             self.status = "Manager draft changed elsewhere · local draft kept"
+            return False
+        if reply["text"] != self.text and not self._same_account():
             return False
         self._shared_revision, self._shared_text = reply["revision"], reply["text"]
         if self.text == self._shared_text:
@@ -224,15 +282,22 @@ class ManagerComposer:
         try:
             accepted = take_accepted(client)
         except (OSError, ValueError):
+            if not self._same_account():
+                return False
             self.status = "Manager delivery uncertain · Draft retained"
             return True
+        if not self._same_account():
+            return False
         if accepted:
             self.sync_draft(client.state)
             self.status = "Manager input accepted"
         return True
 
     def snapshot(self):
+        if not self._idle_deferred():
+            self._same_account()
         return {
+            **({"scope": self._scope} if self._scope else {}),
             "run": self.run, "active": self.active, "text": self.text, "caret": self.caret,
             "attempt": asdict(self.attempt) if self.attempt is not None else self._unreadable_attempt,
             "since": self._since,
@@ -254,6 +319,8 @@ class ManagerComposer:
             raise ValueError("Owner workspace required for Manager")
         if not persistent:
             raise ValueError("Manager requires a persistent composer view")
+        if not self._same_account():
+            raise ValueError("Manager draft unavailable")
         self.active = True
 
     def close(self):
@@ -317,7 +384,10 @@ class ManagerComposer:
         return True
 
     def begin(self, client, workspace, submit, save, timeline):
-        if not self.active or not self.text.strip() or self._work is not None:
+        if (
+            self._idle_deferred() or not self._same_account() or not self.active
+            or not self.text.strip() or self._work is not None
+        ):
             return
         if self._invalid_attempt:
             return
@@ -340,9 +410,12 @@ class ManagerComposer:
             self.status = "Sending to Manager"
 
     def advance(self, client, workspace, submit, save):
-        if self._work is None or not self._work.done():
+        if self._idle_deferred() or not self._same_account() or self._work is None or not self._work.done():
             return False
         work, self._work = self._work, None
+        import sqlite3
+        from subprocess import TimeoutExpired
+
         try:
             result = work.result()
         except (OSError, ValueError, KeyError, sqlite3.Error, TimeoutExpired) as error:
@@ -380,7 +453,7 @@ class ManagerComposer:
 
     def edit(self, kind, stroke):
         """Own edits only while this composer is selected. Return True after a saved edit."""
-        if self._invalid_attempt or self.attempt is not None or self._work is not None:
+        if not self._same_account() or self._invalid_attempt or self.attempt is not None or self._work is not None:
             return False
         before = self.text, self.caret
         if kind is InputEventKind.PASTE_MODE:

@@ -16,7 +16,7 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from ..edition import BUILD_EDITION, Edition
@@ -68,11 +68,15 @@ from .translation import (
     derive_operation_id,
     emit_live_frame,
     extract_prompt_text,
+    forward_mcp_servers,
     ignored_mcp_servers,
     phase_to_stop_reason,
     project_turn_event,
     transcript_entry_to_update,
 )
+
+if TYPE_CHECKING:
+    from ..mcp_host.registry import Home as McpHome
 
 __all__ = [
     "MAX_REPLAY_PAGES",
@@ -106,6 +110,7 @@ class _AttachedSession:
     input_tracker: InputTracker
     turn_controller: TurnController
     prompt_stop_event: threading.Event
+    forwarded_mcp_servers: tuple[dict[str, Any], ...] = ()
     prompt: _ForegroundPrompt | None = None
     detached: bool = False
 
@@ -123,6 +128,8 @@ class AcpSessionBridge:
         edition: Edition = BUILD_EDITION,
         allow_host_approvals: bool = False,
         server_extensions: NegotiatedExtensions | None = None,
+        mcp_home: McpHome | None = None,
+        allowed_mcp_identities: frozenset[str] | None = None,
     ) -> None:
         self._runtime = runtime
         self._authorized_roots = authorized_roots
@@ -139,6 +146,8 @@ class AcpSessionBridge:
             roles_send=True,
             evidence_read=True,
         )
+        self._mcp_home = mcp_home
+        self._allowed_mcp_identities = allowed_mcp_identities
         self._lock = threading.RLock()
         self._capabilities: ClientCapabilities | None = None
         self._subagents: SubagentProjector | None = None
@@ -217,21 +226,32 @@ class AcpSessionBridge:
             )
         return {"sessions": sessions_out}
 
+    def _mcp_metadata(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        # An unconfigured bridge has no authority to accept a host's server definitions.
+        if self._mcp_home is None and self._allowed_mcp_identities is None:
+            return {"ignoredMcpServers": ignored_mcp_servers(params)}
+        servers = forward_mcp_servers(
+            params, mcp_home=self._mcp_home, allowed_identities=self._allowed_mcp_identities
+        )
+        return {"forwardedMcpServers": servers}
+
     def new_session(self, params: Mapping[str, Any]) -> dict[str, Any]:
         self._require_initialized()
         cwd = self._authorized_roots.require_authorized(params.get("cwd"), field_name="cwd")
         raw_title = params.get("title")
         if raw_title is not None and not isinstance(raw_title, str):
             raise AcpProtocolError(AcpErrorCode.INVALID_PARAMS, "invalid_title", "title must be a string")
+        mcp_metadata = self._mcp_metadata(params)
         created = self._runtime.create_run(cwd=cwd, title=raw_title)
         attached = self._attach_run(created.identity, allow_reopen=False)
+        attached.forwarded_mcp_servers = tuple(mcp_metadata.get("forwardedMcpServers", ()))
         return {
             "sessionId": attached.session_id,
             "configOptions": self._serialize_config_options(created.identity),
             "_meta": {
                 "runId": created.identity.run_id,
                 "cwd": str(cwd),
-                "ignoredMcpServers": ignored_mcp_servers(params),
+                **mcp_metadata,
             },
         }
 
@@ -250,8 +270,10 @@ class AcpSessionBridge:
             )
         session_id = self._require_session_id(params)
         self._require_subagents().assert_not_child_mutation(session_id, AcpMethod.SESSION_LOAD)
+        mcp_metadata = self._mcp_metadata(params)
         discovered = self._resolve_authorized_run(session_id, raw_cwd=params.get("cwd"))
         attached = self._attach_run(discovered.identity, allow_reopen=True)
+        attached.forwarded_mcp_servers = tuple(mcp_metadata.get("forwardedMcpServers", ()))
         run_id = attached.identity.run_id
 
         initial = self._runtime.fetch_history_page(attached.identity, at_cursor=None, before=None)
@@ -312,7 +334,7 @@ class AcpSessionBridge:
                 "pagesFetched": pages_fetched,
                 "fullReplay": True,
                 "subagentMode": caps.subagent_mode.value,
-                "ignoredMcpServers": ignored_mcp_servers(params),
+                **mcp_metadata,
             },
         }
 
@@ -320,8 +342,10 @@ class AcpSessionBridge:
         self._require_initialized()
         session_id = self._require_session_id(params)
         self._require_subagents().assert_not_child_mutation(session_id, AcpMethod.SESSION_RESUME)
+        mcp_metadata = self._mcp_metadata(params)
         discovered = self._resolve_authorized_run(session_id, raw_cwd=params.get("cwd"))
         attached = self._attach_run(discovered.identity, allow_reopen=True)
+        attached.forwarded_mcp_servers = tuple(mcp_metadata.get("forwardedMcpServers", ()))
         run_id = attached.identity.run_id
 
         if self._runtime.supports_full_replay:
@@ -340,7 +364,7 @@ class AcpSessionBridge:
                 "runId": run_id,
                 "cursor": attached.reducer.cursor,
                 "activeTurnId": active_core,
-                "ignoredMcpServers": ignored_mcp_servers(params),
+                **mcp_metadata,
             },
         }
 

@@ -1,8 +1,9 @@
 [package]
 name = "synth-code-runtime"
-version = "0.0.7"
+version = "0.0.9"
 edition = "2024"
 publish = false
+build = "src/build.rs"
 
 [dependencies]
 toml = "0.8"
@@ -19,6 +20,7 @@ lua-host = { path = "../lua-host" }
 tokio = { version = "1", features = ["full"] }
 
 [features]
+default = ["public-edition"]
 qualification = []
 public-edition = []
 

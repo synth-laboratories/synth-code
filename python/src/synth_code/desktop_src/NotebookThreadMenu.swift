@@ -2,12 +2,12 @@
 import AppKit
 
 enum NotebookThreadCommand: Equatable {
-  case new, find, rename, pin, attach, manager, portals
+  case new, find, read, goal, rename, pin, attach, manager, portals
   /// The row with that place in the list, counted from 0.
   case go(Int)
 
   private static let named: [(code: String, command: Self)] = [
-    ("thread/new", .new), ("thread/find", .find), ("thread/rename", .rename), ("thread/pin", .pin),
+    ("thread/new", .new), ("thread/read", .read), ("thread/goal", .goal), ("thread/find", .find), ("thread/rename", .rename), ("thread/pin", .pin),
     ("thread/attach", .attach), ("thread/manager", .manager), ("thread/portals", .portals),
   ]
   private static let place = "thread/go/"
@@ -24,7 +24,7 @@ enum NotebookThreadCommand: Equatable {
   }
 
   @MainActor
-  static func menu(target: AnyObject, action: Selector) -> NSMenu {
+  static func menu(target: AnyObject, action: Selector, panels: @escaping () -> NSMenu?) -> NSMenu {
     let menu = NSMenu(title: "Threads")
     func add(_ title: String, _ command: Self, _ key: String = "", _ modifiers: NSEvent.ModifierFlags = [.command]) {
       let item = menu.addItem(withTitle: title, action: action, keyEquivalent: NotebookApplication.menuKey(key, modifiers))
@@ -34,6 +34,8 @@ enum NotebookThreadCommand: Equatable {
     }
     add("New thread", .new, "n")
     add("Search threads", .find, "f", [.command, .shift])
+    add("Find in conversation…", .read, "f", [.option, .command])
+    add("Goal and plan…", .goal, "g", [.option, .command])
     add("Attach session…", .attach)
     menu.addItem(.separator())
     add("Rename…", .rename)
@@ -41,6 +43,7 @@ enum NotebookThreadCommand: Equatable {
     menu.addItem(.separator())
     add("Manager", .manager)
     add("Portals", .portals)
+    menu.addItem(withTitle: "Panels", action: nil, keyEquivalent: "").submenu = PanelsMenu(panels)
     menu.addItem(.separator())
     for index in 0..<9 { add("Thread \(index + 1)", .go(index), String(index + 1)) }
     return menu
@@ -53,6 +56,8 @@ extension Desktop {
     switch command {
     case .new: onNewThread()
     case .find: findThread()
+    case .read: findInConversation()
+    case .goal: showGoalMenu()
     case .rename: renameCurrentThread()
     case .pin: toggleCurrentPin()
     case .attach: onAttach()

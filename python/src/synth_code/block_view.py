@@ -6,9 +6,10 @@ from typing import Final
 
 from .block_columns import Cell, Column, ColumnKind
 from .block_store import load
-from .blocks import Block, BlockRefused, ClearReason, Filter, Row, Sort, SortBy, visible
+from .blocks import Block, BlockKind, BlockRefused, ClearReason, Filter, Row, Sort, SortBy, visible
 from .cells import cell_width
 from .fault_words import failed_line
+from .limits import LIMITS
 from .number_text import number_column
 from .surface_graph import SurfaceRecord
 
@@ -18,6 +19,7 @@ __all__ = ["NO_VALUE", "SELECTED", "block_lines", "block_text", "card_lines", "h
 SELECTED: Final = "›"
 # What a panel holds for a field that nobody has given a value yet.
 NO_VALUE: Final = "—"
+_THIN: Final = "▏"
 # The names the Mac app's sort menu has for them (macos/SideAngel/BlockContract.swift).
 _SORT: Final = {SortBy.GIVEN: "Given order", SortBy.LABEL: "Label", SortBy.VALUE: "Value"}
 # `LostChoice` has the same words (macos/SideAngel/BlockContract.swift).
@@ -84,6 +86,27 @@ def _table_lines(block: Block, rows: Sequence[Row]) -> list[str]:
             for mark, label, value, *cells in zip(marks, labels, values, *named, strict=True)]
 
 
+def _bar(cells: float) -> str:
+    """A bar of this length. One that is shorter than half a cell is a thin line, so it does not read as nothing."""
+    return "▰" * round(cells) if round(cells) else _THIN if cells else ""
+
+
+def _bars(block: Block, rows: Sequence[Row]) -> list[str]:
+    """The bar of each row, or nothing for a value that is no number. A filter changes no length, and per cent end at 100."""
+    numbers = [row.value for row in block.rows if not isinstance(row.value, str)]
+    peak = 100 if block.unit == "%" else max(map(abs, numbers), default=0)
+    below = any(value < 0 for value in numbers)
+    room = LIMITS.block_bar_cells // (2 if below else 1)
+
+    def drawn(value: float | str) -> str:
+        if isinstance(value, str) or not peak:
+            return ""
+        bar = _bar(min(1, abs(value) / peak) * room)
+        return bar if not below else f"{bar:>{room}}│" if value < 0 else f"{'':>{room}}│{bar}"
+
+    return [drawn(row.value) for row in rows]
+
+
 def block_lines(block: Block) -> tuple[str, ...]:
     """What is shown, then each row the person sees, in drawing order, with a mark on the selected one."""
     if block.rows and not block.columns and all(row.value == NO_VALUE for row in block.rows):
@@ -95,10 +118,11 @@ def block_lines(block: Block) -> tuple[str, ...]:
     values = _values(rows)
     labels = max((cell_width(row.label) for row in rows), default=0)
     width = max((cell_width(value) for value in values), default=0)
+    bars = _bars(block, rows) if block.kind is BlockKind.BARS else [""] * len(rows)
     lines = [
         f"{SELECTED if row.id == block.view.selected else ' '} {row.label}{' ' * (labels - cell_width(row.label))}"
-        f"  {' ' * (width - cell_width(value))}{value}"
-        for row, value in zip(rows, values, strict=True)]
+        f"  {' ' * (width - cell_width(value))}{value}{'  ' if bar else ''}{bar}"
+        for row, value, bar in zip(rows, values, bars, strict=True)]
     return (*((f"  {said}",) if said else ()), *(lines or ("  No matching rows",) if block.rows else ()))
 
 

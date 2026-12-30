@@ -12,9 +12,12 @@ use crate::tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRegistry, To
 use crate::wakes::Pass;
 
 mod endings;
+mod side_grant;
+mod signed_out;
 mod provider_pause;
 mod restart;
 mod unreadable;
+mod watches;
 mod zone_outage;
 
 #[expect(clippy::disallowed_types, reason = "tests read wire replies")]

@@ -79,6 +79,21 @@ pub(super) fn status(db: &mut Connection, id: &str) -> Result<String> {
     Ok(read["status"].as_str().context("input status")?.to_owned())
 }
 
+/// One finished step of `turn`, with its result.
+pub(super) fn settled_step(db: &Connection, turn: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO turn_steps(run,turn,step,request_digest,idempotency_key,state,requested_seq)
+         VALUES(?,?,0,'d','k','closed',1)",
+        params![RUN, turn],
+    )?;
+    db.execute(
+        r#"INSERT INTO turn_step_calls(run,turn,step,ordinal,call_id,name,arguments,state,output)
+           VALUES(?,?,0,0,'c1','read_file','{"path":"seed4.csv"}','settled','{"status":"complete","output":"0.71"}')"#,
+        params![RUN, turn],
+    )?;
+    Ok(())
+}
+
 /// Every Core turn of the run, in the order in which it started.
 pub(super) fn turns(db: &Connection) -> Result<Vec<String>> {
     Ok(db
@@ -115,7 +130,7 @@ fn messages_that_met_a_pause_are_answered_once_and_in_order() -> Result<()> {
     resume(&mut db)?;
     let (again, context) = started(&mut db)?;
     assert!(again.starts_with(crate::input_queue::pause::AGAIN_PREFIX), "{again}");
-    assert!(context.contains(&format!("):\n{FIRST}\n\nJournal context")), "the owner's request: {context}");
+    assert!(context.ends_with(&format!("):\n{FIRST}")), "the owner's request: {context}");
     assert_eq!(context.matches(FIRST).count(), 1, "{context}");
     assert!(!context.contains("You began this request before"), "nothing had been done: {context}");
     assert!(request(&mut db, json!({"op":"get_input_result","id":"first"}))?["result"].is_null());
@@ -357,7 +372,7 @@ fn a_waiting_message_goes_to_another_provider_only_when_the_owner_chooses_it() -
     request(&mut db, json!({"op":"configure","profile":{
         "protocol":1,"core":chosen,"side":PROVIDER,"wake":"manual","advisor":false}}))?;
     let work = dispatched(&mut db)?;
-    assert_eq!((&work["provider"], &work["model"]), (&json!(chosen), &json!("gpt-6.2-sol")));
+    assert_eq!((&work["provider"], &work["model"]), (&json!(chosen), &json!("gpt-6.3-astra")));
     let context = work["context"].as_str().context("turn context")?;
     assert_eq!(context.matches(FIRST).count(), 1, "{context}");
     assert!(!context.contains(PROVIDER), "the old model is still named: {context}");
@@ -403,12 +418,7 @@ fn a_message_after_a_lost_answer_carries_the_steps_and_their_results() -> Result
     let mut db = fixture(Connection::open_in_memory()?)?;
     send(&mut db, "first", FIRST)?;
     started(&mut db)?;
-    db.execute_batch(
-        r#"INSERT INTO turn_steps(run,turn,step,request_digest,idempotency_key,state,requested_seq)
-             VALUES('routing','first',0,'d','k','closed',1);
-           INSERT INTO turn_step_calls(run,turn,step,ordinal,call_id,name,arguments,state,output)
-             VALUES('routing','first',0,0,'c1','read_file','{"path":"seed4.csv"}','settled','{"status":"complete","output":"0.71"}');"#,
-    )?;
+    settled_step(&db, "first")?;
     fail(&mut db, "first", FaultCode::AnswerLost)?;
     assert!(next(&mut db)?.is_none(), "the service may have charged for it: nothing asks again by itself");
 
@@ -419,7 +429,7 @@ fn a_message_after_a_lost_answer_carries_the_steps_and_their_results() -> Result
         .find(|line| line.starts_with("Your last turns failed"))
         .with_context(|| format!("no word about the failed turn: {context}"))?;
     let done: Value = serde_json::from_str(&line[line.find('[').context("the note is not data")?..])?;
-    assert_eq!(done, json!([{"why":"The model service lost the answer","steps":[{"tool":"read_file",
+    assert_eq!(done, json!([{"why":"Answer lost","steps":[{"tool":"read_file",
         "arguments":"{\"path\":\"seed4.csv\"}","result":"{\"status\":\"complete\",\"output\":\"0.71\"}"}]}]));
     answer(&mut db, "second", "Better.")?;
 

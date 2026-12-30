@@ -1,0 +1,46 @@
+# Curated catalog entry: Paradigm Local Literature & Lattice MCP (ADR-001 §8.1).
+# Local loopback Streamable HTTP server; independent of Synth Code runtime.
+id = "paradigm"
+title = "Paradigm"
+url = "http://127.0.0.1:43200/mcp"
+transport = "streamable_http"
+auth = "none"
+scopes = ""
+instructions = "server"
+always_show = [
+    "paradigm_search_corpus",
+    "paradigm_read_passage",
+    "paradigm_lookup_symbol",
+    "paradigm_lattice_neighborhood",
+]
+
+[policy]
+# Newly discovered tools require approval until independently vetted for reads.
+read_prefixes = [
+    "paradigm_search_",
+    "paradigm_read_",
+    "paradigm_lookup_",
+    "paradigm_lattice_",
+    "paradigm_author_",
+    "paradigm_compare_"
+]
+read_names = [
+    "paradigm_author_dossier",
+    "paradigm_compare_works",
+    "paradigm_lattice_neighborhood",
+    "paradigm_lookup_symbol",
+    "paradigm_read_passage",
+    "paradigm_search_corpus"
+]
+write_names = [
+    "paradigm_ingest_source",
+    "paradigm_inspect_kept_passages",
+    "paradigm_keep_passage",
+    "paradigm_report_feedback",
+    "paradigm_save_note",
+    "paradigm_ui_author_filter",
+    "paradigm_ui_comparison_refresh",
+    "paradigm_ui_lattice_expand",
+    "paradigm_ui_reader_page",
+    "paradigm_ui_symbol_hover"
+]

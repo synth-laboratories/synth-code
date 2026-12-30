@@ -106,14 +106,19 @@ def call_retrieve(home: MemoryHome, sink: ReadSink, raw: dict[str, object]) -> l
     args = RetrieveArgs.decode(raw)
     book = PressureBook(home, sink)
     out: list[RecordWire] = []
-    for row in book.list(kind=args.kind, state=args.state):
+    rows = book.readable()
+    named = {row.resolved.entry.id for row in rows}
+    for row in rows:
+        if args.kind not in (None, row.record.kind) or args.state not in (None, row.state):
+            continue
         record = book.read(row.resolved.entry.id)
         out.append(RecordWire(
             id=str(row.resolved.entry.id), kind=record.kind.value, title=record.title,
             body=record.body, scope=row.resolved.scope.value,
             commit=None if row.resolved.commit is None else str(row.resolved.commit),
             state=row.state.value,
-            superseded_by=None if row.superseded_by is None else str(row.superseded_by),
+            superseded_by=None if row.superseded_by is None else (
+                str(row.superseded_by) if row.superseded_by in named else "an entry of a stricter project"),
         ))
     return out
 

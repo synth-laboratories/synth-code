@@ -7,7 +7,6 @@ Remote providers fail closed when ``SYNTH_CODE_OFFLINE`` is truthy or ``offline=
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import inspect
 import json
@@ -20,6 +19,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib import error as url_error
@@ -27,27 +27,30 @@ from uuid import uuid4
 
 from . import notebook_local_runtime as local_runtime
 from . import notebook_transport as transport
+from .edition import provider_environment
 from .limits import LIMITS
+from .model_routes import CHATGPT, provider_routes
+from .outgoing import SECRETS_REMOVED, SECRETS_UNCHECKED, keep_here
+from .project_file import ProjectFileRefused
+from .security_preferences import private_lines
 
 if TYPE_CHECKING:
+    from .codex_sub import CodexAuth
     from .notebook_steering import RunningMessages
 
 __all__ = (
     "CODEX_DEFAULT_MODEL", "CODEX_MODELS", "DEFAULT_PROVIDER_ORDER",
     "INKLING_DEFAULT_MODEL", "INKLING_MODELS", "PROVIDER_DESTINATIONS",
     "PROVIDER_LABELS", "STATUS_LABELS", "TURN_TIMEOUT_SECONDS", "ModelProviderError", "ProviderErrorCode",
-    "ProviderKind", "ProviderReadiness", "ProviderStatus", "codex_models",
+    "ProviderKind", "ProviderReadiness", "ProviderStatus", "codex_binding", "codex_models",
     "describe_active_provider", "describe_catalog", "generate_with_provider",
     "inkling_models", "is_offline", "messages_byte_count", "output_limit", "probe_codex_passive",
     "probe_inkling_passive", "probe_local_loopback_passive", "resolve_agent_preview_model",
-    "run_agent_model_generate", "stream_provider_generate", "validate_provider_fields",
+    "run_agent_model_generate", "stream_admitted", "stream_provider_generate", "validate_provider_fields",
 )
 
-CODEX_DEFAULT_MODEL = "gpt-6.2-sol"
-CODEX_MODELS: tuple[str, ...] = (
-    "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna",
-    "gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5-mini",
-)
+CODEX_DEFAULT_MODEL = provider_routes(CHATGPT).default_model
+CODEX_MODELS: tuple[str, ...] = tuple(provider_routes(CHATGPT).models)
 INKLING_DEFAULT_MODEL = "inkling-2-mini"
 INKLING_MODELS: tuple[str, ...] = ("inkling-2-mini",)
 _SHOAL_ORIGIN, _SYNTH_API_ORIGIN = "https://shoal.usesynth.ai", "https://api.usesynth.ai"
@@ -146,12 +149,12 @@ class ProviderStatus:
 
 
 def codex_models() -> tuple[str, ...]:
-    try:
-        from . import codex_sub
-
-        return tuple(codex_sub.MODELS)
-    except ImportError:
+    package = __package__ or "synth_code"
+    if find_spec(f"{package}.codex_sub") is None:
         return CODEX_MODELS
+    from . import codex_sub
+
+    return tuple(codex_sub.MODELS)
 
 
 def inkling_models(extra: Sequence[str] = ()) -> tuple[str, ...]:
@@ -204,21 +207,6 @@ def _nonempty(v: object) -> bool:
     return isinstance(v, str) and bool(v.strip()) and "\n" not in v and "\r" not in v
 
 
-def _jwt_plan_label(token: object) -> str | None:
-    if not isinstance(token, str) or len(parts := token.strip().split(".")) != 3 or not parts[1]:
-        return None
-    try:
-        claims = json.loads(base64.urlsafe_b64decode((parts[1] + "=" * (-len(parts[1]) % 4)).encode("ascii")).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return None
-    if not isinstance(claims, Mapping):
-        return None
-    ac = claims.get("https://api.openai.com/auth")
-    raw = (ac.get("chatgpt_plan_type") or ac.get("plan_type") if isinstance(ac, Mapping) else None) or claims.get("chatgpt_plan_type") or claims.get("plan_type") or claims.get("plan")
-    cleaned = raw.strip().lower().removeprefix("chatgpt_").removeprefix("chatgpt-") if isinstance(raw, str) and 0 < len(raw.strip()) <= LIMITS.notebook_plan_name_chars_max else ""
-    return cleaned.title() if cleaned else None
-
-
 def _exp_ok(rec: Mapping[str, Any], now: float) -> bool:
     if (exp := rec.get("expires_at")) is None:
         return True
@@ -233,14 +221,58 @@ def _exp_ok(rec: Mapping[str, Any], now: float) -> bool:
     return False
 
 
-def _codex_auth_candidates(active: Mapping[str, str], home: Path | None, auth_file: Path | None = None) -> tuple[Path, ...]:
+def _notebook_codex_auth(
+    active: Mapping[str, str], home: Path | None = None, auth_file: Path | None = None,
+) -> CodexAuth:
+    """Use one private profile for readiness and every attempt, including in the bundled worker."""
+    from . import codex_sub, shoal
+
     if auth_file is not None:
-        return (auth_file,)
-    if (codex_home := active.get("CODEX_HOME")) and codex_home.startswith("/") and "\x00" not in codex_home:
-        return (Path(codex_home) / "auth.json",)
-    base_home, xdg = _effective_home(active, home), active.get("XDG_CONFIG_HOME")
-    cfg_root = Path(xdg) / "synth-code" if xdg and xdg.startswith("/") and "\x00" not in xdg else base_home / ".config/synth-code"
-    return (cfg_root / "chatgpt/auth.json", base_home / ".codex/auth.json")
+        return codex_sub.read_auth(auth_file)
+    explicit_home = active.get("SYNTH_NOTEBOOK_HOST_HOME") or active.get("HOME")
+    if home is None and explicit_home and (
+        not explicit_home.startswith("/") or "\x00" in explicit_home or not Path(explicit_home).is_dir()
+    ):
+        raise shoal.ShoalError("codex_auth_invalid")
+    base_home = _effective_home(active, home)
+    xdg = active.get("XDG_CONFIG_HOME")
+    if xdg and (not xdg.startswith("/") or "\x00" in xdg):
+        raise shoal.ShoalError("codex_auth_invalid")
+    root = (Path(xdg) if xdg else base_home / ".config") / "synth-code"
+    managed = root / "chatgpt/auth.json"
+    external = base_home / ".codex/auth.json"
+    # The bundled notebook does not ship auth_session. Read its private choice contract.
+    choice, error = _read_private_json(root / "chatgpt-profile.json")
+    if choice is not None and "disconnected" in choice:
+        if choice.get("disconnected") is True:
+            raise shoal.ShoalError("codex_auth_missing")
+        raise shoal.ShoalError("codex_auth_invalid")
+    if error == "invalid":
+        raise shoal.ShoalError("codex_auth_invalid")
+    if codex_home := active.get("CODEX_HOME"):
+        if not codex_home.startswith("/") or "\x00" in codex_home:
+            raise shoal.ShoalError("codex_auth_invalid")
+        return codex_sub.read_auth(Path(codex_home) / "auth.json")
+    if error == "missing":
+        target = managed if os.path.lexists(managed) else external
+    elif choice is not None and choice.get("choice") == "sign_in_synth_profile":
+        target = managed
+    elif choice is not None and choice.get("choice") == "use_external_codex":
+        target = external
+    else:
+        raise shoal.ShoalError("codex_auth_invalid")
+    return codex_sub.read_auth(target)
+
+
+def codex_binding(project_id: str) -> str:
+    """Return an owner-local commitment without recording account IDs, paths or bearer tokens."""
+    from . import codex_sub, shoal
+
+    try:
+        auth = _notebook_codex_auth(os.environ)
+    except shoal.ShoalError as exc:
+        raise _map_remote_error(ProviderKind.CODEX, exc) from exc
+    return codex_sub.account_fingerprint(hashlib.sha256(project_id.encode()).hexdigest(), auth)
 
 
 def probe_codex_passive(*, env: Mapping[str, str] | None = None, home: Path | None = None, auth_file: Path | None = None, offline: bool = False) -> ProviderStatus:
@@ -248,27 +280,23 @@ def probe_codex_passive(*, env: Mapping[str, str] | None = None, home: Path | No
     active, models = (os.environ if env is None else env), codex_models()
     if is_offline(active, offline=offline):
         return ProviderStatus(ProviderKind.CODEX, ProviderReadiness.OFFLINE, models, CODEX_DEFAULT_MODEL, error_code=ProviderErrorCode.REMOTE_OFFLINE_REFUSED.value)
-    saw_invalid = False
-    for candidate in _codex_auth_candidates(active, home, auth_file):
-        doc, err = _read_private_json(candidate)
-        if err == "missing":
-            continue
-        if err is not None or doc is None:
-            saw_invalid = True
-            continue
-        tokens = doc.get("tokens") if isinstance(doc.get("tokens"), Mapping) else {}
-        oauth = doc.get("oauth") if isinstance(doc.get("oauth"), Mapping) else {}
-        if not any(_nonempty(c) for c in (tokens.get("access_token"), doc.get("access_token"), oauth.get("access_token"))):
-            continue
-        plan = next((str(p).strip().title() for p in (doc.get("chatgpt_plan_type"), doc.get("plan_type"), doc.get("plan"), tokens.get("plan_type")) if isinstance(p, str) and 0 < len(p.strip()) <= LIMITS.notebook_plan_name_chars_max), None)
-        plan = plan or next((p for t in (tokens.get("id_token"), doc.get("id_token"), tokens.get("access_token"), doc.get("access_token")) if (p := _jwt_plan_label(t))), "ChatGPT subscription")
-        return ProviderStatus(ProviderKind.CODEX, ProviderReadiness.READY, models, CODEX_DEFAULT_MODEL, plan=plan)
-    return ProviderStatus(ProviderKind.CODEX, ProviderReadiness.INVALID if saw_invalid else ProviderReadiness.SIGN_IN, models, CODEX_DEFAULT_MODEL, error_code="codex_auth_invalid" if saw_invalid else ProviderErrorCode.CODEX_UNAUTHENTICATED.value)
+    from . import shoal
+
+    try:
+        auth = _notebook_codex_auth(active, home, auth_file)
+    except shoal.ShoalError as exc:
+        state = ProviderReadiness.INVALID if exc.code == "codex_auth_invalid" else ProviderReadiness.SIGN_IN
+        code = ProviderErrorCode.CODEX_UNAUTHENTICATED.value if exc.code == "codex_auth_missing" else exc.code
+        return ProviderStatus(ProviderKind.CODEX, state, models, CODEX_DEFAULT_MODEL, error_code=code)
+    return ProviderStatus(ProviderKind.CODEX, ProviderReadiness.READY, models, CODEX_DEFAULT_MODEL,
+                          plan=auth.plan or "ChatGPT subscription")
 
 
 def probe_inkling_passive(*, env: Mapping[str, str] | None = None, home: Path | None = None, credentials_file: Path | None = None, offline: bool = False, now: float | None = None) -> ProviderStatus:
     """Read-only check of local Synth/Shoal session state (ZERO network calls, ZERO token leakage)."""
-    active, current_now, base_models = (os.environ if env is None else env), (time.time() if now is None else now), inkling_models()
+    active = provider_environment(os.environ if env is None else env)
+    current_now = time.time() if now is None else now
+    base_models = inkling_models()
     if is_offline(active, offline=offline):
         return ProviderStatus(ProviderKind.INKLING, ProviderReadiness.OFFLINE, base_models, INKLING_DEFAULT_MODEL, error_code=ProviderErrorCode.REMOTE_OFFLINE_REFUSED.value)
     if (grant_file := (active.get("SYNTH_CODE_INFERENCE_GRANT_FILE") or "").strip()):
@@ -288,10 +316,25 @@ def probe_inkling_passive(*, env: Mapping[str, str] | None = None, home: Path | 
     if isinstance(shoal_rec, Mapping) and _nonempty(shoal_rec.get("access_token")):
         if isinstance((cid := shoal_rec.get("client_id")), str) and cid.startswith(_SHOAL_MARKER):
             try:
-                if isinstance((meta := json.loads(cid[len(_SHOAL_MARKER) :])), Mapping) and isinstance(meta.get("eligible_model_ids"), list):
-                    extra.extend(m for m in meta["eligible_model_ids"] if isinstance(m, str))
+                meta = json.loads(cid[len(_SHOAL_MARKER) :])
             except ValueError:
-                pass
+                return ProviderStatus(
+                    ProviderKind.INKLING,
+                    ProviderReadiness.INVALID,
+                    base_models,
+                    INKLING_DEFAULT_MODEL,
+                    error_code=ProviderErrorCode.INKLING_UNAUTHENTICATED.value,
+                )
+            if not isinstance(meta, Mapping):
+                return ProviderStatus(
+                    ProviderKind.INKLING,
+                    ProviderReadiness.INVALID,
+                    base_models,
+                    INKLING_DEFAULT_MODEL,
+                    error_code=ProviderErrorCode.INKLING_UNAUTHENTICATED.value,
+                )
+            if isinstance(meta.get("eligible_model_ids"), list):
+                extra.extend(m for m in meta["eligible_model_ids"] if isinstance(m, str))
         shoal_valid, shoal_expired = _exp_ok(shoal_rec, current_now), not _exp_ok(shoal_rec, current_now)
     oauth_valid = isinstance(api_rec, Mapping) and _nonempty(api_rec.get("access_token")) and _exp_ok(api_rec, current_now)
     models = inkling_models(extra)
@@ -311,7 +354,7 @@ def probe_local_loopback_passive(*, runtime_config: local_runtime.LocalRuntimeCo
     return ProviderStatus(ProviderKind.LOCAL_LOOPBACK, ProviderReadiness.READY, (cfg.model_name,) if cfg.model_name else (), cfg.model_name or cfg.kind.value, base_url=cfg.base_url, runtime_kind=cfg.kind.value, supports_live_steering=True)
 
 
-def validate_provider_fields(model_provider: str | None, model_runtime: str | None, model_url: str | None, model_name: str | None) -> tuple[str | None, str | None, str | None, str | None]:
+def validate_provider_fields(model_provider: str | None, model_runtime: str | None, model_url: str | None, model_name: str | None, *, owner: Path | None = None) -> tuple[str | None, str | None, str | None, str | None]:
     """Strictly validate persisted provider + loopback fields for ``toolchains.json``."""
     if model_provider is None:
         return (None, *local_runtime.validate_stored_fields(model_runtime, model_url, model_name))
@@ -320,15 +363,26 @@ def validate_provider_fields(model_provider: str | None, model_runtime: str | No
     raw = model_provider.strip().lower()
     if raw in _LOOPBACK_ALIASES:
         return (ProviderKind.LOCAL_LOOPBACK.value, *local_runtime.validate_stored_fields(raw, model_url, model_name))
-    try:
-        kind = ProviderKind(raw)
-    except ValueError as exc:
-        raise ModelProviderError(ProviderErrorCode.INVALID_PROVIDER, f"unknown provider {model_provider!r}") from exc
     clean_model: str | None = None
     if model_name not in (None, ""):
         if not isinstance(model_name, str) or not model_name.strip() or len(model_name) > 256 or "\x00" in model_name:
             raise ModelProviderError(ProviderErrorCode.INVALID_MODEL, "invalid model name")
         clean_model = model_name.strip()
+    try:
+        kind = ProviderKind(raw)
+    except ValueError as exc:
+        if owner is not None:
+            from . import notebook_provider_registry as preg
+            try:
+                prof = preg.get_provider(owner, raw)
+                return prof.id, None, None, clean_model or prof.default_model
+            except preg.ProviderRegistryError as reg_exc:
+                if reg_exc.code != "provider_not_found":
+                    raise ModelProviderError(
+                        ProviderErrorCode.INVALID_PROVIDER,
+                        f"provider registry error ({reg_exc.code}): {reg_exc.detail or raw}",
+                    ) from reg_exc
+        raise ModelProviderError(ProviderErrorCode.INVALID_PROVIDER, f"unknown provider {model_provider!r}") from exc
     if kind in (ProviderKind.CODEX, ProviderKind.INKLING):
         if model_url not in (None, ""):
             raise ModelProviderError(ProviderErrorCode.INVALID_PROVIDER, f"{kind.value} does not accept custom url")
@@ -355,24 +409,50 @@ def describe_catalog(*, owner: Path | None = None, owner_config: Any = None, env
     s_prov, s_rt, s_url, s_name = (getattr(cfg, k, None) for k in ("model_provider", "model_runtime", "model_url", "model_name")) if cfg is not None else (None, None, None, None)
     eff_rt = runtime_config if runtime_config is not None else local_runtime.resolve_stored_runtime(active, (s_rt, s_url, s_name))
     statuses = {"codex": probe_codex_passive(env=active, home=home, auth_file=auth_file, offline=off), "inkling": probe_inkling_passive(env=active, home=home, credentials_file=credentials_file, offline=off), "local_loopback": probe_local_loopback_passive(runtime_config=eff_rt, env=active, probe_socket=probe_loopback)}
+    custom_dicts: dict[str, dict[str, Any]] = {}
+    if owner is not None:
+        from . import notebook_provider_registry as preg
+        try:
+            custom_dicts = {row["provider"]: row for row in preg.provider_rows(owner, env=active, home=home, offline=off)}
+        except preg.ProviderRegistryError as exc:
+            raise ModelProviderError(
+                ProviderErrorCode.UNAVAILABLE,
+                f"provider registry error ({exc.code}): {exc.detail}",
+            ) from exc
     chosen_p, chosen_m, source = None, (model_name or (active.get("SYNTH_NOTEBOOK_MODEL_NAME") or "").strip() or None), "auto"
     if provider is not None:
         raw_p = provider.strip().lower()
         chosen_p = "local_loopback" if raw_p in _LOOPBACK_ALIASES else raw_p
-        if chosen_p not in statuses:
+        if chosen_p not in statuses and chosen_p not in custom_dicts:
             raise ModelProviderError(ProviderErrorCode.INVALID_PROVIDER, f"unknown provider {provider!r}")
         source = "request"
     elif (env_p := (active.get("SYNTH_NOTEBOOK_PROVIDER") or "").strip().lower()):
-        if env_p not in statuses:
+        if env_p not in statuses and env_p not in custom_dicts:
             raise ModelProviderError(ProviderErrorCode.INVALID_PROVIDER, f"unknown provider {env_p!r}")
         chosen_p, source = env_p, "env"
     elif ("SYNTH_NOTEBOOK_MODEL_RUNTIME" in active or "SYNTH_NOTEBOOK_MODEL_URL" in active) and eff_rt.kind != local_runtime.LocalRuntimeKind.BUNDLED:
         chosen_p, source = "local_loopback", "env"
-    elif s_prov in statuses:
+    elif s_prov in statuses or s_prov in custom_dicts:
         chosen_p, chosen_m, source = s_prov, (chosen_m or s_name), "owner_config"
     elif eff_rt.kind != local_runtime.LocalRuntimeKind.BUNDLED:
         chosen_p, chosen_m, source = "local_loopback", (chosen_m or eff_rt.model_name), "owner_config"
     chosen_p = chosen_p or next((k.value for k in DEFAULT_PROVIDER_ORDER if statuses[k.value].available), "codex")
+    all_providers = {**{k: v.to_dict() for k, v in statuses.items()}, **custom_dicts}
+    order = [k.value for k in DEFAULT_PROVIDER_ORDER] + sorted(custom_dicts)
+    if chosen_p in custom_dicts:
+        cst = custom_dicts[chosen_p]
+        eff_m = chosen_m or cst.get("default_model") or chosen_p
+        return {
+            "available": bool(cst["available"]), "provider": chosen_p, "selected_provider": chosen_p,
+            "model": eff_m, "selected_model": eff_m, "name": eff_m, "destination": cst["destination"],
+            "identity": _provider_identity(chosen_p, eff_m, cst["destination"], cst.get("base_url")),
+            "network": bool(cst["network"]), "offline": off, "status": "Available" if cst["available"] else cst["status_label"],
+            "readiness": cst["readiness"], "source": source, "runtime": cst["wire_pattern"],
+            "base_url": cst.get("base_url"), "supports_streaming": bool(cst["supports_streaming"]),
+            "supports_live_steering": False, "supports_tools": bool(cst["supports_tools"]),
+            "loopback_only": not cst["network"], "error": cst.get("error"),
+            "providers": all_providers, "provider_order": order,
+        }
     st = statuses[chosen_p]
     eff_m = chosen_m or (CODEX_DEFAULT_MODEL if chosen_p == "codex" else INKLING_DEFAULT_MODEL if chosen_p == "inkling" else st.default_model or "local")
     if chosen_p == "codex" and eff_m not in st.models:
@@ -385,7 +465,7 @@ def describe_catalog(*, owner: Path | None = None, owner_config: Any = None, env
         "readiness": st.readiness.value, "source": source, "runtime": st.runtime_kind or chosen_p,
         "base_url": st.base_url, "supports_streaming": True, "supports_live_steering": st.supports_live_steering,
         "supports_tools": supports_tools(st.provider), "loopback_only": not st.network, "error": st.error_code,
-        "providers": {k: v.to_dict() for k, v in statuses.items()}, "provider_order": [k.value for k in DEFAULT_PROVIDER_ORDER],
+        "providers": all_providers, "provider_order": order,
     }
 
 
@@ -398,6 +478,25 @@ def describe_active_provider(*, owner: Path | None = None, owner_config: Any = N
         if raw_env is not None and bundled_describe is not None:
             return bundled_describe()
     return describe_catalog(owner=owner, owner_config=owner_config, env=active, home=home, provider=provider, model_name=model_name, runtime_config=runtime_config, probe_loopback=probe_loopback, offline=offline)
+
+
+def has_account(owner: Path | None = None) -> bool:
+    """Whether an account is signed in or connected here, offline too. Reads files only.
+
+    The app's own Python has no `core_accounts`, whose rule this is.
+    """
+    from .notebook_agent_keys import any_connected
+
+    env = {name: value for name, value in os.environ.items() if name != "SYNTH_CODE_OFFLINE"}
+    probes = (probe_codex_passive(env=env), probe_inkling_passive(env=env))
+    return any_connected(owner) or any(found.readiness is ProviderReadiness.READY for found in probes)
+
+
+def is_custom(owner: Path, provider: str) -> bool:
+    """Whether the owner added this provider. Words go to it only under the outbound gate."""
+    from . import notebook_provider_registry as registry
+
+    return provider not in {*ProviderKind, *local_runtime.LocalRuntimeKind} and registry.is_configured(owner, provider)
 
 
 def supports_tools(provider: str) -> bool:
@@ -437,6 +536,7 @@ def _adapt_step_messages(messages: Sequence[Mapping[str, Any]]) -> tuple[str, li
 
 _ERROR_RULES: dict[ProviderKind, tuple[tuple[tuple[str, ...], ProviderErrorCode, str], ...]] = {
     ProviderKind.CODEX: (
+        (("codex_auth_changed",), ProviderErrorCode.CODEX_UNAUTHENTICATED, "Codex session changed"),
         (("codex_auth_missing", "signed_out"), ProviderErrorCode.CODEX_UNAUTHENTICATED, "Codex sign-in required"),
         (("codex_auth_expired", "codex_auth_invalid", "expired"), ProviderErrorCode.CODEX_EXPIRED, "Codex session expired"),
         (("usage_limit", "allowance_exhausted"), ProviderErrorCode.CODEX_USAGE_LIMIT, "Codex usage limit reached"),
@@ -456,6 +556,8 @@ def _map_remote_error(provider: ProviderKind, exc: BaseException) -> ModelProvid
         return exc
     if isinstance(exc, PermissionError) and "offline_notebook" in str(exc):
         return ModelProviderError(ProviderErrorCode.REMOTE_OFFLINE_REFUSED, "offline notebook transport refused remote call")
+    if getattr(exc, "code", None) == SECRETS_UNCHECKED:
+        return ModelProviderError(SECRETS_UNCHECKED, exc.detail)
     if isinstance(exc, TimeoutError):
         return ModelProviderError(ProviderErrorCode.TIMEOUT, f"{provider.value} request timed out")
     fault = getattr(exc, "fault", None)
@@ -501,8 +603,8 @@ def _build_remote_receipt(provider: ProviderKind, model_id: str, receipt: object
     result: dict[str, Any] = {
         "event": "done", "answer": answer,
         # None when the provider did not report a count.
-        "input_tokens": usage["input_tokens"] if type(usage.get("input_tokens")) is int else None,
-        "output_tokens": usage["output_tokens"] if type(usage.get("output_tokens")) is int else None,
+        "input_tokens": usage["input_tokens"] if type(usage.get("input_tokens")) is int and usage["input_tokens"] >= 0 else None,
+        "output_tokens": usage["output_tokens"] if type(usage.get("output_tokens")) is int and usage["output_tokens"] >= 0 else None,
         "elapsed_seconds": round(time.monotonic() - started, 3), "limit_reached": False,
         "provider": provider.value, "model": str(receipt.get("model") or model_id) if isinstance(receipt, Mapping) else model_id,
         "destination": dest, "identity": _provider_identity(provider.value, model_id, dest),
@@ -517,7 +619,7 @@ def _build_remote_receipt(provider: ProviderKind, model_id: str, receipt: object
     return result
 
 
-def _run_remote_step(*, provider: ProviderKind, model_id: str, messages: Sequence[Mapping[str, Any]], check: Callable[[], None] | None, cancel_event: threading.Event | None, timeout_seconds: float, env: Mapping[str, str], offline: bool, step_executor: Callable[[dict[str, Any], Callable[[object], None], Callable[[], bool]], Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] = (), conversation: str | None = None, step_index: int = 0) -> Iterator[dict[str, Any]]:
+def _run_remote_step(*, provider: ProviderKind, model_id: str, messages: Sequence[Mapping[str, Any]], check: Callable[[], None] | None, cancel_event: threading.Event | None, timeout_seconds: float, env: Mapping[str, str], offline: bool, step_executor: Callable[[dict[str, Any], Callable[[object], None], Callable[[], bool]], Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] = (), conversation: str | None = None, step_index: int = 0, reasoning_effort: str | None = None) -> Iterator[dict[str, Any]]:
     if is_offline(env, offline=offline):
         raise ModelProviderError(ProviderErrorCode.REMOTE_OFFLINE_REFUSED, f"{provider.value} blocked while offline")
     if check is not None:
@@ -535,6 +637,16 @@ def _run_remote_step(*, provider: ProviderKind, model_id: str, messages: Sequenc
         "tools": [dict(tool) for tool in tools], "tool_choice": "auto" if tools else "none", "parallel_tool_calls": False,
         "max_output_tokens": shoal.StepRole.SIDE.output_limit,
     }
+    if provider is ProviderKind.CODEX:
+        from . import codex_sub
+
+        step["service_tier"] = "default"
+        if reasoning_effort is not None:
+            if reasoning_effort not in codex_sub.model_spec(model_id).efforts:
+                raise ModelProviderError(ProviderErrorCode.INVALID_MODEL, "unsupported Codex reasoning effort")
+            step["effort"] = reasoning_effort
+        elif model_id == CODEX_DEFAULT_MODEL:
+            step["effort"] = codex_sub.model_spec(model_id).default_effort
     ev_q: queue.Queue[tuple[str, Any]] = queue.Queue()
     aborted, started, deadline = threading.Event(), time.monotonic(), time.monotonic() + float(timeout_seconds)
 
@@ -544,10 +656,16 @@ def _run_remote_step(*, provider: ProviderKind, model_id: str, messages: Sequenc
             raise _AbortStream()
         if isinstance(ev, Mapping) and ev.get("type") == "response.output_text.delta" and isinstance((d := ev.get("delta")), str) and d:
             ev_q.put(("delta", d))
+        elif isinstance(ev, Mapping) and ev.get("type") == shoal.SECRETS_REMOVED_EVENT:
+            ev_q.put(("removed", ev["count"]))
+
+    def has_custody() -> bool:
+        cancelled = cancel_event is not None and cancel_event.is_set()
+        return not aborted.is_set() and not cancelled and time.monotonic() < deadline
 
     def worker() -> None:
         try:
-            ev_q.put(("done", step_executor(step, on_event, lambda: not aborted.is_set())))
+            ev_q.put(("done", step_executor(step, on_event, has_custody)))
         except _AbortStream:
             ev_q.put(("cancelled", None))
         except Exception as exc:  # noqa: BLE001 — cross-thread exception relay mapped on caller thread
@@ -579,8 +697,12 @@ def _run_remote_step(*, provider: ProviderKind, model_id: str, messages: Sequenc
                 aborted.set()
                 raise ModelProviderError(ProviderErrorCode.INPUT_LIMIT, "provider output limit exceeded")
             chunks.append(payload)
-            yield {"event": "delta", "request_id": req_id, "delta": payload, "output_tokens": len(chunks), "provider": provider.value, "model": model_id}
+            yield {"event": "delta", "request_id": req_id, "delta": payload, "output_tokens": None, "provider": provider.value, "model": model_id}
+        elif tag == "removed":
+            yield {"event": SECRETS_REMOVED, "count": payload}
         elif tag == "cancelled":
+            if time.monotonic() >= deadline and not (cancel_event and cancel_event.is_set()):
+                raise ModelProviderError(ProviderErrorCode.TIMEOUT, f"{provider.value} timed out")
             raise ModelProviderError(ProviderErrorCode.CANCELLED, "cancelled")
         elif tag == "error":
             raise _map_remote_error(provider, payload) from payload
@@ -593,6 +715,7 @@ def _run_remote_step(*, provider: ProviderKind, model_id: str, messages: Sequenc
 
 
 def _resolve_inkling_stdlib_endpoint(active: Mapping[str, str]) -> tuple[str, str, str | None]:
+    active = provider_environment(active)
     now = time.time()
     if (grant_file := (active.get("SYNTH_CODE_INFERENCE_GRANT_FILE") or "").strip()):
         if not grant_file.startswith("/") or "\x00" in grant_file:
@@ -617,27 +740,35 @@ def _resolve_inkling_stdlib_endpoint(active: Mapping[str, str]) -> tuple[str, st
     if isinstance((cid := shoal_rec.get("client_id")), str) and cid.startswith(_SHOAL_MARKER):
         try:
             meta = json.loads(cid[len(_SHOAL_MARKER) :])
-            if isinstance(meta, Mapping) and isinstance(meta.get("binding"), Mapping) and _nonempty(meta["binding"].get("org_id")):
-                org = str(meta["binding"]["org_id"]).strip()
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise ModelProviderError(
+                ProviderErrorCode.INKLING_UNAUTHENTICATED, "corrupt Shoal client metadata"
+            ) from exc
+        if not isinstance(meta, Mapping):
+            raise ModelProviderError(
+                ProviderErrorCode.INKLING_UNAUTHENTICATED, "corrupt Shoal client metadata"
+            )
+        if isinstance(meta.get("binding"), Mapping) and _nonempty(meta["binding"].get("org_id")):
+            org = str(meta["binding"]["org_id"]).strip()
     return _SHOAL_ORIGIN, str(shoal_rec["access_token"]).strip(), org
 
 
-def _default_remote_exec(kind: ProviderKind, override: Callable[..., Mapping[str, Any]] | None, active: Mapping[str, str]) -> Callable[[dict[str, Any], Callable[[object], None], Callable[[], bool]], Mapping[str, Any]]:
+def _default_remote_exec(kind: ProviderKind, override: Callable[..., Mapping[str, Any]] | None, active: Mapping[str, str], binding: str | None) -> Callable[[dict[str, Any], Callable[[object], None], Callable[[], bool]], Mapping[str, Any]]:
     def _run(step: dict[str, Any], on_ev: Callable[[object], None], custody: Callable[[], bool]) -> Mapping[str, Any]:
         if kind is ProviderKind.CODEX:
             if override is not None:
                 return override(step, on_event=on_ev)
             from . import codex_sub
 
-            try:
-                return codex_sub.infer_step(step, on_event=on_ev)
-            except ModuleNotFoundError:
-                cand = next((p for p in _codex_auth_candidates(active, None) if os.path.lexists(p)), None)
-                if cand is None:
-                    raise ModelProviderError(ProviderErrorCode.CODEX_UNAUTHENTICATED, "Codex sign-in required") from None
-                return codex_sub.request_step(step, auth=codex_sub.read_auth(cand), on_event=on_ev)
+            def resolve_auth() -> codex_sub.CodexAuth:
+                auth = _notebook_codex_auth(active)
+                if binding is not None and codex_sub.account_fingerprint(binding.partition(".")[0], auth) != binding:
+                    raise ModelProviderError(ProviderErrorCode.CODEX_UNAUTHENTICATED, "Codex account changed")
+                if not custody():
+                    raise _AbortStream()
+                return auth
+
+            return codex_sub.infer_step(step, on_event=on_ev, resolve_auth=resolve_auth)
         if override is not None:
             return override(step, on_event=on_ev, has_custody=custody)
         from . import shoal
@@ -650,14 +781,57 @@ def _default_remote_exec(kind: ProviderKind, override: Callable[..., Mapping[str
     return _run
 
 
-def stream_provider_generate(messages: Sequence[Mapping[str, Any]], *, provider: str, model_id: str | None = None, limit: int = 256, check: Callable[[], None] | None = None, cancel_event: threading.Event | None = None, steer_queue: Any = None, timeout_seconds: float = TURN_TIMEOUT_SECONDS, env: Mapping[str, str] | None = None, offline: bool = False, runtime_config: local_runtime.LocalRuntimeConfig | None = None, codex_executor: Callable[..., Mapping[str, Any]] | None = None, shoal_executor: Callable[..., Mapping[str, Any]] | None = None, tools: Sequence[Mapping[str, Any]] = (), conversation: str | None = None, step_index: int = 0) -> Iterator[dict[str, Any]]:
-    """Execute one streaming model step on ``codex``, ``inkling``, or ``local_loopback``.
+def _owner_folder(owner: Path | None, active: Mapping[str, str]) -> Path | None:
+    return owner or (Path(named).resolve() if (named := (active.get("SYNTH_NOTEBOOK_STATE") or "").strip()) else None)
 
-    ``tools`` are definitions only. A requested call returns in the terminal event; nothing runs here.
-    """
-    active = os.environ if env is None else env
+
+def _keep_lines_here(project: Path) -> None:
+    """Learn what stays on this Mac. A file that cannot be read may say so of any line, so nothing leaves then."""
     try:
-        kind = ProviderKind(provider.strip().lower())
+        keep_here(private_lines(project))
+    except ProjectFileRefused as refused:
+        raise ModelProviderError(refused.code.value, f"{refused}, so nothing was sent") from refused
+
+
+def stream_provider_generate(messages: Sequence[Mapping[str, Any]], *, project: Path, provider: str, model_id: str | None = None, env: Mapping[str, str] | None = None, offline: bool = False, owner: Path | None = None, runtime_config: local_runtime.LocalRuntimeConfig | None = None, steer_queue: Any = None, **options: Any) -> Iterator[dict[str, Any]]:
+    """Execute one streaming model step with the text of PROJECT, if its rule lets this model get it."""
+    from .notebook_model_access import admit_request, note_removed
+
+    active = os.environ if env is None else env
+    if provider.strip().lower() in _TOOL_PROVIDERS and is_offline(active, offline=offline):
+        raise ModelProviderError(ProviderErrorCode.REMOTE_OFFLINE_REFUSED, f"{provider} blocked while offline")
+    local = provider.strip().lower() == ProviderKind.LOCAL_LOOPBACK
+    runtime = runtime_config or (local_runtime.config_from_env(active) if local else None)
+    model = model_id or (runtime.model_name if runtime is not None else None)
+    route = admit_request(project, _owner_folder(owner, active), provider, model)
+    if route is not None:
+        _keep_lines_here(project)
+    if local and route is not None:
+        steer_queue = None  # Each later message is another request to a company, and passes this check as its own turn.
+    for event in stream_admitted(messages, provider=provider, model_id=model_id, env=env, offline=offline, owner=owner, runtime_config=runtime, steer_queue=steer_queue, **options):
+        if event["event"] == SECRETS_REMOVED and route is not None:
+            note_removed(project, route, event["count"])
+        yield event
+
+
+def stream_admitted(messages: Sequence[Mapping[str, Any]], *, provider: str, model_id: str | None = None, limit: int = 256, check: Callable[[], None] | None = None, cancel_event: threading.Event | None = None, steer_queue: Any = None, timeout_seconds: float = TURN_TIMEOUT_SECONDS, env: Mapping[str, str] | None = None, offline: bool = False, owner: Path | None = None, runtime_config: local_runtime.LocalRuntimeConfig | None = None, codex_executor: Callable[..., Mapping[str, Any]] | None = None, shoal_executor: Callable[..., Mapping[str, Any]] | None = None, tools: Sequence[Mapping[str, Any]] = (), conversation: str | None = None, step_index: int = 0, approval_id: str | None = None, reasoning_effort: str | None = None, expected_codex_binding: str | None = None) -> Iterator[dict[str, Any]]:
+    """Send a step that `stream_provider_generate` let through. Only it and the worker that it starts may call this."""
+    active = os.environ if env is None else env
+    raw_provider = provider.strip().lower()
+    if raw_provider not in {k.value for k in ProviderKind}:
+        resolved_owner = _owner_folder(owner, active)
+        if resolved_owner is not None:
+            if transport.is_offline_process():
+                from . import notebook_provider_worker as provider_worker
+
+                yield from provider_worker.stream_provider_subprocess(provider=raw_provider, model_id=model_id, messages=messages, limit=limit, timeout_seconds=timeout_seconds, check=check, cancel_event=cancel_event, env=active, offline=offline, owner=resolved_owner, approval_id=approval_id)
+                return
+            from . import notebook_provider_transport as custom_transport
+
+            yield from custom_transport.stream_custom_provider(resolved_owner, raw_provider, messages, approval_id=approval_id, model_id=model_id, limit=limit, check=check, cancel_event=cancel_event, timeout_seconds=timeout_seconds, env=active, offline=offline, reasoning_effort=reasoning_effort)
+            return
+    try:
+        kind = ProviderKind(raw_provider)
     except ValueError as exc:
         raise ModelProviderError(ProviderErrorCode.INVALID_PROVIDER, f"unknown provider {provider!r}") from exc
     if tools and kind not in _TOOL_PROVIDERS:
@@ -670,9 +844,9 @@ def stream_provider_generate(messages: Sequence[Mapping[str, Any]], *, provider:
         if override is None and transport.is_offline_process():
             from . import notebook_provider_worker as provider_worker
 
-            yield from provider_worker.stream_provider_subprocess(provider=kind.value, model_id=chosen, messages=messages, limit=limit, timeout_seconds=timeout_seconds, check=check, cancel_event=cancel_event, env=active, offline=offline, tools=tools, conversation=conversation, step_index=step_index)
+            yield from provider_worker.stream_provider_subprocess(provider=kind.value, model_id=chosen, messages=messages, limit=limit, timeout_seconds=timeout_seconds, check=check, cancel_event=cancel_event, env=active, offline=offline, tools=tools, conversation=conversation, step_index=step_index, reasoning_effort=reasoning_effort, expected_codex_binding=expected_codex_binding)
             return
-        yield from _run_remote_step(provider=kind, model_id=chosen, messages=messages, check=check, cancel_event=cancel_event, timeout_seconds=timeout_seconds, env=active, offline=offline, step_executor=_default_remote_exec(kind, override, active), tools=tools, conversation=conversation, step_index=step_index)
+        yield from _run_remote_step(provider=kind, model_id=chosen, messages=messages, check=check, cancel_event=cancel_event, timeout_seconds=timeout_seconds, env=active, offline=offline, step_executor=_default_remote_exec(kind, override, active, expected_codex_binding), tools=tools, conversation=conversation, step_index=step_index, reasoning_effort=reasoning_effort)
         return
     cfg = runtime_config if runtime_config is not None else local_runtime.config_from_env(active)
     if model_id and cfg.model_name != model_id:
@@ -723,17 +897,24 @@ def resolve_agent_preview_model(model_mod: Any, owner: Path, params: Mapping[str
 
 def run_agent_model_generate(
     model_mod: Any, owner: Path, project_root: Path, plan: Mapping[str, Any], *, check: Callable[[], None],
-    messages: RunningMessages | None = None,
+    messages: RunningMessages | None = None, approval_id: str | None = None, timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Dispatch ``model.generate`` with provider/model/offline when supported by ``model_mod``."""
     sig = inspect.signature(model_mod.generate)
     kwargs: dict[str, Any] = {"identity": plan["model"]["identity"], "limit": plan["limit"], "check": check}
-    if "provider" in sig.parameters and plan.get("provider") in ("codex", "inkling", "local_loopback"):
+    if "provider" in sig.parameters and isinstance(plan.get("provider"), str) and plan["provider"] not in {"", *local_runtime.LocalRuntimeKind}:
         kwargs["provider"] = plan["provider"]
     if "model_name" in sig.parameters and isinstance(plan.get("model_id"), str):
         kwargs["model_name"] = plan["model_id"]
     if "offline" in sig.parameters:
         kwargs["offline"] = bool(plan.get("offline", False))
+    if timeout_seconds is not None:
+        kwargs["timeout_seconds"] = timeout_seconds
+    if "expected_codex_binding" in plan:
+        kwargs["expected_codex_binding"] = plan["expected_codex_binding"]
+        kwargs["reasoning_effort"] = plan["effort"]
+    if approval_id is not None:
+        kwargs["approval_id"] = approval_id
     if messages is not None:
         kwargs |= {"steer_queue": messages, "on_steered": messages.joined}
     return model_mod.generate(owner, project_root, plan["messages"], **kwargs)

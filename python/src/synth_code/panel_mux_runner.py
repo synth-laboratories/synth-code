@@ -47,6 +47,7 @@ from typing import Any, Literal, Self
 from . import panel_lease
 from .limits import LIMITS
 from .panel_card import Network, PanelCardRefused
+from .panel_handoff import PANEL_SOCKET
 from .panel_proposal import Launch, LaunchState, PanelPrograms, ProposalRefused, ProposedProgram
 from .redact import redact
 from .scoped_root_reader import (
@@ -713,7 +714,7 @@ def build_scrubbed_panel_env(
     scrubbed["SYNTH_PANEL_KIND"] = clean_kind
     scrubbed["SYNTH_PANEL_NONCE"] = nonce
     if mux_sock is not None:
-        scrubbed["SYNTH_PANEL_MUX_SOCK"] = str(mux_sock)
+        scrubbed[PANEL_SOCKET] = str(mux_sock)
     if shm_path is not None:
         scrubbed["SYNTH_PANEL_SHM_PATH"] = str(shm_path)
     if port is not None:
@@ -1259,11 +1260,11 @@ class PanelSurfaceChannel:
         return self.send_message({"type": "shutdown"})
 
     def wait_for_peer(self, timeout: float | None = None) -> bool:
-        wait = LIMITS.daemon_startup_timeout_seconds if timeout is None else float(timeout)
+        wait = LIMITS.panel_mux_answer_timeout_seconds if timeout is None else float(timeout)
         return self._peer_connected.wait(timeout=wait)
 
     def wait_for_frame(self, min_seq: int = 1, timeout: float | None = None) -> bool:
-        wait = LIMITS.daemon_startup_timeout_seconds if timeout is None else float(timeout)
+        wait = LIMITS.panel_mux_answer_timeout_seconds if timeout is None else float(timeout)
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
             with self._lock:
@@ -1284,7 +1285,7 @@ class PanelSurfaceChannel:
     def wait_for_visibility_ack(
         self, expected_visibility: str, timeout: float | None = None
     ) -> dict[str, Any] | None:
-        wait = LIMITS.daemon_startup_timeout_seconds if timeout is None else float(timeout)
+        wait = LIMITS.panel_mux_answer_timeout_seconds if timeout is None else float(timeout)
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
             with self._lock:
@@ -1303,7 +1304,7 @@ class PanelSurfaceChannel:
         timeout: float | None = None,
     ) -> dict[str, Any] | None:
         """Wait for a guest ``state_update`` UDS ack satisfying optional ``min_count`` and ``predicate``."""
-        wait = LIMITS.daemon_startup_timeout_seconds if timeout is None else float(timeout)
+        wait = LIMITS.panel_mux_answer_timeout_seconds if timeout is None else float(timeout)
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
             with self._lock:

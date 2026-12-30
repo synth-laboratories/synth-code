@@ -13,11 +13,10 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from importlib import metadata
 from pathlib import Path
-from typing import Any
-
-from synth_code_plugins._sdk.contracts import Activation
+from typing import TYPE_CHECKING, Any
 
 from . import edition
+from .agent_accounts import ACCOUNTS
 from .side_model_bindings import (
     DEFAULT_SIDE_PROVIDER,
     SIDE_AGENT_ROLES,
@@ -47,6 +46,9 @@ from .side_model_bindings import (
     usage_from_turn_result,
     validate_state_dir,
 )
+
+if TYPE_CHECKING:
+    from synth_code_plugins._sdk.contracts import Activation
 
 __all__ = [
     "ALWAYS_ON_PACKS",
@@ -170,6 +172,8 @@ def saved_side_models_for(session_state: Path | None) -> tuple[SideModelBinding,
 
 def default_manifest_activation(pack: str) -> Activation:
     """Declared default activation mode matching bundled `plugin.toml` manifests."""
+    from synth_code_plugins._sdk.contracts import Activation
+
     if pack in ALWAYS_ON_PACKS:
         return Activation.ALWAYS
     if pack in DEFAULT_ON_PACKS:
@@ -277,6 +281,8 @@ def resolve_pack_activation(
     committed_enabled: bool | None = None,
 ) -> bool:
     """Resolve effective activation: `always` stays on, committed per-run state wins, then `default_on`."""
+    from synth_code_plugins._sdk.contracts import Activation
+
     if not isinstance(activation, Activation):
         raise SideAgentsPreferenceError("activation_invalid", f"unknown activation {activation!r}")
     if activation is Activation.ALWAYS:
@@ -393,7 +399,10 @@ def run_cli(
         preference = load_side_agents_preference(effective_state)
     elif action == "model":
         provider_arg = args.get("provider", DEFAULT_SIDE_PROVIDER)
-        provider = {"synth": "inkling-2-mini", "codex": "chatgpt-subscription"}.get(provider_arg, provider_arg)
+        provider = {
+            **{account.key: account.provider for account in ACCOUNTS},
+            "reflection": "reflection-subscription",
+        }.get(provider_arg, provider_arg)
         require_built_in_model(provider, args["model"])
         set_side_model_binding(effective_state, args["scope"], provider, args["model"], args.get("effort"))
         preference = load_side_agents_preference(effective_state)

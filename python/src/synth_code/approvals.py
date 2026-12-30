@@ -7,27 +7,22 @@ There is no auto-approve: each card needs an explicit owner decision.
 
 from __future__ import annotations
 
-import ast
-import difflib
 import io
 import json
 import re
 import time
-import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
-from decimal import Decimal
 from enum import Enum
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
-from . import (
-    ui_trace,
-)
+from . import ui_trace
+from .agent_accounts import by_provider
 from .approval_errors import (
     DELIVERY_UNCERTAIN_LEAD,
     ApprovalFailed,
@@ -36,34 +31,115 @@ from .approval_errors import (
     refuse_second_answer,
 )
 from .approval_marks import FAULT_WORDS, CardFault, has_hidden, local_clock, visible
-from .approval_member import asking_members
-from .automation_card import AutomationProposal, automation_proposal
 from .cells import cell_width, fit_cells, fit_cells_at, fold_cells, sanitize_text, wrap_cells
-from .client import Rejected
-from .command_card import (
-    COMMAND_RUN as _COMMAND_RUN,
-)
-from .command_card import (
-    command_card,
-    command_run_listing,
-    command_run_preview,
-    command_run_summary,
-    exact,
-    read_only_command,
-    shown_command,
-)
+from .credential_files import CREDENTIAL_WORDS, CredentialFile
 from .edition import BUILD_EDITION, auto_approve_available
-from .effect_words import ACTION_WORDS, DENIED_BECAUSE, TURN_CANCELLED, effect_action
-from .fault_words import failed_line, why
+from .effect_words import ACTION_WORDS, DENIED_BECAUSE, TURN_CANCELLED, EffectAction, effect_action
 from .labels import code_label, code_words
 from .limits import LIMITS
-from .standing_approvals import Standing, grant_line, key_label, read_grant, read_grants, read_standing, stop
-from .turn_status import NEEDS_YOU
+from .standing_approvals import (
+    UNAVAILABLE_CHARGE,
+    Asker,
+    NoHolder,
+    Standing,
+    brief_key_label,
+    grant_line,
+    index_charge,
+    key_label,
+    read_asker,
+    read_grant,
+    read_grants,
+    read_persons_alone,
+    read_standing,
+    standing_note,
+    stop,
+)
 from .wire import IDENTIFIER_MAX, WireError, WireFault, ident, opt_text
 
 if TYPE_CHECKING:
+    from .auto_approve_advice import Advice
+    from .automation_card import AutomationProposal
+    from .input_owner import HeldAnswer
+    from .outside_write_card import OutsideWrite
     from .plugin_commands import PackInstall
+    from .security_card import SecurityProposal
 
+
+def _commands():
+    from . import command_card
+
+    return command_card
+
+
+
+
+
+def __getattr__(name: str) -> Any:
+    """Preserve direct imports of card helpers without starting their subsystems on attach."""
+    if name in {"command_card", "command_run_listing", "command_run_preview", "command_run_summary",
+                "exact", "read_only_command", "shown_command"}:
+        return getattr(_commands(), name)
+    if name in {"AutomationProposal", "automation_proposal"}:
+        from . import automation_card
+
+        return getattr(automation_card, name)
+    if name in {"failed_line", "why"}:
+        from . import fault_words
+
+        return getattr(fault_words, name)
+    if name == "Rejected":
+        from .client import Rejected
+
+        return Rejected
+    if name == "documented_capability":
+        from .model_capability_matrix import documented_capability
+
+        return documented_capability
+    if name == "box_kinds":
+        from . import box_kinds
+
+        return box_kinds
+    if name == "asking_members":
+        from .approval_member import asking_members
+
+        return asking_members
+    if name in {"Advice", "read_advice"}:
+        from . import auto_approve_advice
+
+        return getattr(auto_approve_advice, name)
+    if name in {"OutsideWrite", "outside_write"}:
+        from . import outside_write_card
+
+        return getattr(outside_write_card, name)
+    if name in {"SecurityProposal", "security_proposal"}:
+        from . import security_card
+
+        return getattr(security_card, name)
+    if name in {"NO_TERMS", "swarm_card", "swarm_terms"}:
+        from . import swarm_terms
+
+        return getattr(swarm_terms, name)
+    if name == "ast":
+        import ast
+
+        return ast
+    if name == "difflib":
+        import difflib
+
+        return difflib
+    if name == "tomllib":
+        import tomllib
+
+        return tomllib
+    if name == "Decimal":
+        from decimal import Decimal
+
+        return Decimal
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+_COMMAND_RUN = EffectAction.COMMAND_RUN.value
+NEEDS_YOU = "Needs you"
 PREVIEW_LINES = LIMITS.approval_preview_lines
 EVALUATOR_TIMEOUT_SECONDS = LIMITS.workspace_evaluator_timeout_seconds
 DECISIONS_MAX = LIMITS.approval_decisions_shown
@@ -92,6 +168,9 @@ EFFECT_SUPERSEDED = "effect.superseded"
 _REVOKED_REASONS = frozenset({"grant_revoked"})
 _GLYPH_MOUNT = "glyph_mount"
 _HILLCLIMB_LAUNCH = "hillclimb_launch"
+_SWARM_LAUNCH = "swarm_launch"
+# Each starts work that somebody pays for.
+PAID_ACTIONS = frozenset({_HILLCLIMB_LAUNCH, _SWARM_LAUNCH})
 _WORKSPACE_EVALUATE = "workspace_evaluate"
 _WORKSPACE_COMPARE = "workspace_compare"
 _ENABLE_PACK = "enable_pack"
@@ -99,6 +178,7 @@ _SCRIPT_LAUNCH = "script_launch"  # lane:scriptlaunch SYN-6629
 COMMAND_RUN_LABEL = "run command"
 _RESEARCH_APPROVALS = {
     _HILLCLIMB_LAUNCH: "paid spend",
+    _SWARM_LAUNCH: "paid spend",
     _GLYPH_MOUNT: "mount panel",
     _WORKSPACE_EVALUATE: "evaluate policy",
     _WORKSPACE_COMPARE: "compare local policies",
@@ -144,12 +224,24 @@ MONITOR_PROBE_EFFECT = "Approving stores the monitor and runs the bounded read-o
 # An automation an agent asks to add, change, pause, resume or remove (automation_card.py).
 _AUTOMATION = "automation"
 AUTOMATION_LABEL = "Automation"
+# A change of who may get the project's text (security_card.py). Its whole text says what becomes allowed.
+_SECURITY_CHANGE = "security_change"
+SECURITY_LABEL = "Security"
+# A push, an issue, a comment or a pull request (outside_write_card.py). Its whole text says what leaves, and where to.
+_OUTSIDE_WRITE = "outside_write"
+OUTSIDE_WRITE_LABEL = "Write to GitHub"
+# Who may get the project's text, and what is written with the person's own key: no client or host answers these for the person, whatever a run lets it answer.
+PERSONS_ACTIONS = frozenset({_SECURITY_CHANGE, _OUTSIDE_WRITE})
 # An approval-gated MCP write (src/mcp_bridge.rs `WriteBody`, src/approval_summary.rs `McpCall`).
 _MCP_CALL = "mcp_call"
 MCP_CALL_LABEL = "MCP write"
+_EXPAND_CAPACITY = "expand_capacity"
+EXPAND_CAPACITY_LABEL = "Expand subagent capacity"
 # An approval-gated external file read/count (src/tool_registry.rs `ExternalReadBody`).
 _READ_EXTERNAL = "read_external"
 READ_EXTERNAL_LABEL = "read outside workspace"
+# The same action for one credential file (src/credential_read.rs).
+READ_ONCE_LABEL = "read sensitive file once"
 # An extension's gated read (qfr43 showed it as `create`): it reads, it never writes.
 _PLUGIN_READ = "plugin_read"
 PLUGIN_READ_LABEL = "read"
@@ -168,7 +260,8 @@ WRAP_MARK = "↳"
 CHANGE_HEAD_CELLS = LIMITS.approval_change_head_cells
 NO_CHANGE = "no change from the current file"
 # Every row of these cards says what will run or what it may touch. An automation says how many of its rows do.
-_BINDING = frozenset({_COMMAND_RUN, _MONITOR_PROBE, _SCRIPT_LAUNCH, _ENABLE_PACK, _MCP_CALL, _HILLCLIMB_LAUNCH})
+_BINDING = frozenset({_COMMAND_RUN, _MONITOR_PROBE, _SCRIPT_LAUNCH, _ENABLE_PACK, _MCP_CALL, _SECURITY_CHANGE, _OUTSIDE_WRITE,
+                      *PAID_ACTIONS})
 _DECIDED = frozenset({"effect.approved", "effect.denied", "effect.deferred"})
 _DECISION_KINDS = {
     "effect.approved": "Approved", "effect.denied": "Denied", "effect.deferred": LATER_VERDICT,
@@ -274,6 +367,9 @@ class PendingEffect:
     fault: CardFault | None
     operation: str | None = None
     standing: Standing = Standing.UNREPORTED
+    asker: Asker = NoHolder.UNREPORTED
+    advice: Advice | None = None
+    persons_alone: bool = False
 
 
 def _pending_entry(entry: object, at: str) -> PendingEffect:
@@ -287,6 +383,11 @@ def _pending_entry(entry: object, at: str) -> PendingEffect:
         action = opt_text(entry, "action", f"{at}.action")
         turn = opt_text(entry, "turn", f"{at}.turn")
         standing = read_standing(entry, f"{at}.standing")
+        asker = read_asker(entry, f"{at}.asker")
+        from .auto_approve_advice import read_advice
+
+        advice = read_advice(entry, f"{at}.advice")
+        persons_alone = read_persons_alone(entry, at)
     except WireError:
         return PendingEffect(effect, None, None, None, CardFault.MALFORMED_SOURCE)
     operation = _opt_nonempty(entry.get("op_id")) or _opt_nonempty(entry.get("operation")) or _opt_nonempty(entry.get("operation_id"))
@@ -296,13 +397,16 @@ def _pending_entry(entry: object, at: str) -> PendingEffect:
         action
         if action in (
             *_FILE_ACTIONS, *_RESEARCH_APPROVALS, _AGENT_PROFILE, _MONITOR_PROBE, _AUTOMATION,
-            _MCP_CALL, _READ_EXTERNAL, _COMMAND_RUN,
+            _MCP_CALL, _READ_EXTERNAL, _COMMAND_RUN, _SECURITY_CHANGE, _OUTSIDE_WRITE,
         )
         else None,
         turn,
         None,
         operation,
         standing,
+        asker,
+        advice,
+        persons_alone,
     )
 
 
@@ -356,9 +460,11 @@ _KEY_SCOPE = {ApprovalKey.GRANT_TOOL: ApprovalScope.TOOL, ApprovalKey.GRANT_ALL:
 
 def scope_offered(card: ApprovalCard, scope: ApprovalScope) -> bool:
     """Whether CARD offers SCOPE; the runtime checks the standing rule again on approve."""
+    if (charge := index_charge(card)) is not None:
+        return scope is ApprovalScope.ONCE and charge != UNAVAILABLE_CHARGE and card.fault is None
     if scope is ApprovalScope.ONCE:
         return True
-    if card.fault is not None or card.delivery_phase is DeliveryPhase.AWAITING_APPLY:
+    if card.persons_alone or card.fault is not None or card.delivery_phase is DeliveryPhase.AWAITING_APPLY:
         return False
     if scope is ApprovalScope.TOOL:
         return card.standing is Standing.ALLOWED
@@ -370,12 +476,44 @@ def grant_keys(card: ApprovalCard) -> tuple[str, ...]:
 
     What approves every later card keeps its whole warning at every width.
     """
-    offered = []
-    if scope_offered(card, ApprovalScope.TOOL):
-        offered.append(key_label(card.source_tool))
-    if scope_offered(card, ApprovalScope.ALL):
-        offered.append((f"! {GRANT_ALL_LABEL}",) * 2)
-    return tuple(" · ".join(words) for words in zip(*offered))
+    tool = scope_offered(card, ApprovalScope.TOOL)
+    return _with_all(card, key_label(card.source_tool, card.asker) if tool else ())
+
+
+def brief_grant_keys(card: ApprovalCard) -> tuple[str, ...]:
+    """The same keys naming the asking agent and only a count of those above it, for a card too narrow for the names."""
+    brief = brief_key_label(card.source_tool, card.asker) if scope_offered(card, ApprovalScope.TOOL) else ""
+    return _with_all(card, (brief,)) if brief else ()
+
+
+def _with_all(card: ApprovalCard, tool: tuple[str, ...]) -> tuple[str, ...]:
+    if not scope_offered(card, ApprovalScope.ALL):
+        return tool
+    everything = f"! {GRANT_ALL_LABEL}"
+    return tuple(f"{words} · {everything}" for words in tool) or (everything,)
+
+
+_HELD_WORDS = {
+    ApprovalKey.APPROVE: "Approves in a moment", ApprovalKey.DENY: "Denies in a moment",
+    ApprovalKey.LATER: "Leaves it for later in a moment", ApprovalKey.VIEW: "Shows more in a moment",
+}
+_TAKE_BACK = " · Esc takes it back"
+
+
+def _held_words(card: ApprovalCard, held: HeldAnswer, width: int, *, read: bool) -> str:
+    """The answer that the held key is about to give, or what Enter would allow beyond this act."""
+    key = ApprovalKey(held.key)
+    if not read and key in (ApprovalKey.APPROVE, ApprovalKey.GRANT_TOOL, ApprovalKey.GRANT_ALL):
+        return _clip("Nothing yet · v shows the rest first", width)
+    if key is ApprovalKey.GRANT_ALL:
+        wide = (GRANT_ALL_LABEL,)
+    elif key is ApprovalKey.GRANT_TOOL:
+        wide = tuple(words.removeprefix("t ") for words in key_label(card.source_tool, card.asker))
+    else:
+        return _clip(_HELD_WORDS[key] + _TAKE_BACK, width)
+    lead = "Enter allows: " if held.needs_enter else "Then Enter allows: "
+    words = [lead + each + tail for tail in (_TAKE_BACK, " · Esc", "") for each in wide]
+    return next((each for each in words if cell_width(each) <= width), _clip(words[-1], width))
 
 
 class ApprovalStale(ValueError):
@@ -411,6 +549,8 @@ class ApprovalsUnavailable(RuntimeError):
     code = "approvals_unavailable"
 
     def __init__(self, cause: BaseException):
+        from .fault_words import failed_line
+
         super().__init__(failed_line("Approvals unavailable", cause))
         self.cause = cause
 
@@ -436,8 +576,14 @@ class ApprovalCard:
     # The runtime invalidated it (its plugin grant was revoked): apply can no longer succeed.
     revoked: bool = False
     standing: Standing = Standing.UNREPORTED
+    # Whom a standing approval on this card covers.
+    asker: Asker = NoHolder.UNREPORTED
     # The swarm member or side agent whose turn proposed it; None for Core or an unrecorded turn.
     asked_by: str | None = None
+    # What the reviewer said of exactly this action. It decides nothing.
+    advice: Advice | None = None
+    # The runtime says that no mode answers it for the person.
+    persons_alone: bool = False
 
     @property
     def asks_owner(self) -> bool:
@@ -472,8 +618,26 @@ class ApprovalCard:
             fault = CardFault.MALFORMED_PROFILE_DIFF
         if source_action == _MONITOR_PROBE and isinstance(content, str) and monitor_probe(content) is None:
             fault = CardFault.MALFORMED_MONITOR_PROBE
-        if source_action == _AUTOMATION and isinstance(content, str) and automation_proposal(content) is None:
-            fault = CardFault.MALFORMED_AUTOMATION
+        if source_action == _SWARM_LAUNCH:
+            from .swarm_terms import swarm_card
+
+            if swarm_card(content) is None:
+                fault = CardFault.MALFORMED_SWARM
+        if source_action == _AUTOMATION and isinstance(content, str):
+            from .automation_card import automation_proposal
+
+            if automation_proposal(content) is None:
+                fault = CardFault.MALFORMED_AUTOMATION
+        if source_action == _SECURITY_CHANGE and isinstance(content, str):
+            from .security_card import security_proposal
+
+            if security_proposal(content) is None:
+                fault = CardFault.MALFORMED_SECURITY
+        if source_action == _OUTSIDE_WRITE and isinstance(content, str):
+            from .outside_write_card import outside_write
+
+            if outside_write(content) is None:
+                fault = CardFault.MALFORMED_OUTSIDE_WRITE
         if not isinstance(phase, str):
             phase, fault = UNREADABLE_PHASE, CardFault.UNKNOWN_PHASE
         elif phase not in _KNOWN_PHASES:
@@ -488,7 +652,7 @@ class ApprovalCard:
             or source_operation
         )
         cursor = _opt_nonneg_int(data.get("cursor"))
-        return cls(
+        card = cls(
             effect=effect,
             path=name,
             digest=digest,
@@ -504,6 +668,10 @@ class ApprovalCard:
             cursor=cursor,
             superseded=phase == DeliveryPhase.SUPERSEDED.value,
         )
+        # Both CLI modes, including approval without execution, use this reader.
+        if card.fault is None and index_charge(card) == UNAVAILABLE_CHARGE:
+            return replace(card, fault=CardFault.MALFORMED_MCP)
+        return card
 
     @property
     def owner_decision(self) -> OwnerDecision | None:
@@ -539,7 +707,7 @@ class ApprovalCard:
             and self.source_action == _COMMAND_RUN
             and self.source_tool == _COMMAND_RUN
             and self.owner_decision is OwnerDecision.APPROVED
-            and read_only_command(self.content)
+            and _commands().read_only_command(self.content)
         )
 
     @property
@@ -579,10 +747,15 @@ class ApprovalCard:
             return MONITOR_PROBE_LABEL
         if self.source_action == _AUTOMATION:
             return AUTOMATION_LABEL if (automation := self.automation) is None else automation.title
+        if self.source_action == _SECURITY_CHANGE:
+            return SECURITY_LABEL
+        if self.source_action == _OUTSIDE_WRITE:
+            return OUTSIDE_WRITE_LABEL
         if self.source_action == _MCP_CALL:
             return MCP_CALL_LABEL
         if self.source_action == _READ_EXTERNAL:
-            return READ_EXTERNAL_LABEL
+            summary = _read_external_summary_dict(self.content)
+            return READ_EXTERNAL_LABEL if summary is None or "credential" not in summary else READ_ONCE_LABEL
         if _PLUGIN_READ in (self.source_action, self.source_tool):
             return PLUGIN_READ_LABEL
         if self.source_action == _COMMAND_RUN:
@@ -682,6 +855,10 @@ class ApprovalCard:
             return [MONITOR_PROBE_EFFECT, *(probe.lines() if probe else [])]
         if (automation := self.automation) is not None:
             return automation.lines()
+        if (security := self.security) is not None:
+            return security.lines()
+        if (outside := self.outside) is not None:
+            return outside.lines()
         if self.source_action == _READ_EXTERNAL:
             return read_external_lines(self.content)
         if self.before is None:
@@ -692,6 +869,8 @@ class ApprovalCard:
         if self.before == self.content:
             return ["No changes to the original revision"]
         # Keep LF on each real line so a terminating LF cannot add a phantom context row.
+        import difflib
+
         rows = []
         for line in difflib.unified_diff(
             io.StringIO(self.before).readlines(),
@@ -728,16 +907,41 @@ class ApprovalCard:
         """A well-formed automation card's proposal; None for every other card."""
         if self.fault is not None or self.source_action != _AUTOMATION:
             return None
+        from .automation_card import automation_proposal
+
         return automation_proposal(self.content)
+
+    @property
+    def security(self) -> SecurityProposal | None:
+        """A well-formed security card's change; None for every other card."""
+        if self.fault is not None or self.source_action != _SECURITY_CHANGE:
+            return None
+        from .security_card import security_proposal
+
+        return security_proposal(self.content)
+
+    @property
+    def outside(self) -> OutsideWrite | None:
+        """A well-formed card of a write to an outside service; None for every other card."""
+        if self.fault is not None or self.source_action != _OUTSIDE_WRITE:
+            return None
+        from .outside_write_card import outside_write
+
+        return outside_write(self.content)
 
     @property
     def probe_command(self) -> str | None:
         """A probe monitor card's command, shown bounded and redacted (SYN-6696); else None."""
-        return shown_command(probe.command) if (probe := self.probe) is not None else None
+        return _commands().shown_command(probe.command) if (probe := self.probe) is not None else None
 
     @property
     def summary(self) -> str:
-        """The one plain-language line the card shows first (SYN-6441).
+        """The one plain-language line the card shows first, with what makes it the person's alone."""
+        return " · ".join(filter(None, (self._what, standing_note(self.standing))))
+
+    @property
+    def _what(self) -> str:
+        """What it does, in one line (SYN-6441).
 
         A `workspace_evaluate` card reads the runtime's typed `summary` (digest-bound); a
         proposal from an older runtime without it still gets a line from what is known. Every
@@ -750,16 +954,25 @@ class ApprovalCard:
             return "Compare local policies on development and holdout" + flag
         if self.fault is None and self.source_action == _HILLCLIMB_LAUNCH:
             return launch_summary(self.content) + flag
+        if self.fault is None and self.source_action == _SWARM_LAUNCH:
+            from .swarm_terms import swarm_card
+
+            if swarm := swarm_card(self.content):
+                return f"Swarm · {visible(swarm['harness'])} · {swarm['caps']['workers']} at once{flag}"
         if self.fault is None and self.source_action == _GLYPH_MOUNT:
             return glyph_mount_summary(self.panel_name) + flag
         if self.fault is None and self.source_action == _ENABLE_PACK:
             return enable_pack_summary(self.content) + flag
         if self.fault is None and self.source_action == _SCRIPT_LAUNCH:
             return script_launch_summary(self.content) + flag
+        if self.fault is CardFault.MALFORMED_MCP:
+            return f"{MCP_CALL_LABEL} · unreadable summary"
         if self.fault is None and self.source_action == _MCP_CALL:
             return mcp_call_summary(self.content) + flag
         if self.fault is None and self.source_action == _COMMAND_RUN:
-            return command_run_summary(self.content) + flag
+            return _commands().command_run_summary(self.content) + flag
+        if self.fault is None and self.source_action == _EXPAND_CAPACITY:
+            return expand_capacity_summary(self.content) + flag
         if self.fault is None and self.source_action == _READ_EXTERNAL:
             return read_external_summary(self.content) + flag
         if self.fault is None and (read := self.read_label) is not None:
@@ -768,6 +981,10 @@ class ApprovalCard:
             return f"{MONITOR_PROBE_LABEL} · $ {probe}{flag}"
         if (automation := self.automation) is not None:
             return automation.summary + flag
+        if (security := self.security) is not None:
+            return security.title + flag
+        if (outside := self.outside) is not None:
+            return outside.title + flag
         if self.fault is None and self.restore_sha256 is not None:
             return f"{visible(self.path)} · sha256 {self.restore_sha256[:HASH_SHOWN]}…{flag}"
         return f"{visible(self.panel_name or self.path)} · {self.size}{flag}"
@@ -791,6 +1008,8 @@ class ApprovalCard:
 
         WIDTH, when given, is the card's row width: a replace's changed lines are cut and
         wrapped to it so every changed token shows (`change_preview`)."""
+        if (swarm := self.swarm_lines) is not None:
+            return swarm
         if self.fault is None and self.source_action == _WORKSPACE_EVALUATE:
             pinned = [(name, self.argument(field)) for name, field in _EVALUATE_INPUTS]
             if all(digest is not None for _, digest in pinned):
@@ -837,7 +1056,13 @@ class ApprovalCard:
         if (
             self.fault is None
             and self.source_action == _COMMAND_RUN
-            and (lines := command_run_preview(self.content)) is not None
+            and (lines := _commands().command_run_preview(self.content)) is not None
+        ):
+            return lines
+        if (
+            self.fault is None
+            and self.source_action == _EXPAND_CAPACITY
+            and (lines := expand_capacity_preview(self.content)) is not None
         ):
             return lines
         if self.fault is None and self.source_action == _ENABLE_PACK:
@@ -855,9 +1080,28 @@ class ApprovalCard:
         return self.body()
 
     @property
+    def swarm_lines(self) -> list[str] | None:
+        """Who pays, the limits and the work of a swarm, whole; None for every other card."""
+        if self.source_action != _SWARM_LAUNCH:
+            return None
+        from .swarm_terms import NO_TERMS, swarm_card, swarm_terms
+
+        card = swarm_card(self.content)
+        return [NO_TERMS] if card is None else [visible(line) for line in swarm_terms(card)]
+
+    @property
     def spend_cap(self) -> str | None:
+        if (charge := index_charge(self)) is not None:
+            return charge
+        if self.source_action == _SWARM_LAUNCH:
+            from .swarm_terms import swarm_card
+
+            card = swarm_card(self.content)
+            return None if card is None else visible(card["highest_price"])
         if self.source_action != _HILLCLIMB_LAUNCH:
             return None
+        from decimal import Decimal
+
         amount = self.argument("cost_usd_max")
         if (
             amount is not None
@@ -920,7 +1164,7 @@ class MonitorProbeProposal:
         """The `probe` object of `approvals --json` (SYN-6696): the command redacted and bounded."""
         return {
             "op": self.op, "owner": self.owner, "monitor": self.monitor,
-            "command": shown_command(self.command), "condition": self.condition,
+            "command": _commands().shown_command(self.command), "condition": self.condition,
             "script_path": visible(self.script_path) if self.script_path is not None else None,
             **({"script_siblings": visible(self.script_siblings)} if self.script_siblings is not None else {}),
         }
@@ -928,7 +1172,7 @@ class MonitorProbeProposal:
     def lines(self) -> list[str]:
         lines = [
             visible(f"{self.op} · {self.owner} · {self.monitor} · when {self.condition}"),
-            f"$ {exact(self.command)}",
+            f"$ {_commands().exact(self.command)}",
         ]
         if self.script_siblings is not None:
             lines.append(visible(self.script_siblings))
@@ -1062,7 +1306,38 @@ def script_launch_preview(content: str) -> list[str] | None:
     else:
         lines.append(visible("packages · none"))
     lines.append(visible(f"timeout · {arguments.get('timeout_seconds')}s"))
-    return lines
+    from . import box_kinds
+
+    return [*lines, box_kinds.card_line(box_kinds.of_commands(), "reads what is named here, writes its own output")]
+
+
+def expand_capacity_summary(content: str) -> str:
+    body = _json_dict(content)
+    if body is None:
+        return EXPAND_CAPACITY_LABEL
+    cur_c = body.get("current_concurrent")
+    req_c = body.get("requested_concurrent")
+    if isinstance(cur_c, int) and isinstance(req_c, int):
+        return visible(f"Expand subagent capacity · {cur_c} → {req_c} concurrent")
+    summary = body.get("summary")
+    return visible(summary) if isinstance(summary, str) and summary.strip() else EXPAND_CAPACITY_LABEL
+
+
+def expand_capacity_preview(content: str) -> list[str] | None:
+    body = _json_dict(content)
+    if body is None:
+        return None
+    cur_c, req_c = body.get("current_concurrent"), body.get("requested_concurrent")
+    cur_r, req_r = body.get("current_per_run"), body.get("requested_per_run")
+    reason = body.get("reason")
+    lines: list[str] = []
+    if isinstance(cur_c, int) and isinstance(req_c, int):
+        lines.append(visible(f"Concurrent · {cur_c} → {req_c} subagents"))
+    if isinstance(cur_r, int) and isinstance(req_r, int):
+        lines.append(visible(f"Per run · {cur_r} → {req_r} subagents"))
+    if isinstance(reason, str) and reason.strip():
+        lines.append(visible(f"Reason · {reason.strip()}"))
+    return lines or None
 
 
 def _hillclimb_launch_preview(content: str, spend_cap: str | None) -> list[str] | None:
@@ -1102,6 +1377,15 @@ def _mcp_call_preview(content: str) -> list[str] | None:
     if not (isinstance(server, str) and isinstance(tool, str)):
         return None
     lines = [visible(f"Server: {server} · Tool: {tool}")]
+    summary = body.get("summary")
+    if isinstance(summary, dict) and "payer" in summary:  # the runtime names one for each call that may charge
+        from .mcp_host.index_payer import card_lines, source_lines
+
+        lines.extend(card_lines(summary["payer"], visible))
+        if isinstance(body.get("arguments"), dict) and "sources" in body["arguments"]:
+            lines.extend(source_lines(body["arguments"].pop("sources"), visible))
+        if isinstance(body.get("arguments"), dict) and "source" in body["arguments"]:
+            lines.extend(source_lines([body["arguments"].pop("source")], visible, "Reads only"))
     identity = body.get("identity")
     if isinstance(identity, str) and identity:
         lines.append(visible(f"Endpoint: {identity}"))
@@ -1120,6 +1404,8 @@ def _glyph_panel_name(card: ApprovalCard, workspace: Path) -> str:
     if digest is None:
         return "Glyph panel unavailable"
     try:
+        import tomllib
+
         spec = tomllib.loads(read_locked_spec(workspace, digest).decode("utf-8"))
         name = spec.get("name")
         if _glyph_panel_name_valid(name):
@@ -1252,7 +1538,26 @@ def _read_external_summary_dict(content: str) -> dict | None:
         or not isinstance(tool, str)
     ):
         return None
-    return {"tool": tool, "path": path, "bytes": size, "sha256": digest}
+    credential = summary.get("credential")
+    if credential is not None and credential not in tuple(CredentialFile):
+        return None
+    shown = {"tool": tool, "path": path, "bytes": size, "sha256": digest}
+    if credential is None:
+        return shown
+    return shown | {"credential": CredentialFile(credential), "sent_to": _sent_to(summary.get("sent_to"))}
+
+
+def _sent_to(recipient: object) -> str:
+    """Who gets the text: `Sent to Synth · Inkling 2 Mini`. An unknown name stands as the runtime wrote it."""
+    if not isinstance(recipient, dict):
+        return "Sent to the model"
+    from .model_capability_matrix import documented_capability
+
+    provider, model = recipient.get("provider"), recipient.get("model")
+    account = by_provider(provider)
+    documented = documented_capability(model) if isinstance(model, str) else None
+    names = (provider if account is None else account.label, model if documented is None else documented.display_name)
+    return "Sent to " + (" · ".join(visible(name) for name in names if isinstance(name, str) and name) or "the model")
 
 
 def read_external_summary(content: str) -> str:
@@ -1260,7 +1565,9 @@ def read_external_summary(content: str) -> str:
     summary = _read_external_summary_dict(content)
     if summary is None:
         return f"{READ_EXTERNAL_LABEL} · unreadable summary"
-    return f"{visible(summary['path'])} · {summary['bytes']} B · sha256 {visible(summary['sha256'][:HASH_SHOWN])}…"
+    sent = [summary["sent_to"]] if "sent_to" in summary else []
+    return " · ".join((visible(summary["path"]), *sent, f"{summary['bytes']} B",
+                       f"sha256 {visible(summary['sha256'][:HASH_SHOWN])}…"))
 
 
 def read_external_lines(content: str) -> list[str]:
@@ -1269,9 +1576,12 @@ def read_external_lines(content: str) -> list[str]:
     if summary is None:
         return [f"{READ_EXTERNAL_LABEL} · unreadable proposal body"]
     verb = "Count bytes of" if summary["tool"] == "count_bytes" else "Read"
+    first = (f"{verb} file outside workspace (read-only)" if "credential" not in summary
+             else f"Read {CREDENTIAL_WORDS[summary['credential']]}, once")
     return [
-        f"{verb} file outside workspace (read-only)",
+        first,
         f"Path: {visible(summary['path'])}",
+        *([summary["sent_to"]] if "sent_to" in summary else []),
         f"Size: {summary['bytes']} B",
         f"SHA-256: {visible(summary['sha256'])}",
     ]
@@ -1319,6 +1629,8 @@ def _doc_lines(text: str) -> frozenset[int] | None:
     A line inside any other string (a prompt template's `# Heading`, a blank line in a
     multi-line literal) is data, not a comment, so it is never counted here.
     """
+    import ast
+
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -1431,6 +1743,8 @@ def change_hunks(before: str, after: str, width: int | None = None, *, python: b
     `… +N more lines unchanged` row counts the gap; a code hunk whose file neighbour was ranked
     down is led by `… line N` instead. PYTHON is False for a non-`.py` file: file order.
     """
+    import difflib
+
     old, new = before.split("\n"), after.split("\n")
     old_doc, new_doc = (_doc_lines(before), _doc_lines(after)) if python else (None, None)
     ranked = old_doc is not None and new_doc is not None
@@ -1475,6 +1789,8 @@ def change_preview(before: str, after: str, width: int | None = None, *, python:
     hunks = change_hunks(before, after, width, python=python)
     if not hunks:
         return [NO_CHANGE]
+    import difflib
+
     rows = [row for hunk in hunks for row in hunk.rows]
     old, new = _text_lines(before), _text_lines(after)
     unchanged = sum(
@@ -1568,7 +1884,7 @@ def _deciding_keys(card: ApprovalCard, *, unread: bool = False) -> str:
     return UNREAD_KEYS if unread else KEYS
 
 
-def _card_action_candidates(card: ApprovalCard, action: str, *, unread: bool) -> list[str]:
+def _card_action_candidates(card: ApprovalCard, action: str, *, unread: bool, grants_row: bool) -> list[str]:
     views = (action, _VIEW_SHORT[action])
     keys = _deciding_keys(card, unread=unread)
     if not keys and card.delivery_phase is DeliveryPhase.DISPATCHING:
@@ -1580,22 +1896,28 @@ def _card_action_candidates(card: ApprovalCard, action: str, *, unread: bool) ->
             else (f"reconciling · effect {card.effect}", f"reconciling · {card.effect[:HASH_SHOWN]}")
         )
         return [f"{locator} · {view}" for locator in locators for view in views] + list(locators)
-    grants = grant_keys(card) if keys in (KEYS, LATER_KEYS) else ()
+    offered = keys in (KEYS, LATER_KEYS) and not grants_row
+    grants = (*grant_keys(card), *brief_grant_keys(card)) if offered else ()
     return [
         *(f"{keys} · {grant} · {view}" for grant in grants for view in views),
         *(f"{keys} · {view}" for view in views),
     ]
 
 
-def _grants_row(card: ApprovalCard, action: str, width: int) -> str:
+def _grants_row(card: ApprovalCard, width: int) -> str:
     """The wider keys as a row of their own; "" when they fit beside `a` and `d`, or nowhere."""
     keys = _deciding_keys(card)
     if keys not in (KEYS, LATER_KEYS):
         return ""
-    grants = grant_keys(card)
-    if any(cell_width(f"{keys} · {grant} · {_VIEW_SHORT[action]}") <= width for grant in grants):
-        return ""
-    return next((grant for grant in grants if cell_width(grant) <= width), "")
+    # The page, and so what `v` does, is not settled yet: leave room for its longest words.
+    view = max(_VIEW_SHORT.values(), key=cell_width)
+    # A row of its own that names everyone covered comes before a shorter key beside the others.
+    for grants in (grant_keys(card), brief_grant_keys(card)):
+        if any(cell_width(f"{keys} · {grant} · {view}") <= width for grant in grants):
+            return ""
+        if row := next((grant for grant in grants if cell_width(grant) <= width), ""):
+            return row
+    return ""
 
 
 def _tool_and_action(tool: str, action: str) -> str:
@@ -1649,7 +1971,7 @@ def paint_card(
         card.fault is None
         and not (full and card.source_action in (_AUTOMATION, _COMMAND_RUN))
         and card.source_action in (_WORKSPACE_EVALUATE, _HILLCLIMB_LAUNCH, _READ_EXTERNAL, _ENABLE_PACK, _MONITOR_PROBE,
-                                   _AUTOMATION, _COMMAND_RUN)
+                                   _AUTOMATION, _COMMAND_RUN, _SECURITY_CHANGE, _OUTSIDE_WRITE)
         and width >= 8
     )
     frame = len((title, "hint"))  # rows around the summary and body
@@ -1660,7 +1982,8 @@ def paint_card(
         summary = []  # the title already names the read (qha43)
     # The effect id and digest the runtime binds the decision to are for checking, not deciding:
     # only the details view (`v`) shows them, whole; the card speaks in the owner's terms (07B/08B/10B).
-    header = [title if spend is None else f"{spend} · {title}", *summary]
+    advice = fold_cells(card.advice.line, width) if card.advice is not None and width >= 8 and height > len(summary) + frame + 2 else []
+    header = [title if spend is None else f"{spend} · {title}", *summary, *advice]
     room = max(height - len(header) - 1, 0)
     preview = card.preview_body(width)
     binding = card.binding_lines(preview)
@@ -1683,7 +2006,14 @@ def paint_card(
             room = min(room, PREVIEW_LINES)
     fits = whole and (len(lines) <= room if full or vital == len(lines) else vital < room)
     unread = binding > 0 and not read and not fits
-    grants = "" if unread or height <= len(header) + _GRANTS_ROW_MIN else _grants_row(card, VIEW_NEXT, width)
+    if unread and not full and whole and vital == len(lines) and (lead := card.lead) is not None:
+        # The rows say all that the summary says. When they fit without it, the short card can be decided on.
+        short = fold_cells(lead, width) if lead else []
+        if len(lines) <= room + len(summary) - len(short):
+            room += len(summary) - len(short)
+            summary, unread = short, False
+            header = [header[0], *summary, *advice]
+    grants = "" if unread or height <= len(header) + _GRANTS_ROW_MIN else _grants_row(card, width)
     # The wider keys never take the row of a command or a limit, nor turn a page that was read into two.
     foot = [grants] if grants and (not binding or not full and (read or vital + (vital < len(lines)) < room)) else []
     room -= len(foot)
@@ -1691,7 +2021,7 @@ def paint_card(
         # Every labelled row is in view, so the first line need not say them again. The rows stay and not the
         # line: a command's own text can hold `network: off`, a row of its own cannot be written by it.
         summary = fold_cells(lead, width) if lead else []
-        header = [header[0], *summary]
+        header = [header[0], *summary, *advice]
     pages, start = 1, 0
     if full and len(lines) > room and room > 0:
         size = max(room - 1, 1)  # one row says how many lines the next page holds
@@ -1721,7 +2051,7 @@ def paint_card(
                 f"… {after} more{_hidden_hunks(hunks, len(window), brief=True)}",
             ]
         window = [*window, next((row for row in candidates if cell_width(row) <= width), candidates[-1])]
-    candidates = _card_action_candidates(card, action, unread=unread)
+    candidates = _card_action_candidates(card, action, unread=unread, grants_row=bool(foot))
     hint = next((row for row in candidates if cell_width(row) <= width), candidates[-1])
     rows = [*header, *window, *foot, hint][: max(height, 0)]
     if height and rows[-1] != hint:
@@ -1742,7 +2072,7 @@ def paint_card(
         next_reveals=room > 0 and (not full or not last_page),
         keys=keys,
         grants_row=bool(foot),
-        grants_shown=bool(foot) or any(grant in hint for grant in grant_keys(card)),
+        grants_shown=bool(foot) or any(grant in hint for grant in (*grant_keys(card), *brief_grant_keys(card))),
         shown=range(start, start + seen) if whole else range(0),
         body_rows=len(lines),
         unread=keys in (UNREAD_KEYS, LATER_UNREAD_KEYS),
@@ -1829,6 +2159,8 @@ class ApprovalQueue:
         self.deciding: DecisionRequest | None = None
         # The effect whose decision the talk already shows while the daemon still answers.
         self.told: str | None = None
+        # The key that is about to answer the card, or waits for Enter.
+        self.held: HeldAnswer | None = None
         # Replaced cards the owner closed: (effect, digest). The runtime settles them, not a denial.
         self.closed: set[tuple[str, str]] = set()
         # Effects the runtime invalidated (`EFFECT_INVALIDATED`, grant revoked) that may still be listed.
@@ -1904,12 +2236,15 @@ class ApprovalQueue:
             view = client.send("owner_view")
             if not isinstance(view, Mapping):
                 raise WireError(WireFault.WRONG_TYPE, "owner_view")
+            from .approval_member import asking_members
+
             cards, askers = [], asking_members(view)
             for pending in read_pending(view):
                 card = ApprovalCard.from_preview(
                     pending.effect, client.send("preview", effect=pending.effect),
                     pending.tool, pending.action, pending.turn, pending.fault, pending.operation)
-                card = replace(card, standing=pending.standing, asked_by=askers.get(pending.turn or ""))
+                card = replace(card, standing=pending.standing, asker=pending.asker, advice=pending.advice,
+                               persons_alone=pending.persons_alone, asked_by=askers.get(pending.turn or ""))
                 if card.queued:
                     if workspace is not None and card.fault is None and card.source_action == "glyph_mount":
                         card = replace(card, panel_name=_glyph_panel_name(card, workspace))
@@ -2012,6 +2347,8 @@ class ApprovalQueue:
                 rows[-2] = ""
         elif rows and draft_active:
             self.keys, rows[-1] = "", _clip("Draft open · keys paused", width)
+        elif rows and self.held is not None and self.held.question == bound:
+            self.keys, rows[-1] = "", _held_words(card, self.held, width, read=bound not in self.unread)
         return rows
 
     def _leaf(self, opened: tuple[str, str, int], paint: CardPaint) -> bool:
@@ -2037,6 +2374,14 @@ class ApprovalQueue:
         if not isinstance(request, DecisionRequest):
             return request
         return self.settle(request, run_decision(client, request))
+
+    def offers(self, key: str) -> bool:
+        """Whether KEY can mean something on the focused card. A letter that it does not offer is text."""
+        card, choice = self.focused, ApprovalKey(key)
+        if card is None or choice is ApprovalKey.LATER:
+            return card is not None and card.offers_later
+        scope = _KEY_SCOPE.get(choice, ApprovalScope.ONCE)
+        return scope is ApprovalScope.ONCE or (self.grants_shown and scope_offered(card, scope))
 
     def begin(self, key: str) -> DecisionRequest | str | None:
         """Start a decision on the focused card.
@@ -2085,13 +2430,15 @@ class ApprovalQueue:
             self.full, self.page = False, 0
             return f"{REPLACED_TITLE} · {card.target_name}"
         scope = _KEY_SCOPE.get(choice, ApprovalScope.ONCE)
-        if not scope_offered(card, scope) or (scope is not ApprovalScope.ONCE and not self.grants_shown):
+        if verdict is Verdict.APPROVE and not scope_offered(card, scope):
+            return None
+        if scope is not ApprovalScope.ONCE and not self.grants_shown:
             return None
         if verdict is Verdict.APPROVE and card.fault is not None:
             return str(_unreadable(card))
         if verdict is Verdict.APPROVE and (card.effect, card.digest) in self.unread:
             return None  # The card does not offer it: what it will do is not all on screen.
-        named = None if card.fault is not None or (automation := card.automation) is None else automation.title
+        named = next((change.title for change in (card.automation, card.security, card.outside) if change is not None), None)
         self.told = None
         self.deciding = DecisionRequest(card.effect, card.digest, card.path, verdict, card.source_turn, scope, named)
         return self.deciding
@@ -2275,9 +2622,6 @@ def run_decision(client, request: DecisionRequest) -> DecisionResult:
         return refused
 
 
-_DAEMON_ERRORS = (Rejected, OSError)
-
-
 def _send(
     client,
     stage: DecisionStage,
@@ -2289,6 +2633,8 @@ def _send(
     cursor: int | None = None,
     **fields,
 ):
+    from .client import Rejected
+
     try:
         try:
             return client.send(op, **fields)
@@ -2297,7 +2643,7 @@ def _send(
             if stage != DecisionStage.CHECK or op != "preview":
                 raise
             return client.send(op, **fields)
-    except _DAEMON_ERRORS as error:
+    except (Rejected, OSError) as error:
         raise ApprovalFailed.from_error(
             stage,
             path,
@@ -2367,13 +2713,14 @@ def installing_with(installer: PackInstaller) -> Iterator[None]:
 
 def _switched_on(client, effect: str) -> PackInstall | None:
     """Install the pack that the applied EFFECT switched on, or hand it to the installer of this context."""
+    from .client import Rejected
     from .plugin_commands import SETTING_PREFIX, install_approved
 
     if not effect.startswith(SETTING_PREFIX):
         return None
     try:
         return (_PACK_INSTALLER.get() or install_approved)(client, effect)
-    except (*_DAEMON_ERRORS, KeyError, ValueError):
+    except (Rejected, OSError, KeyError, ValueError):
         return None  # The setting could not be read back. The approval is applied, and `/plugins` shows the state.
 
 
@@ -2383,6 +2730,9 @@ def approve_with_receipt(
     """Approve EFFECT only if its digest still matches SHOWN, apply it, and retain its receipt."""
     card = readable(client, effect, shown, pending)
     label = effect_target_label(card.path) or card.path
+    if index_charge(card) is not None and not scope_offered(card, scope):
+        raise ApprovalFailed(DecisionStage.CHECK, "approval_scope_refused", label,
+                             "An Index charge needs a readable card and individual approval", effect_id=effect)
     refuse_second_answer(DecisionStage.APPROVE, label, effect=effect, phase=card.phase, cursor=card.cursor)
     granted = None
     if card.phase != "approved" or scope is not ApprovalScope.ONCE:
@@ -2472,9 +2822,9 @@ def approve(
     return ApprovalMessage(outcome.message, outcome.receipt)
 
 
-def clear_grants(client, tool: str | None = None) -> str:
-    """End TOOL's standing approval, or every grant for this run; later cards wait for the owner."""
-    return stop(lambda op, **fields: _send(client, DecisionStage.APPROVE, "grants", op, **fields), tool)
+def clear_grants(client, tool: str | None = None, agent: str | None = None) -> str:
+    """End TOOL's standing approvals (AGENT's only, when named), or every grant for this run."""
+    return stop(lambda op, **fields: _send(client, DecisionStage.APPROVE, "grants", op, **fields), tool, agent)
 
 
 def put_off(client, effect: str, shown: str) -> str:
@@ -2742,15 +3092,23 @@ def _pending_row(card: ApprovalCard) -> dict:
         **({"probe": probe.shown()} if (probe := card.probe) is not None else {}),
         **({"automation": {"summary": automation.summary, "lines": automation.lines()}}
            if (automation := card.automation) is not None else {}),
+        **({"security": {"title": security.title, "lines": security.lines()}} if (security := card.security) is not None else {}),
+        **({"outside_write": {"title": outside.title, "lines": outside.lines()}} if (outside := card.outside) is not None else {}),
         **({"command": command} if (command := _command_row(card)) is not None else {}),
+        **({"mcp_call": rows} if (rows := _mcp_rows(card)) is not None else {}),
     }
+
+
+def _mcp_rows(card: ApprovalCard) -> list[str] | None:
+    """What an MCP call's card says: the server, the tool, who pays for an Index call, and each argument."""
+    return _mcp_call_preview(card.content) if card.source_action == _MCP_CALL and card.fault is None else None
 
 
 def _command_row(card: ApprovalCard) -> dict | None:
     """A command card's approved fields, for the listing and its JSON (SYN-6712)."""
     if card.source_action != _COMMAND_RUN or card.fault is not None:
         return None
-    return command_card(card.content)
+    return _commands().command_card(card.content)
 
 
 def listing_decision(row: dict) -> str:
@@ -2762,6 +3120,8 @@ def listing_decision(row: dict) -> str:
     state = row.get("effect_state")
     if state is None or state["phase"] == decision.verdict.lower():
         return decision.line()
+    from .fault_words import why
+
     phase = code_words(state["phase"])
     reason = why(ValueError(sanitize_text(state["reason"]))) if state.get("reason") else ""
     path = " · ".join(filter(None, (decision.path, phase, reason)))
@@ -2770,8 +3130,7 @@ def listing_decision(row: dict) -> str:
 
 def format_listing(data: dict, *, full_digest: bool = False) -> str:
     pending = data["pending"]
-    lines = [f"{grant['line']} · /approvals stop{'' if grant['tool'] is None else ' ' + grant['tool']}"
-             for grant in data.get("grants", ())]
+    lines = [f"{grant['line']} · {grant['stop']}" for grant in data.get("grants", ())]
     lines.append(f"Pending approvals ({len(pending)})")
     if not pending:
         lines.append("  none")
@@ -2782,12 +3141,16 @@ def format_listing(data: dict, *, full_digest: bool = False) -> str:
         what = f"{MONITOR_PROBE_LABEL} · $ {probe['command']}" if probe else f"{visible(item['path'])} · {size}"
         if (automation := item.get("automation")) is not None:
             what = f"{AUTOMATION_LABEL} · {automation['summary']}"
+        if (security := item.get("security")) is not None:
+            what = f"{SECURITY_LABEL} · {security['title']}"
+        if (outside := item.get("outside_write")) is not None:
+            what = f"{OUTSIDE_WRITE_LABEL} · {outside['title']}"
         description = f"  {item['effect']} · {item['tool']} · {what}"
         if (command := item.get("command")) is not None:
-            description = f"  {item['effect']} · {item['tool']} · {command_run_listing(command)}"
+            description = f"  {item['effect']} · {item['tool']} · {_commands().command_run_listing(command)}"
         digest = item["digest"]
         if full_digest:
-            lines.extend((description, f"    Digest: {digest}"))
+            lines.extend((description, f"    Digest: {digest}", *(f"    {row}" for row in item.get("mcp_call", ()))))
         else:
             lines.append(f"{description} · {digest[:12]}")
     lines.append("Recent decisions")

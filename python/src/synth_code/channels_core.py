@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .account import account_receipt, customer
-from .account_http import AdapterError, api
+from .account_check import sign_in_undecided
+from .account_http import CREDENTIAL_UNAVAILABLE, AdapterError, api
 from .channels import (
     SCHEMA,
     Access,
@@ -31,7 +32,9 @@ _PATH = "/v1/alpha-access/"
 
 def _failed(error: AdapterError) -> AccessCause:
     status = error.kind.status
-    if status == 401 or error.kind.base in ("customer_grant_required", "customer_credential_unavailable"):
+    if sign_in_undecided(error.kind):
+        return AccessCause.UNREACHABLE
+    if status == 401 or error.kind.base in ("customer_grant_required", CREDENTIAL_UNAVAILABLE):
         return AccessCause.SIGNED_OUT
     if status == 404:
         return AccessCause.NOT_OFFERED

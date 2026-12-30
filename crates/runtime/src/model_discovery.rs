@@ -6,7 +6,7 @@
 use std::{
     collections::BTreeMap,
     process::Stdio,
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -28,10 +28,25 @@ use crate::{
 const MODULE: &str = "synth_code.model_discovery";
 const TIMEOUT: Duration = Duration::from_secs(MODEL_DISCOVERY_TIMEOUT_SECONDS);
 
-/// One refresh at a time, so an older reply never lands on a newer one. Holds when the last
-/// fetch for each run and provider began.
-static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One refresh at a time per `(run, provider)` key so an older reply never lands on a newer
+/// one while unrelated runs or providers do not block each other across network I/O. Holds
+/// weak references so completed keys are reclaimed automatically.
+static REFRESH_LOCKS: Mutex<BTreeMap<(String, String), Weak<tokio::sync::Mutex<()>>>> =
+    Mutex::new(BTreeMap::new());
 static BEGAN: Mutex<BTreeMap<(String, String), Instant>> = Mutex::new(BTreeMap::new());
+
+fn refresh_lock(key: &(String, String)) -> Result<Arc<tokio::sync::Mutex<()>>> {
+    let mut locks = REFRESH_LOCKS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("model_discovery_locks_poisoned"))?;
+    if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+    locks.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key.clone(), Arc::downgrade(&lock));
+    Ok(lock)
+}
 
 /// Read the account's list when `request` asks for it. When the provider gives none, the reply
 /// says why and the account's kept list or the built-in one stands.
@@ -42,15 +57,16 @@ pub(crate) async fn refresh(journal: &Journal, run: &str, request: &ModelListReq
     let provider = request.scope.provider.clone().filter(|id| model_routes::provider(id).is_some()).ok_or_else(|| {
         DomainRefusalCode::UnsupportedModelProvider.required(Some(run), "model_list_provider_supported")
     })?;
-    let asked = Instant::now();
-    let _turn = REFRESH.lock().await;
     let key = (run.to_owned(), provider.clone());
+    let asked = Instant::now();
+    let lock = refresh_lock(&key)?;
+    let _turn = lock.lock().await;
     if began(&key).is_some_and(|began| began > asked) {
         return Ok(()); // Another client's fetch, begun after this one was asked for, answers both.
     }
-    if let Ok(mut fetches) = BEGAN.lock() {
-        fetches.insert(key, Instant::now());
-    }
+    let started = Instant::now();
+    // Invalidate before adapter I/O. Errors and cancellation must leave the list unconfirmed.
+    model_lists::confirm(run, &provider, false);
     let answer = match fetch(&provider).await? {
         Answer::Listed { account, models } if models.len() > MODEL_DISCOVERY_MODELS_MAX => {
             Answer::Refused { reason: ListFault::InvalidList, account: Some(account) }
@@ -58,10 +74,13 @@ pub(crate) async fn refresh(journal: &Journal, run: &str, request: &ModelListReq
         answer => answer,
     };
     let live = matches!(answer, Answer::Listed { .. });
-    model_lists::confirm(run, &provider, false);
     let (scope, of) = (run.to_owned(), provider.clone());
     journal.transact(move |db| model_lists::settle(db, &scope, &of, answer)).await?;
     model_lists::confirm(run, &provider, live);
+    // A failed fetch cannot satisfy a waiting client's refresh.
+    if let Ok(mut fetches) = BEGAN.lock() {
+        fetches.insert(key, started);
+    }
     Ok(())
 }
 
@@ -70,6 +89,13 @@ fn began(key: &(String, String)) -> Option<Instant> {
 }
 
 async fn fetch(provider: &str) -> Result<Answer> {
+    fetch_with_offline(provider, crate::core_eligibility::is_offline()).await
+}
+
+async fn fetch_with_offline(provider: &str, offline: bool) -> Result<Answer> {
+    if offline {
+        return Ok(Answer::Refused { reason: ListFault::Unreachable, account: None });
+    }
     let program = std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON")
         .filter(|program| !program.is_empty())
         .context("model_discovery_adapter: SYNTH_CODE_PROVIDER_PYTHON is not set")?;
@@ -98,5 +124,47 @@ async fn fetch(provider: &str) -> Result<Answer> {
         Ok(answer) => answer,
         // Which account this was about is not known, so no kept list may stand in.
         Err(_) => Ok(Answer::Refused { reason: ListFault::Unreachable, account: None }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_mode_refuses_discovery_without_spawning_adapter() {
+        let answer = fetch_with_offline("inkling-2-mini", true)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(
+            matches!(answer, Answer::Refused { reason: ListFault::Unreachable, account: None }),
+            "{answer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn distinct_provider_keys_obtain_independent_refresh_locks() -> Result<()> {
+        let key_a = ("run-r25-a".to_owned(), "inkling-2-mini".to_owned());
+        let key_b = ("run-r25-a".to_owned(), "openai".to_owned());
+        let key_c = ("run-r25-b".to_owned(), "inkling-2-mini".to_owned());
+
+        let lock_a = refresh_lock(&key_a)?;
+        let lock_a_same = refresh_lock(&key_a)?;
+        let lock_b = refresh_lock(&key_b)?;
+        let lock_c = refresh_lock(&key_c)?;
+
+        assert!(Arc::ptr_eq(&lock_a, &lock_a_same), "same (run, provider) key must serialize");
+        assert!(!Arc::ptr_eq(&lock_a, &lock_b), "distinct providers must not share a lock");
+        assert!(!Arc::ptr_eq(&lock_a, &lock_c), "distinct runs must not share a lock");
+
+        let _guard_a = lock_a.lock().await;
+        assert!(lock_a_same.try_lock().is_err(), "same key must contend while held");
+        let _guard_b = lock_b
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("distinct provider must not block"))?;
+        let _guard_c = lock_c
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("distinct run must not block"))?;
+        Ok(())
     }
 }

@@ -7,7 +7,8 @@ import re
 import select
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
 
 from .limits import LIMITS
 from .terminal_palette import Ground
@@ -32,12 +33,21 @@ def read_ground(answer: bytes) -> tuple[Ground, bytes]:
 
 def ask_ground(keys: TerminalInput, environ: Mapping[str, str] = os.environ) -> Ground:
     """The terminal's own background; what the owner typed meanwhile stays in KEYS."""
+    return begin_ground(keys, environ)()
+
+
+def begin_ground(keys: TerminalInput, environ: Mapping[str, str] = os.environ) -> Callable[[], Ground]:
+    """Issue one query. Let renderer imports use the terminal's response time."""
     chosen = environ.get("SYNTH_CODE_THEME", "auto").casefold() != "auto" or environ.get("NO_COLOR")
     if chosen or not (os.isatty(keys.fd) and sys.stdout.isatty()):
-        return Ground.UNKNOWN
+        return lambda: Ground.UNKNOWN
     os.write(sys.stdout.fileno(), _ASK)
-    answer = b""
     deadline = time.monotonic() + LIMITS.terminal_ground_wait_ms / 1000
+    return partial(_finish_ground, keys, deadline)
+
+
+def _finish_ground(keys: TerminalInput, deadline: float) -> Ground:
+    answer = b""
     while _ATTRIBUTES.search(answer) is None and len(answer) < _ANSWER_BYTES:
         ready, _, _ = select.select([keys.fd], [], [], max(0.0, deadline - time.monotonic()))
         if not ready or not (chunk := os.read(keys.fd, _ANSWER_BYTES)):

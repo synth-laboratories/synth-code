@@ -108,6 +108,14 @@ pub(crate) const LANE_TOOLS: &[LaneTool] = &[
     // lane:wakes (`schedule_wake`, `cancel_wake`)
     crate::wakes::schedule::SCHEDULE, // lane:wakes
     crate::wakes::schedule::CANCEL, // lane:wakes
+    // lane:swarms (`swarm_launch`, `swarm_status`, `swarm_cancel`)
+    crate::swarms::LAUNCH, // lane:swarms
+    crate::swarms::STATUS, // lane:swarms
+    crate::swarms::CANCEL, // lane:swarms
+    plan::UPDATE,
+    crate::capacity::EXPAND,
+    crate::agent_box::agent_run::core_tools::STATUS,
+    crate::agent_box::agent_run::core_tools::LAUNCH,
     // lane:monitors (`monitor_*`)
     crate::monitors::tools::CREATE, // lane:monitors
     crate::monitors::tools::UPDATE, // lane:monitors
@@ -225,24 +233,35 @@ pub(crate) fn effective(tx: &Transaction, run: &str, actor: &str) -> Result<Vec<
     Ok(tools)
 }
 
-/// The effective tool set of a side step (SYN-6425 decision): the `sideagent` class grant
+/// The effective tool set of a side step (SYN-6425 decision): the `sideagent` class grant, and the
+/// file reads that `[temper.tools.<name>]` gives this agent alone,
 /// intersected with the `tools` allowlist of the actor's entry in the applied agent set. No
 /// applied set, or no entry for the actor (today's advisory step runs as `side`), is the empty
 /// set, so that step stays tool-less with `tool_choice` none.
 pub(crate) fn side_tools(tx: &Transaction, run: &str, actor: &str) -> Result<Vec<String>> {
-    if entry_tools(tx, run, actor)?.is_none() {
+    let Some(entry) = entry_tools(tx, run, actor)? else {
         return Ok(Vec::new());
+    };
+    let mut tools = effective(tx, run, actor)?;
+    for name in crate::messaging::side_agent_grants(tx, actor)? {
+        // The agent's own grant is for reading files; every other tool is the class's to give.
+        if crate::tool_registry::is_side_read_tool(&name) && entry.contains(&name) && !tools.contains(&name) {
+            tools.push(name);
+        }
     }
-    effective(tx, run, actor)
+    Ok(tools)
 }
 
-/// Test fixture: the shipped policy with the `sideagent` grant replaced by `allow` (a TOML
+/// Test fixture: the shipped policy without Advisor's own grant, and with the `sideagent` grant replaced by `allow` (a TOML
 /// array body, e.g. `"\"queue_to\""`). Errors if the shipped section moved, so a fixture can
 /// never silently fall back to the shipped grant.
 #[cfg(test)]
 pub(crate) fn policy_with_side_grant(allow: &str) -> Result<String> {
     use anyhow::Context as _;
+    let own = "[temper.tools.advisor]\nallow = [\"read_file\", \"count_bytes\"]\n";
     let shipped = include_str!("../synth-code.toml");
+    anyhow::ensure!(shipped.contains(own), "shipped policy has Advisor's own grant");
+    let shipped = shipped.replace(own, "");
     let head = "[temper.tools.sideagent]\nallow = [";
     let start = shipped.find(head).context("shipped policy has a [temper.tools.sideagent] allow list")? + head.len();
     let end = start + shipped[start..].find(']').context("sideagent allow list is closed")?;
@@ -1109,7 +1128,8 @@ fn read_journal(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) -
     });
     let kinds = serde_json::to_string(&args.kinds)?;
     let mut statement = tx.prepare(
-        "SELECT seq,kind,cause,payload FROM events WHERE run=?1 AND seq>?2
+        // What a reviewer thinks of an action is not for agents: it would teach them how to get past it.
+        "SELECT seq,kind,cause,payload FROM events WHERE run=?1 AND seq>?2 AND kind<>'auto_approve.reviewed'
          AND (json_array_length(?3)=0 OR kind IN (SELECT value FROM json_each(?3)))
          ORDER BY seq LIMIT ?4",
     )?;
@@ -1150,6 +1170,20 @@ enum TaskState {
     Blocked,
 }
 
+/// Persist a 7-word max UI description for a delegated subagent node in `temper_descriptions`.
+#[allow(dead_code, reason = "wired from delegation::delegate once delegation.rs adds description")]
+pub(crate) fn save_subagent_description(
+    tx: &Transaction,
+    run: &str,
+    node_id: &str,
+    raw_description: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(clamped) = crate::wakes::clamp_seven_words(raw_description) else {
+        return Ok(None);
+    };
+    crate::wakes::save_description(tx, run, "subagent", node_id, Some(&clamped))
+}
+
 #[derive(Deserialize)]
 struct RecordedDelegateArgs {
     assignments: Vec<RecordedAssignment>,
@@ -1159,6 +1193,9 @@ struct RecordedDelegateArgs {
 struct RecordedAssignment {
     id: String,
     goal: String,
+    #[serde(default)]
+    #[allow(dead_code, reason = "accepted for recorded delegate_subagents arguments with descriptions")]
+    description: Option<String>,
 }
 
 struct DelegatedChild {
@@ -1762,6 +1799,7 @@ pub(crate) mod evidence_bind_op; // SYN-6492 run binding
 pub(crate) mod evidence_ref; // lane:advisoragent (SYN-6492)
 pub(crate) mod memory; // lane:memory
 pub(crate) mod research_record; // lane:memory (SYN-6638)
+pub(crate) mod plan;
 pub(crate) mod profile;
 pub(crate) mod profile_diff;
 pub(crate) mod ui;

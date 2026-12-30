@@ -22,33 +22,35 @@ PINS: Mapping[str, str] = {
     "adapters/temper/projection.py":
         "885278b1f3e47b69afcb4eedbe5b65670ff897cc4d68ed3c07f6baa81d77271b",
     "cli/synth-research":
-        "f539030742530c7f8d09d963786a904e5fd93d1bb41029df3c7fe9b2117d4cba",
+        "040b440ae23f4ec30514c54f7aa7a8c097b96a0c05edcddd0ae4da68a640a401",
     "mcp/guidance.py":
-        "d6ee949bfed40826b3b3a7ef949e2ce4c051816f4b7d4ad18686e7c8bdf9270b",
+        "19ac7edbbb5668e0a39a59a99b5edc4a57bdf511c5251645eab6b739768c364b",
     "mcp/schema.py":
-        "c67465319363682a1019c3f9dbe6e501903eeb954146d60c56cf4ff701181919",
+        "e4f5e03b629ba56f93f87180dd18065c895a5c746c6ab6e5a18474ac28c3f59d",
     "mcp/server.py":
-        "d6e1e424be4a1898a3274e6fab78e239b009d9c279fe6410ca0af502c3b0a3b4",
+        "3003d89ee1f3c77b6effba7310b3ecebfc8e3cc771f9fc7345536b0dd5e07567",
     "packages/forge-lite/forge_lite.py":
         "92108d5a30c8a41443111ddece35cab615b04fe9ac2c8d186362986c70cb67cd",
     "packages/index-lite/index_answer.py":
-        "321ed3b17b09ef279acc1595f8b8d874fd9ba917fc5fde91aa7f7efd8cfc9e93",
+        "df35ef6f990c181e053246179f5f2320b71d33cae71cd6fc60a461946f481cd3",
     "packages/index-lite/index_files.py":
         "046bc1a4bdc3b776283b5f4b214cbe007830fe2a74f9a465a51079e79de51d83",
+    "packages/index-lite/index_labels.py":
+        "891b0a7915ef55b740631bca3746fbc357385aca599e0017fde920f2c2f78279",
     "packages/index-lite/index_limits.py":
-        "833e42347493bc5a34fec8a8f35065bc406f1a3b05acd73a57ea963c74d8835f",
+        "7f263cadffc9d59fd9ff85d4502609bf20f72e8bd0cea12ef96c2d8bbaaeacb8",
     "packages/index-lite/index_lite.py":
-        "4804ff2aa99686661572485e55789de1d351ab99fd8a3a3adc514701f49fb412",
+        "64dba3165845a906418906882dbe45fae3d2f26ebebae10fe160a84b35850034",
     "packages/index-lite/index_reader.py":
-        "6080b0c7bb88f1934d60800f415305eda0be6974bb1cbaceb7dc3432af074ffc",
+        "0b724108f9815177892f8f235bec3b338eca752313b0fcc97b9e41fa94fdb8fb",
     "packages/index-lite/index_search.py":
-        "0ef3438a4d677020d5f642dbfbb2d0a28f5d59c5b43e31056235831b00f0619f",
+        "2fce8c1775ef5a2bb95c5da256bf9a759e73b66387bbba66a44dd39990047e25",
     "packages/index-lite/index_store.py":
-        "a7538698c7f7596beb3e4bede62082df1d365a44e73a0e733a3ae06afbab9bd1",
+        "ba38f816262351d6077b1cb179d9275b356e399337eb3207c605015cc963ad91",
     "packages/index-lite/index_text.py":
-        "635ef2355516efcaf44840535717436f2401e13e35108235fcc19031859e1100",
+        "63905e11950101da426c94f005a7a688c50b172182fc0b5e56a972e77e242bb6",
     "packages/research-core/core.py":
-        "68a14ebfa5a9248b1d738a11c310084407103326b35277c4884b7f300ee3b139",
+        "212df9fb1cc74aa4babf1bc58f8a2e5c4eb728144b60e20a216c9cf81f85d985",
     "packages/rhodes-lite/rhodes_lite.py":
         "764ec2f2e4069f4b3f2b7d6f12ab40dbef46eddc772f3c8bd1c5b5acaf58bd0c",
     "packages/rhodes-lite/trial_spec.py":

@@ -5,7 +5,7 @@ Studio.register('palette', async function render(ui) {
   const labels = {pages:'Pages',blocks:'Blocks',threads:'Threads',agents:'Agents',
     experiments:'Experiments',figures:'Figures',lean:'Lean declarations',
     manuscript:'Manuscript',commands:'Commands',research_commands:'Research actions',
-    evidence:'Evidence',files:'Files',history:'Timeline',actions:'Actions'};
+    evidence:'Evidence',files:'Files',history:'Timeline',actions:'Actions',places:'Research'};
   const kindLabels = {question:'Question',claim:'Claim',assumption:'Assumption',
     experiment:'Experiment',lean:'Lean',thread:'Thread',proposal:'Proposal',
     evidence:'Evidence',manuscript:'Manuscript'};
@@ -205,8 +205,7 @@ Studio.register('palette', async function render(ui) {
     const ready=()=>ui.active() && current===generation;
     if (!ready()) return;
     if (item.kind==='history') return openHistory();
-    if (item.kind==='views') return ui.show('views');
-    if (item.kind==='actions') return show(item.panel,item.patch);
+    if (item.kind==='actions' || item.kind==='places') return show(item.panel,item.patch);
     if (item.kind!=="commands") {
       state.recent=[item.target_id,...state.recent.filter(key=>key!==item.target_id)].slice(0,14);
       await ui.saveDraft("jumps",JSON.stringify(state.recent));
@@ -269,10 +268,10 @@ Studio.register('palette', async function render(ui) {
       if (!ui.active() || version!==generation) return;
       if (!threads.length) return show("inbox",{newTitle:text.slice(0,72)});
       let parent=threads[0].id;
-      const picker=ui.select(threads.map(t=>[t.id,t.title]),parent,id=>{parent=id;});
+      const picker=ui.select(threads.map(t=>[t.id,NotebookMath.line(t.title)]),parent,id=>{parent=id;});
       const title=input("Branch · "+(requested||text).slice(0,60),"Branch title");
       open(card("Fork selection",ui.field("Parent thread",picker),title,
-        h("blockquote",{},context.excerpt),
+        h("blockquote",{},NotebookMath.inline(h,context.excerpt)),
         makeRow(button("Create fork",async()=>{
           const branch=await call("threads/fork",{thread_id:parent,selection:context,title:title.value});
           await ui.focusThread(branch.thread.id);
@@ -284,7 +283,7 @@ Studio.register('palette', async function render(ui) {
         revision:item.revision,desktop_available:false});
       if (!ready()) return;
       if(out.revision!==project.revision){
-        open(card(item.title,status('Earlier version','warn'),h('div',{class:'code'},out.excerpt)));
+        open(card(NotebookMath.line(item.title),status('Earlier version','warn'),NotebookMath.prose(h,out.excerpt)));
         return;
       }
       await (beside ? ui.beside : navigate)(out.anchor.page_id,out.anchor.block_id||null);
@@ -351,7 +350,7 @@ Studio.register('palette', async function render(ui) {
     const activeScope = hasActiveScope();
     for(const [kind,items] of grouped){
       if(kind==='research_commands' && activeScope) continue;
-      if(kind==='history' || kind==='views') continue;
+      if(kind==='history') continue;
       const list=h('div',{class:'list'});
       for(const [item,i] of items){
         const control=button('',async event=>activate(item,event.shiftKey),i===active?'item selected':'item');
@@ -359,8 +358,8 @@ Studio.register('palette', async function render(ui) {
         control.setAttribute('aria-selected',String(i===active));
         const elsewhere=item.project&&item.project!==project.title ? item.project : null;
         const excerpt=item.excerpt&&item.excerpt!==item.title&&!/^(sha256:)?[0-9a-f]{64}$/.test(item.excerpt) ? item.excerpt : null;
-        control.append(h('div',{class:'stack'},h('span',{class:'item-title'},item.title||(item.kind==='blocks'?'Empty block':item.target_id)),
-          elsewhere||excerpt ? h('span',{class:'muted small'},[elsewhere,excerpt].filter(Boolean).join(' · ')) : null));
+        control.append(h('div',{class:'stack'},h('span',{class:'item-title'},item.title?NotebookMath.brief(h,item.title):item.kind==='blocks'?'Empty block':item.target_id),
+          elsewhere||excerpt ? h('span',{class:'muted small'},elsewhere,elsewhere&&excerpt?' · ':null,excerpt?NotebookMath.brief(h,excerpt):null) : null));
         list.append(control);
       }
       results.append(card(labels[kind]||kind,list));
@@ -370,7 +369,6 @@ Studio.register('palette', async function render(ui) {
       ? RESEARCH_ACTIONS.filter(act => !needle || act.label.toLowerCase().includes(needle) || act.id.includes(needle))
       : [];
     const showHistoryEntry = !needle || 'investigation history timeline'.includes(needle);
-    const showViewsEntry = Boolean(needle) && 'views'.includes(needle);
     if (matchedResearch.length || showHistoryEntry) {
       results.append(h('div',{class:'rule',role:'separator'}));
     }
@@ -385,13 +383,6 @@ Studio.register('palette', async function render(ui) {
       }
       results.append(card('Research actions', researchList));
     }
-    if (showViewsEntry) {
-      const isSelected = entries[active]?.kind === 'views';
-      const viewsBtn = button('Views', () => ui.show('views'), isSelected ? 'item selected' : 'item');
-      viewsBtn.setAttribute('role','option');
-      viewsBtn.setAttribute('aria-selected',String(isSelected));
-      results.append(card('Views', h('div',{class:'list'}, viewsBtn)));
-    }
     if (showHistoryEntry) {
       const isSelected = entries[active]?.kind === 'history';
       const historyBtn = button('Investigation history', () => openHistory(), isSelected ? 'item selected' : 'item');
@@ -399,7 +390,7 @@ Studio.register('palette', async function render(ui) {
       historyBtn.setAttribute('aria-selected',String(isSelected));
       results.append(card('Timeline', h('div',{class:'list'}, historyBtn)));
     }
-    if(!entries.length && !matchedResearch.length && !showHistoryEntry && !showViewsEntry) {
+    if(!entries.length && !matchedResearch.length && !showHistoryEntry) {
       results.append(status('No local matches'));
     } else {
       results.querySelector('.selected')?.scrollIntoView({block:'nearest'});
@@ -420,17 +411,18 @@ Studio.register('palette', async function render(ui) {
         groups.get(key).push(item);
       }
       entries=[...groups.values()].flat();
-      const actions=NotebookActions.find(state.query||'').map(item=>({kind:'actions',target_id:item.page+' '+item.title,
-        title:item.title,excerpt:item.page,panel:item.panel,patch:{...item.patch}}));
+      const entry=(kind,item)=>({kind,target_id:item.page+' '+item.title,
+        title:item.title,excerpt:kind==='actions' ? item.page : null,panel:item.panel,patch:{...item.patch}});
+      const actions=[...NotebookActions.findPlaces(state.query||'').map(item=>entry('places',item)),
+        ...NotebookActions.find(state.query||'').map(item=>entry('actions',item))];
       const needle=(state.query || '').trim().toLowerCase();
       // Return opens what was named: a command by its whole name, else an action by its first words.
       const whole=entries.some(item=>String(item.title||'').toLowerCase()===needle);
-      const named=actions.some(item=>item.title.toLowerCase().startsWith(needle));
+      const named=Boolean(needle) && actions.some(item=>item.title.toLowerCase().startsWith(needle));
       entries=named&&!whole ? [...actions,...entries] : [...entries,...actions];
       if (needle && 'investigation history timeline'.includes(needle)) {
         entries.push({kind:'history',target_id:'investigation_history',title:'Investigation history'});
       }
-      if (needle && 'views'.includes(needle)) entries.push({kind:'views',target_id:'views',title:'Views'});
       active=0;
       message.textContent=[entries.length+(entries.length===1?' result':' results'),
         ...(report.limited||[]).map(cut=>cut.shown+' of '+cut.total+' '+cut.part+' searched')].join(' · ');paint();

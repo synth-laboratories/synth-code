@@ -131,7 +131,16 @@ func stack(_ items: [NSView], vertical: Bool = false, spacing: CGFloat = 10) -> 
 
 @MainActor
 func label(_ text: String, secondary: Bool = false) -> NSTextField {
-  let field = NSTextField(labelWithString: text)
+  styled(NSTextField(labelWithString: text), secondary: secondary)
+}
+
+/// A line of words that lies over other controls. While it says nothing, a click goes to what is under it.
+final class NoticeLine: NSTextField {
+  override func hitTest(_ point: NSPoint) -> NSView? { stringValue.isEmpty ? nil : super.hitTest(point) }
+}
+
+@MainActor
+func styled<Field: NSTextField>(_ field: Field, secondary: Bool) -> Field {
   field.font = .systemFont(ofSize: secondary ? 12 : 14, weight: secondary ? .regular : .semibold)
   field.textColor = secondary ? WorkspaceType.muted : .labelColor
   field.lineBreakMode = .byTruncatingMiddle
@@ -201,6 +210,32 @@ final class Button: AccentButton {
   }
 
   private var actionBlock: () -> Void
+  private var copyRevision = 0
+
+  /// Confirm the actual pasteboard write in the same footprint as the action.
+  static func copying(_ label: String, icon: Bool = false, write: @escaping () -> Bool) -> Button {
+    weak var target: Button?
+    let button = Button(label) {
+      guard let target else { return }
+      let success = write()
+      target.copyRevision += 1
+      let revision = target.copyRevision
+      let response = success ? "Copied" : "Copy failed"
+      if icon {
+        target.symbol(success ? "checkmark" : "exclamationmark.triangle", help: response, size: 13,
+                      tint: success ? StateTone.accent.color : StateTone.err.color)
+      } else { target.title = response }
+      target.setAccessibilityLabel(response)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak target] in
+        guard let target, revision == target.copyRevision else { return }
+        if icon { target.symbol("doc.on.doc", help: label, size: 13) } else { target.title = label }
+        target.setAccessibilityLabel(label)
+      }
+    }
+    target = button
+    if icon { button.symbol("doc.on.doc", help: label, size: 13) }
+    return button
+  }
 
   init(_ name: String, _ action: @escaping () -> Void) {
     actionBlock = action
@@ -213,6 +248,16 @@ final class Button: AccentButton {
   }
 
   required init?(coder: NSCoder) { nil }
+
+  /// A new title makes AppKit draw the symbol over the title, also where the button shows its symbol alone.
+  override var title: String {
+    get { super.title }
+    set {
+      let place = imagePosition
+      super.title = newValue
+      if place == .imageOnly { imagePosition = place }
+    }
+  }
 
   func symbol(_ name: String, help: String, size: CGFloat, tint: NSColor = WorkspaceType.muted) {
     guard let icon = NSImage(systemSymbolName: name, accessibilityDescription: title) else {
@@ -229,6 +274,14 @@ final class Button: AccentButton {
   @objc private func performClickAction() { actionBlock() }
 }
 
+/// Whose words a conversation shows. Without an agent it is not known who wrote them.
+struct ReplySource: Equatable {
+  let agent: String?
+  let conversation: Destination
+  /// All of the message, so that its name is made only when a part of it is copied.
+  let message: String
+}
+
 /// Agent text that can be selected and may hold links. The agent chooses the words of a link, so a
 /// web address opens only after its full text was on screen. A workspace file is shown in Finder:
 /// opening it could run it.
@@ -239,7 +292,7 @@ final class ReplyField: NSTextField {
     var open: @MainActor (URL) -> Void
     var reveal: @MainActor (URL) -> Void
 
-    static let system = Actions(
+    @MainActor static let system = Actions(
       ask: { address, window, open in
         let alert = Dialog()
         alert.messageText = "Open \(address.host ?? "link")?"
@@ -257,14 +310,48 @@ final class ReplyField: NSTextField {
   }
 
   var actions = Actions.system
+  /// Nil for what the person wrote.
+  var source: ReplySource?
+
+  @discardableResult
+  func copy(_ text: String, to pasteboard: NSPasteboard = .general) -> Bool {
+    Self.copy(text, source: source, to: pasteboard)
+  }
+
+  static func copy(_ text: String, source: ReplySource?, to pasteboard: NSPasteboard = .general) -> Bool {
+    pasteboard.clearContents()
+    guard pasteboard.setString(text, forType: .string) else { return false }
+    if let source, let mark = ReplyEditor.mark { pasteboard.setString(mark.name(text, source), forType: mark.type) }
+    return true
+  }
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layerContentsRedrawPolicy = .onSetNeedsDisplay
+  }
+
+  required init?(coder: NSCoder) {
+    super.init(coder: coder)
+    wantsLayer = true
+    layerContentsRedrawPolicy = .onSetNeedsDisplay
+  }
 
   override class var cellClass: AnyClass? {
     get { ReplyCell.self }
     set { super.cellClass = newValue }
   }
 
-  /// Read and copied with each formula in its source.
-  override func accessibilityValue() -> String? { FormulaText.source(of: attributedStringValue) }
+  /// Read with each formula in words. It is copied in its source.
+  override func accessibilityValue() -> String? { FormulaText.source(of: attributedStringValue, \.spoken) }
+
+  override var attributedStringValue: NSAttributedString {
+    get { super.attributedStringValue }
+    set {
+      super.attributedStringValue = newValue
+      if let refusals = newValue.refusals { toolTip = refusals }
+    }
+  }
 
   /// The field editor asks its field first. Returning true keeps AppKit from opening the link itself.
   @objc(textView:clickedOnLink:atIndex:)
@@ -281,38 +368,186 @@ final class ReplyField: NSTextField {
 }
 
 /// Gives agent text an editor of its own, whose copy holds formulas as they were written.
+/// Caches shaped glyph runs in an NSLayoutManager so scrolling never re-runs CoreText shaping.
+extension NSAttributedString.Key {
+  /// The ground behind `code` in a reply. `ReplyLayout` draws it.
+  static let codeGround = NSAttributedString.Key("ai.usesynth.code.code-ground")
+}
+
+/// Draws the ground of `code` as tall as its letters on every line. AppKit's own background is as tall as the
+/// line with its spacing, so one word stands in a tall box and a wrapped command in an uneven block.
+final class ReplyLayout: NSLayoutManager {
+  static var codeFont: NSFont { NSFont.monospacedSystemFont(ofSize: 12, weight: .regular) }
+  private static let margin = NSSize(width: 2, height: 1.5)
+
+  /// One box for each line that `code` in GLYPHS stands on, in the container's own places.
+  func codeGrounds(in glyphs: NSRange) -> [NSRect] {
+    guard let text = textStorage, glyphs.length > 0 else { return [] }
+    var boxes = [NSRect]()
+    let shown = characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+    text.enumerateAttribute(.codeGround, in: shown) { value, characters, _ in
+      guard value != nil else { return }
+      let code = glyphRange(forCharacterRange: characters, actualCharacterRange: nil)
+      enumerateLineFragments(forGlyphRange: code) { line, _, container, lineGlyphs, _ in
+        var part = NSIntersectionRange(code, lineGlyphs)
+        // A line that ends in a space does not show it.
+        while part.length > 0, self.isBlank(self.characterIndexForGlyph(at: NSMaxRange(part) - 1), in: text) { part.length -= 1 }
+        guard part.length > 0 else { return }
+        let across = self.boundingRect(forGlyphRange: part, in: container)
+        let baseline = line.minY + self.location(forGlyphAt: part.location).y
+        let font = Self.codeFont
+        boxes.append(NSRect(x: across.minX, y: baseline - font.ascender, width: across.width, height: font.ascender - font.descender)
+          .insetBy(dx: -Self.margin.width, dy: -Self.margin.height))
+      }
+    }
+    return boxes
+  }
+
+  private func isBlank(_ index: Int, in text: NSTextStorage) -> Bool {
+    let unit = (text.string as NSString).character(at: index)
+    return unit == 0x20 || unit == 0x0A
+  }
+
+  override func drawBackground(forGlyphRange glyphs: NSRange, at origin: NSPoint) {
+    NSColor.labelColor.withAlphaComponent(0.06).setFill()
+    for box in codeGrounds(in: glyphs) {
+      NSBezierPath(roundedRect: box.offsetBy(dx: origin.x, dy: origin.y), xRadius: 3, yRadius: 3).fill()
+    }
+    super.drawBackground(forGlyphRange: glyphs, at: origin)
+  }
+}
+
 final class ReplyCell: NSTextFieldCell {
+  /// The editor's text. A text view with a layout of its own does not keep it.
+  private let edited = NSTextStorage()
+
   private lazy var editor: ReplyEditor = {
-    let editor = ReplyEditor()
+    let layout = ReplyLayout(), container = NSTextContainer()
+    edited.addLayoutManager(layout)
+    layout.addTextContainer(container)
+    let editor = ReplyEditor(frame: .zero, textContainer: container)
     editor.isFieldEditor = true
     editor.linkTextAttributes = ReplyEditor.link.merging([.cursor: NSCursor.pointingHand]) { $1 }
     return editor
   }()
 
+  private struct LayoutCache {
+    let storage: NSTextStorage
+    let layout: NSLayoutManager
+    let container: NSTextContainer
+    let glyphRange: NSRange
+    let usedSize: NSSize
+    let width: CGFloat
+    let maxLines: Int
+    let lineBreakMode: NSLineBreakMode
+    let appearance: NSAppearance.Name?
+  }
+
+  private var layoutCache: LayoutCache?
+
+  override var attributedStringValue: NSAttributedString {
+    didSet { layoutCache = nil }
+  }
+
+  override var stringValue: String {
+    didSet { layoutCache = nil }
+  }
+
+  override var font: NSFont? {
+    didSet { layoutCache = nil }
+  }
+
+  override var textColor: NSColor? {
+    didSet { layoutCache = nil }
+  }
+
+  override var lineBreakMode: NSLineBreakMode {
+    didSet { layoutCache = nil }
+  }
+
+  override func copy(with zone: NSZone? = nil) -> Any {
+    let copied = super.copy(with: zone)
+    if let cell = copied as? ReplyCell { cell.layoutCache = nil }
+    return copied
+  }
+
   override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
 
-  /// AppKit draws a link in the system's blue whatever color it was given, so the text is drawn by a
-  /// plain cell without the link itself. A field with a selection is drawn by its editor.
-  private lazy var plain: NSTextFieldCell = {
-    let cell = NSTextFieldCell(textCell: "")
-    cell.isBordered = false
-    return cell
-  }()
+  private func cachedLayout(width: CGFloat, maxLines: Int, appearance: NSAppearance.Name?) -> LayoutCache {
+    let clampedWidth = max(1, width)
+    if let existing = layoutCache,
+       abs(existing.width - clampedWidth) <= 0.5,
+       existing.maxLines == maxLines,
+       existing.lineBreakMode == lineBreakMode,
+       existing.appearance == appearance {
+      return existing
+    }
+    let source = attributedStringValue
+    let mutable = NSMutableAttributedString(attributedString: source)
+    let whole = NSRange(location: 0, length: mutable.length)
+    if whole.length > 0 {
+      // AppKit draws a link in the system's blue whatever color it was given; strip .link for resting draw.
+      if source.containsLink { mutable.removeAttribute(.link, range: whole) }
+      let fallbackFont = font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
+      let fallbackColor = textColor ?? .labelColor
+      mutable.enumerateAttributes(in: whole, options: []) { attrs, range, _ in
+        if attrs[.font] == nil {
+          mutable.addAttribute(.font, value: fallbackFont, range: range)
+        }
+        if attrs[.foregroundColor] == nil {
+          mutable.addAttribute(.foregroundColor, value: fallbackColor, range: range)
+        }
+      }
+    }
+    let storage = NSTextStorage(attributedString: mutable)
+    let layout = ReplyLayout()
+    layout.allowsNonContiguousLayout = false
+    let container = NSTextContainer(size: NSSize(width: clampedWidth, height: .greatestFiniteMagnitude))
+    container.lineFragmentPadding = 2
+    container.lineBreakMode = lineBreakMode
+    container.maximumNumberOfLines = maxLines
+    layout.addTextContainer(container)
+    storage.addLayoutManager(layout)
+    layout.ensureLayout(for: container)
+    let glyphRange = layout.glyphRange(for: container)
+    let used = layout.usedRect(for: container).size
+    let built = LayoutCache(
+      storage: storage,
+      layout: layout,
+      container: container,
+      glyphRange: glyphRange,
+      usedSize: NSSize(width: ceil(used.width), height: ceil(used.height)),
+      width: clampedWidth,
+      maxLines: maxLines,
+      lineBreakMode: lineBreakMode,
+      appearance: appearance
+    )
+    layoutCache = built
+    return built
+  }
+
+  override func cellSize(forBounds rect: NSRect) -> NSSize {
+    guard wraps && !usesSingleLineMode && rect.width > 8 && rect.width < 50_000 else {
+      return super.cellSize(forBounds: rect)
+    }
+    let maxLines = (controlView as? NSTextField)?.maximumNumberOfLines ?? 0
+    let appearance = controlView?.effectiveAppearance.name ?? NSApp?.effectiveAppearance.name
+    let cache = cachedLayout(width: rect.width, maxLines: maxLines, appearance: appearance)
+    return NSSize(width: min(rect.width, cache.usedSize.width), height: min(rect.height, cache.usedSize.height))
+  }
 
   override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
-    let text = NSMutableAttributedString(attributedString: attributedStringValue)
-    let whole = NSRange(location: 0, length: text.length)
-    guard text.containsLink, (controlView as? NSControl)?.currentEditor() == nil else {
+    guard (controlView as? NSControl)?.currentEditor() == nil else {
       return super.drawInterior(withFrame: cellFrame, in: controlView)
     }
-    text.removeAttribute(.link, range: whole)
-    plain.font = font
-    plain.textColor = textColor
-    plain.wraps = wraps
-    plain.lineBreakMode = lineBreakMode
-    plain.usesSingleLineMode = usesSingleLineMode
-    plain.attributedStringValue = text
-    plain.drawInterior(withFrame: cellFrame, in: controlView)
+    let rect = titleRect(forBounds: cellFrame)
+    guard rect.width > 1 && rect.height > 1 else { return }
+    let maxLines = (controlView as? NSTextField)?.maximumNumberOfLines ?? 0
+    let cache = cachedLayout(width: rect.width, maxLines: maxLines, appearance: controlView.effectiveAppearance.name)
+    guard cache.glyphRange.length > 0 else { return }
+    let origin = rect.origin
+    cache.layout.drawBackground(forGlyphRange: cache.glyphRange, at: origin)
+    cache.layout.drawGlyphs(forGlyphRange: cache.glyphRange, at: origin)
   }
 }
 
@@ -339,14 +574,27 @@ final class ReplyEditor: NSTextView {
 
   /// A picture means nothing in another app: a selection with a formula is copied as text only.
   override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
-    selected?.containsAttachments == true ? [.string] : super.writablePasteboardTypes
+    let types = selected?.containsAttachments == true ? [.string] : super.writablePasteboardTypes
+    return selected == nil ? types : types + [Self.dragType] + (source == nil ? [] : [Self.mark?.type].compactMap { $0 })
   }
 
+  /// The type and the name that let the notebook know copied words again. Another app learns nothing from them.
+  static var mark: (type: NSPasteboard.PasteboardType, name: (_ words: String, _ source: ReplySource) -> String)?
+
+  private var source: ReplySource? { ((delegate as AnyObject?) as? ReplyField)?.source }
+
+  /// Marks words of the conversation, for a page of the notebook that they are dragged to.
+  static let dragType = NSPasteboard.PasteboardType("ai.usesynth.code.conversation-text")
+
   override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
-    guard type == .string, let selected, selected.containsAttachments else {
+    if let mark = Self.mark, type == mark.type {
+      guard let selected, let source else { return false }
+      return pasteboard.setString(mark.name(FormulaText.source(of: selected), source), forType: type)
+    }
+    guard let selected, type == Self.dragType || type == .string && selected.containsAttachments else {
       return super.writeSelection(to: pasteboard, type: type)
     }
-    return pasteboard.setString(FormulaText.source(of: selected), forType: .string)
+    return pasteboard.setString(FormulaText.source(of: selected), forType: type)
   }
 }
 
@@ -374,6 +622,11 @@ final class Floating {
   }
   private(set) lazy var hideButton = Button("Hide") { [weak self] in self?.onHide() }
   var onHide: () -> Void = {}
+  private(set) lazy var pillButton: Button = Button("Keep as pill") { [weak self] in
+    guard let self else { return }
+    self.pillMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: self.pillButton.bounds.maxY + 2), in: self.pillButton)
+  }
+  var onKeepAsPill: (_ face: PillFace, _ floating: Bool) -> Void = { _, _ in }
   let choices = NSStackView()
   private let error = label("", secondary: true)
   private var lastPosition: PanelLayout?
@@ -413,7 +666,9 @@ final class Floating {
     let dismiss = Button("Dismiss") { [weak self] in self?.invoke("dismiss", [:]) }
     dismiss.symbol("xmark", help: "Dismiss", size: 11, tint: Ink.muted)
     dismiss.widthAnchor.constraint(equalToConstant: 24).isActive = true
-    for control in [pinButton, sourceButton, hideButton, dismiss] { control.heightAnchor.constraint(equalToConstant: 24).isActive = true }
+    pillButton.symbol("capsule", help: "Keep as pill", size: 11, tint: Ink.muted)
+    pillButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
+    for control in [pinButton, sourceButton, pillButton, hideButton, dismiss] { control.heightAnchor.constraint(equalToConstant: 24).isActive = true }
     hideButton.toolTip = "Hide panel (Esc)"
     hideButton.setContentCompressionResistancePriority(.required, for: .horizontal)
     for control in [pinButton, sourceButton, hideButton] {
@@ -421,7 +676,7 @@ final class Floating {
       control.font = .systemFont(ofSize: 11, weight: .medium)
     }
     let controls = stack(
-      [heading, NSView(), pinButton, sourceButton, hideButton, dismiss], spacing: 6)
+      [heading, NSView(), pinButton, sourceButton, pillButton, hideButton, dismiss], spacing: 6)
     choices.orientation = .horizontal
     choices.spacing = 6
     error.textColor = .systemRed
@@ -435,6 +690,15 @@ final class Floating {
     error.widthAnchor.constraint(lessThanOrEqualTo: column.widthAnchor).isActive = true
     window.mount(column, inset: Self.inset)
     window.escape = { [weak self] in self?.onHide() }
+  }
+
+  func pillMenu() -> NSMenu {
+    let menu = NSMenu()
+    PillMenu.addKeep(to: menu) { [weak self] floating in
+      guard let self, let kind = PanelKind(rawValue: self.lastReport["panel"] as? String ?? "") else { return }
+      self.onKeepAsPill(kind.pillFace(self.lastReport), floating)
+    }
+    return menu
   }
 
   private func pin() {

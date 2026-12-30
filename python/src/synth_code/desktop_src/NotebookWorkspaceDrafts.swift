@@ -16,6 +16,8 @@ struct NotebookPageTab: Codable {
   /// As in the state: a save of this page that has not answered, and the line it goes under.
   var saving: String?
   var savingUnder: String?
+  /// What of the draft was copied, and from where.
+  var copied: NotebookDraftWords?
   var sent: NotebookSentChange?
 
   var key: String { pageID.map { "page:" + $0 } ?? "day:" + title }
@@ -31,7 +33,7 @@ extension NotebookWorkspace {
       revision:revision,draft:state.dirty ? state.draft:nil,original:state.dirty ? state.original:nil,
       location:state.selectionLocation,length:state.selectionLength,editorOffset:state.editorOffset,
       outlineOffset:state.outlineOffset ?? 0,zoomID:zoomID,
-      saving:state.saving,savingUnder:state.savingUnder,sent:state.sent)
+      saving:state.saving,savingUnder:state.savingUnder,copied:state.dirty ? state.copied:nil,sent:state.sent)
   }
 
   func snapshotTab() {
@@ -51,16 +53,17 @@ extension NotebookWorkspace {
 
   // Called only for a successful navigation after the project fence has matched.
   func switchPage(_ value: NotebookResponse, action: String) {
-    if state.pageID == nil, value.pageID != nil, action == "append" || action == "capture" {
+    if state.pageID == nil, value.pageID != nil, ["append","capture","capture-at"].contains(action) {
       // After a start, or another folder, there is no page yet to take the name of the day from.
       let key = activeTab?.key ?? "day:" + (value.pageTitle ?? "Today")
       state.tabs?.removeAll(where:{ $0.key == key })
       return
     }
     let steps = ["undo","redo"].contains(action)
-    guard steps || ["today","history","page","page-create","page-from-link"].contains(action) else { return }
+    guard steps || ["today","history","page","page-create","page-from-link","page-delete","page-restore"].contains(action) else { return }
+    let deleted = action == "page-delete" || state.sent?.action == "page-delete"
     if closingTab == nil { snapshotTab() }
-    if steps, let open = state.pageID, value.pages?.contains(where:{ $0.id == open }) == false { forget(page:open) }
+    if steps || deleted, let open = state.pageID, value.pages?.contains(where:{ $0.id == open }) == false { forget(page:open) }
     let key = value.pageID.map { "page:" + $0 } ?? "day:" + (value.pageTitle ?? "Today")
     // The day has its page now, and one tab.
     if value.pageID != nil {
@@ -85,6 +88,7 @@ extension NotebookWorkspace {
     state.outlineOffset = tab?.outlineOffset ?? 0
     zoomID = tab?.zoomID
     if zoomID != nil, !value.blocks.contains(where:{ $0.id == zoomID }) { zoomID = nil }
+    state.copied = tab?.copied
     editor.string = state.draft
   }
 
@@ -198,6 +202,7 @@ extension NotebookWorkspace {
   func resolveDraft(_ decision: DraftDecision) {
     guard let conflict = draftConflict, conflict.projectID == state.projectID,
       conflict.pageID == state.pageID else { return }
+    settleStray()
     let current = conflict.blocks.first(where:{ $0.id == state.blockID })
     guard decision != .edit || current != nil else { return }
     let kept = state.dirty
@@ -207,6 +212,7 @@ extension NotebookWorkspace {
     state.original = decision == .copy ? "" : current?.text ?? ""
     if decision == .current { editor.string = state.original }
     state.draft = editor.string
+    if decision != .current { lineMoved() }
     draftConflict = nil
     refreshOutline(focus:true)
     remember()

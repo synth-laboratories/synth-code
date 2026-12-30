@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
 use crate::models;
 
@@ -184,7 +185,7 @@ fn signing_out_says_so_on_every_model() -> Result<()> {
 
 #[test]
 fn the_account_s_list_narrows_efforts_and_never_adds_one() -> Result<()> {
-    use ReasoningEffort::{High, Low, Max, Medium, Xhigh};
+    use ReasoningEffort::{High, Low, Max, Medium, Minimal, None as NoEffort, Xhigh};
     let mut f = fixture("efforts", CHATGPT)?;
     let chatgpt = models::Provider::ChatGptSubscription;
     let own = |id: &str, levels: &[ReasoningEffort], default| Listed {
@@ -192,7 +193,7 @@ fn the_account_s_list_narrows_efforts_and_never_adds_one() -> Result<()> {
         ..model(id, AvailabilityReason::Available)
     };
     f.listed(CHATGPT, "a", vec![
-        own("gpt-7-new", &[Low, High, Max], Some(High)),
+        own("gpt-7-new", &[Low, High, Minimal], Some(High)),
         own("gpt-6.2-sol", &[Low, Medium], None),
         model("gpt-6.3-astra", AvailabilityReason::Available),
         model("gpt-7-silent", AvailabilityReason::Available),
@@ -201,12 +202,15 @@ fn the_account_s_list_narrows_efforts_and_never_adds_one() -> Result<()> {
     let offered = |f: &Fixture, id: &str| efforts(&f.db, &f.run, CHATGPT, id);
     assert_eq!(offered(&f, "gpt-7-new")?, OfferedEfforts::Offered { levels: vec![Low, High], default: Some(High) });
     assert_eq!(offered(&f, "gpt-6.2-sol")?, OfferedEfforts::Offered { levels: vec![Low, Medium], default: Some(Medium) });
-    let route = OfferedEfforts::Offered { levels: vec![Low, Medium, High, Xhigh], default: Some(Medium) };
+    let route = OfferedEfforts::Offered {
+        levels: vec![NoEffort, Low, Medium, High, Xhigh, Max],
+        default: Some(Medium),
+    };
     assert_eq!(offered(&f, "gpt-6.3-astra")?, route);
     assert_eq!(offered(&f, "gpt-7-silent")?, OfferedEfforts::Unverified);
     assert_eq!(offered(&f, "gpt-7-none")?, OfferedEfforts::Unsupported);
     for (id, effort, expected) in [
-        ("gpt-7-new", "max", "reasoning_effort_supported"),
+        ("gpt-7-new", "minimal", "reasoning_effort_supported"),
         ("gpt-7-silent", "low", "provider_effort_verified"),
         ("gpt-7-none", "low", "provider_accepts_reasoning_effort"),
     ] {
@@ -270,5 +274,74 @@ fn a_price_is_the_provider_s_or_absent() -> Result<()> {
     assert_eq!((known.funding_source, known.price_units.as_ref()), (FundingSource::SynthPaid, Some(&price)));
     let silent = &entry(&entries, "unseen-1")?.commercial;
     assert_eq!((silent.funding_source, silent.price_units.as_ref()), (FundingSource::Unknown, None));
+    Ok(())
+}
+
+#[test]
+fn a_new_morph_model_is_chosen_from_the_accounts_list_and_its_loss_is_not_hidden() -> Result<()> {
+    const MORPH: &str = "morph-subscription";
+    let mut f = fixture("morph-new", MORPH)?;
+    let refused = f.choose(models::Provider::MorphSubscription, "vendor-new-1", None).expect_err("nobody listed it");
+    assert_eq!(check(refused), Some("model_supported_for_provider"));
+
+    let own = Listed { context_tokens: Some(65_536), ..model("vendor-new-1", AvailabilityReason::Available) };
+    f.listed(MORPH, "key-1", vec![own])?;
+    assert_eq!(f.ids(MORPH)?, ["vendor-new-1"]);
+    assert_eq!(listed_context(&f.db, &f.run, MORPH, "vendor-new-1")?, Some(65_536));
+    assert_eq!(efforts(&f.db, &f.run, MORPH, "vendor-new-1")?, OfferedEfforts::Unverified);
+    let entry = f.entries(MORPH)?.into_iter().find(|entry| entry.identity.model_id == "vendor-new-1").expect("listed");
+    assert_eq!((entry.modalities.inputs, entry.efforts.supported), (None, None), "nothing is guessed");
+    f.choose(models::Provider::MorphSubscription, "vendor-new-1", None)?;
+
+    f.listed(MORPH, "key-1", usable_now(&["vendor-new-2"]))?;
+    assert_eq!(f.ids(MORPH)?, ["vendor-new-2"]);
+    let lost = f.choose(models::Provider::MorphSubscription, "vendor-new-1", None).expect_err("it was withdrawn");
+    assert!(check(lost).is_some());
+    Ok(())
+}
+
+#[test]
+fn an_account_only_model_needs_current_confirmation_but_remains_visible() -> Result<()> {
+    let mut f = fixture("account-current", CHATGPT)?;
+    let offered = ["gpt-6.3-astra", "fixture-catalogue-only"];
+    let [builtin, extra] = offered;
+    let request = serde_json::from_value(serde_json::json!({
+        "scope": {"role": "core", "provider": CHATGPT}, "provider_id": CHATGPT, "model_id": extra
+    }))?;
+    f.listed(CHATGPT, "a", usable_now(&offered))?;
+    crate::model_catalog::catalog_select(&mut f.db, &f.run, &request)?;
+    confirm(&f.run, CHATGPT, false);
+    for state in ["restart", "unreachable", "aged"] {
+        if state == "unreachable" {
+            f.refused(CHATGPT, ListFault::Unreachable, Some("a"))?;
+        } else if state == "aged" {
+            f.listed(CHATGPT, "a", usable_now(&offered))?;
+            f.db.execute(
+                "UPDATE model_list_views SET observed_at='2000-01-01T00:00:00Z' WHERE run=?1 AND provider_id=?2",
+                params![f.run, CHATGPT],
+            )?;
+        }
+        let entries = f.entries(CHATGPT)?;
+        let displayed = entry(&entries, extra)?;
+        assert_eq!(displayed.authorization.availability, AvailabilityReason::NotChecked, "{state}");
+        assert!(!displayed.authorization.authorized, "{state}");
+        assert!(displayed.authorization.grant_scope.is_none(), "{state}");
+        let inspect = serde_json::from_value(serde_json::json!({"provider_id": CHATGPT, "model_id": extra}))?;
+        let inspected = crate::model_catalog::catalog_inspect(&f.db, &f.run, &inspect)?;
+        assert_eq!(inspected.freshness, CatalogFreshness::Stale, "{state}");
+        assert_eq!(inspected.model.authorization, displayed.authorization, "{state}");
+        let denied = Some("model_dispatch_authorized");
+        let refusal = crate::model_catalog::core_refusal(&f.db, &f.run, CHATGPT, extra)?;
+        assert_eq!(refusal.map(|value| value.failed_check), denied, "{state}");
+        let chosen = crate::model_catalog::catalog_select(&mut f.db, &f.run, &request);
+        assert_eq!(chosen.err().and_then(check), denied, "{state}");
+        let target = f.choose(models::Provider::ChatGptSubscription, extra, None);
+        assert_eq!(target.err().and_then(check), denied, "{state}");
+        f.choose(models::Provider::ChatGptSubscription, builtin, None)?;
+    }
+    f.listed(CHATGPT, "a", usable_now(&offered))?;
+    crate::model_catalog::catalog_select(&mut f.db, &f.run, &request)?;
+    assert!(entry(&f.entries(CHATGPT)?, extra)?.authorization.authorized);
+    assert!(crate::model_catalog::core_refusal(&f.db, &f.run, CHATGPT, extra)?.is_none());
     Ok(())
 }

@@ -1,0 +1,8 @@
+{
+  "name": "buildpack-deps:bookworm-scm",
+  "holds": "Debian 12 with sh, Python 3.11, Git, Perl and tar",
+  "repository": "buildpack-deps",
+  "digest": "sha256:f72a59dae9cb6862c944362ab93ec2d99cda8d2b8dbbabfb4b0b8a2ae832ebae",
+  "tag": "synth-code-box:bookworm-scm",
+  "download_megabytes": 136
+}

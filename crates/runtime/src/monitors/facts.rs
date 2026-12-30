@@ -1,6 +1,6 @@
 //! The `monitor.fired` journal fact: one per fire, recorded in the ticker transaction just
 //! before the owner's wake, so the wake is caused by it and history shows why the agent woke.
-use super::model::{Observation, ProducerDisposition};
+use super::model::{Monitor, Observation, ProducerDisposition};
 use super::store::MonitorOccurrence;
 use super::tick::{BacklogTruncated, FiredMonitor, ProbeFailureNotice};
 use crate::journal::append_explicit;
@@ -11,6 +11,8 @@ use serde::Serialize;
 use serde_json::json;
 
 pub(crate) const MONITOR_FIRED: &str = "monitor.fired";
+/// An agent made a check of its own: where it stands in the conversation, and what it was once it is gone.
+pub(crate) const MONITOR_CREATED: &str = "monitor.created";
 /// A retained monitor occurrence received an amended valid evidence revision (v0.0.4 7.13).
 pub(crate) const MONITOR_EVIDENCE_REVISED: &str = "monitor.evidence.revised";
 /// A monitor's backlog replay hit `rust_monitor_backlog_rows_max` (lane:glyphdur2).
@@ -36,6 +38,22 @@ fn latest_seq(tx: &Transaction<'_>, run: &str) -> Result<i64> {
         .optional()?
         .flatten()
         .unwrap_or(0))
+}
+
+/// Record the whole monitor, because its row is deleted when it ends. Its purpose stands beside it, where a
+/// version that does not know it passes over it.
+pub(crate) fn record_created(tx: &Transaction<'_>, run: &str, monitor: &Monitor) -> Result<i64> {
+    let mut payload = json!({"monitor": monitor});
+    if let Some(purpose) = super::purpose::of(tx, run, &monitor.id, &monitor.spec)? {
+        payload["purpose"] = json!(purpose);
+    }
+    append_explicit(
+        tx, run, MONITOR_CREATED, latest_seq(tx, run)?, payload,
+        FactMetadata {
+            actor: ActorRef::Agent(&monitor.owner_role), cause: CauseRef::System("monitor_create"),
+            subject: SubjectId::Config(&monitor.id), turn: None, kind_version: 1,
+        },
+    )
 }
 
 /// Record `{monitor_id, owner, condition, evidence}`; `evidence` is the observation that fired.

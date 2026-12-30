@@ -23,9 +23,11 @@ use crate::budgets::LIMITS;
 use crate::delegation::bounded;
 use crate::turn_facts::StoredText;
 
+pub(crate) mod forked;
 pub(crate) mod shared;
 
-/// Exchanges carried: enough to reach the turn that delegated or scheduled the wake.
+/// The fewest exchanges carried of a longer conversation: enough to reach the turn that delegated or scheduled the
+/// wake. Up to three newer ones stand after them (see [`carried`]).
 const EXCHANGES: u32 = 4;
 
 /// What started an earlier turn of the role.
@@ -51,8 +53,33 @@ enum Reply {
 struct Exchange {
     turn: String,
     cause: i64,
+    /// The rowid of the turn, so the order in which the turns ran; 0 for one that a fork carries, which is before all.
+    ran: i64,
     prompt: Prompt,
     reply: Reply,
+}
+
+/// Whose earlier turns a reader gets. A turn is reserved with its context, so every stored turn ran before it.
+/// The order is always the one in which the turns ran: the owner can put a message before an older one.
+#[derive(Clone, Copy)]
+enum Earlier {
+    /// The role's own, for its turn on the event: all but an earlier one on the same event, which a pause ended.
+    Own(i64),
+    /// Another agent's, for a question asked at the event: only what was asked before the question.
+    AskedBefore(i64),
+    /// All of them, for a fork.
+    All,
+}
+
+impl Earlier {
+    /// The condition on `turns t` and the value of its parameter `?3`.
+    const fn sql(self) -> (&'static str, i64) {
+        match self {
+            Self::Own(cause) => ("t.cause<>?3", cause),
+            Self::AskedBefore(cause) => ("t.cause<?3", cause),
+            Self::All => ("t.cause<?3", i64::MAX),
+        }
+    }
 }
 
 /// The role's most recent exchanges before the current cause, oldest first, and the
@@ -89,8 +116,13 @@ fn reply(tx: &Transaction<'_>, run: &str, turn: &str, result: Option<&str>) -> R
     let Some(raw) = result else { return Ok(Reply::Unfinished) };
     let saved: SavedResult =
         serde_json::from_str(raw).with_context(|| format!("read conversation result of turn {turn}"))?;
+    // A turn that stopped on its way has no answer: what it said before its calls stands in.
+    let phase = match saved.messages.iter().any(|message| message.phase == MessagePhase::Final) {
+        true => MessagePhase::Final,
+        false => MessagePhase::Commentary,
+    };
     let mut texts = Vec::new();
-    for message in saved.messages.into_iter().filter(|message| message.phase == MessagePhase::Final) {
+    for message in saved.messages.into_iter().filter(|message| message.phase == phase) {
         texts.push(match message.text {
             StoredText::Inline(text) => text,
             StoredText::Stored(BlobRef { sha256, bytes }) => {
@@ -102,7 +134,7 @@ fn reply(tx: &Transaction<'_>, run: &str, turn: &str, result: Option<&str>) -> R
     Ok(if texts.is_empty() { Reply::Silent } else { Reply::Final(texts.join("\n")) })
 }
 
-/// The text of `role`'s latest owner-submitted turn caused before `before`, after the turn `covered`.
+/// The text of `role`'s latest owner-submitted turn that ran before the turn `before`, after the turn `covered`.
 fn latest_owner_request(
     tx: &Transaction<'_>, run: &str, role: &str, before: i64, covered: i64,
 ) -> Result<Option<String>> {
@@ -111,8 +143,8 @@ fn latest_owner_request(
             "SELECT t.id FROM turns t
              JOIN input_queue q ON q.run=t.run AND q.message_seq=t.cause AND q.target=t.role
              JOIN events e ON e.run=q.run AND e.seq=q.message_seq AND e.kind='input.received'
-             WHERE t.run=? AND t.role=? AND t.cause<? AND t.rowid>?
-             ORDER BY t.cause DESC LIMIT 1",
+             WHERE t.run=? AND t.role=? AND t.rowid<? AND t.rowid>?
+             ORDER BY t.rowid DESC LIMIT 1",
             params![run, role, before, covered],
             |row| row.get(0),
         )
@@ -123,36 +155,101 @@ fn latest_owner_request(
     }
 }
 
-/// The last `EXCHANGES` turns of `role` caused before `before`, oldest first, after the
+/// Which earlier exchanges a reader gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Window {
+    /// The role's own turns: [`carried`] many.
+    Steady,
+    /// The newest [`EXCHANGES`], for another agent.
+    Newest,
+}
+
+/// How many of `earlier` exchanges a turn carries. The oldest carried one changes only at every fourth turn: a model
+/// server reuses equal text only from the start, so a window that moves with every turn would never be reused.
+const fn carried(earlier: i64) -> i64 {
+    let fewest = EXCHANGES as i64;
+    if earlier < fewest { earlier } else { fewest + earlier % fewest }
+}
+
+/// The last turns of `role` ([`carried`] many) before its turn on the event `cause`, oldest first, after the
 /// role's latest compaction boundary (the recap carries the turns at or before it).
-pub(crate) fn recent(tx: &Transaction<'_>, run: &str, role: &str, before: i64) -> Result<Conversation> {
-    after(tx, run, role, before, crate::compaction::covered_through(tx, run, role)?)
+pub(crate) fn recent(tx: &Transaction<'_>, run: &str, role: &str, cause: i64) -> Result<Conversation> {
+    after(tx, run, role, Earlier::Own(cause), crate::compaction::covered_through(tx, run, role)?, Window::Steady)
 }
 
 /// As [`recent`], but after the turn whose rowid is `covered`: a reader without the role's recap passes 0.
+/// A fork goes on from the exchanges it carries while it has too few of its own.
+fn after(
+    tx: &Transaction<'_>, run: &str, role: &str, which: Earlier, covered: i64, window: Window,
+) -> Result<Conversation> {
+    let (asked, event) = which.sql();
+    let earlier: i64 = tx.query_row(
+        &format!(
+            "SELECT count(*) FROM turns t WHERE t.run=?1 AND t.role=?2 AND {asked} AND t.rowid>?4
+             AND t.rowid NOT IN ({replaced})",
+            replaced = crate::input_queue::pause::replaced_turns_sql()
+        ),
+        params![run, role, event, covered],
+        |row| row.get(0),
+    )?;
+    let count = match window {
+        Window::Steady => carried(earlier),
+        Window::Newest => i64::from(EXCHANGES),
+    };
+    let mut exchanges = own(tx, run, role, which, covered, count)?;
+    let oldest_own = exchanges.first().map(|exchange| exchange.ran);
+    if role == crate::side_digest::CORE_ROLE && covered == 0 && exchanges.len() < EXCHANGES as usize {
+        let missing = match window {
+            Window::Steady => EXCHANGES as usize,
+            Window::Newest => EXCHANGES as usize - exchanges.len(),
+        };
+        exchanges.splice(0..0, forked::exchanges(tx, run, missing)?);
+    }
+    let anchor = match exchanges.first() {
+        Some(oldest) if !exchanges.iter().any(|exchange| matches!(exchange.prompt, Prompt::Owner(_))) => {
+            let asked = match oldest_own {
+                Some(oldest) => latest_owner_request(tx, run, role, oldest, covered)?,
+                None => None,
+            };
+            match asked {
+                None if role == crate::side_digest::CORE_ROLE && covered == 0 => {
+                    forked::latest_owner_request(tx, run, oldest.cause)?
+                }
+                asked => asked,
+            }
+        }
+        _ => None,
+    };
+    Ok(Conversation { anchor, exchanges })
+}
+
+/// The last `limit` exchanges of `role` in this run itself, oldest first; -1 is all of them.
 /// A request that waited out a provider pause is one exchange: its last turn.
-fn after(tx: &Transaction<'_>, run: &str, role: &str, before: i64, covered: i64) -> Result<Conversation> {
+fn own(
+    tx: &Transaction<'_>, run: &str, role: &str, which: Earlier, covered: i64, limit: i64,
+) -> Result<Vec<Exchange>> {
+    let (asked, event) = which.sql();
     let rows = tx
         .prepare(&format!(
-            "SELECT t.id,t.result,e.kind,e.payload,t.cause FROM turns t
+            "SELECT t.id,t.result,e.kind,e.payload,t.cause,t.rowid FROM turns t
              JOIN events e ON e.run=t.run AND e.seq=t.cause
-             WHERE t.run=?1 AND t.role=?2 AND t.cause<?3 AND t.rowid>?4 AND t.rowid NOT IN ({replaced})
-             ORDER BY t.cause DESC LIMIT ?5",
+             WHERE t.run=?1 AND t.role=?2 AND {asked} AND t.rowid>?4 AND t.rowid NOT IN ({replaced})
+             ORDER BY t.rowid DESC LIMIT ?5",
             replaced = crate::input_queue::pause::replaced_turns_sql()
         ))?
-        .query_map(params![run, role, before, covered, EXCHANGES], |row| {
+        .query_map(params![run, role, event, covered, limit], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let oldest = rows.last().map(|row| row.4);
     let mut exchanges = Vec::with_capacity(rows.len());
-    for (turn, result, kind, payload, cause) in rows.into_iter().rev() {
+    for (turn, result, kind, payload, cause, ran) in rows.into_iter().rev() {
         let prompt = match crate::input_queue::admitted_text(tx, run, &turn)? {
             Some(text) if crate::input_queue::owner_submitted(tx, run, cause)? => Prompt::Owner(text),
             Some(text) => Prompt::Wake(text),
@@ -166,15 +263,9 @@ fn after(tx: &Transaction<'_>, run: &str, role: &str, before: i64, covered: i64)
             },
         };
         let reply = reply(tx, run, &turn, result.as_deref())?;
-        exchanges.push(Exchange { turn, cause, prompt, reply });
+        exchanges.push(Exchange { turn, cause, ran, prompt, reply });
     }
-    let anchor = match oldest {
-        Some(oldest) if !exchanges.iter().any(|exchange| matches!(exchange.prompt, Prompt::Owner(_))) => {
-            latest_owner_request(tx, run, role, oldest, covered)?
-        }
-        _ => None,
-    };
-    Ok(Conversation { anchor, exchanges })
+    Ok(exchanges)
 }
 
 impl Conversation {
@@ -200,5 +291,16 @@ impl Conversation {
             }
         }
         Some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::carried;
+
+    #[test]
+    fn the_oldest_carried_exchange_changes_at_every_fourth_turn() {
+        let oldest = (0..13).map(|earlier| earlier - carried(earlier)).collect::<Vec<_>>();
+        assert_eq!(oldest, [0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 8]);
     }
 }

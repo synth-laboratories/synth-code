@@ -8,11 +8,11 @@ enum StateTone: Equatable, Sendable {
   @MainActor var color: NSColor {
     let (light, dark): (Int, Int)
     switch self {
-    case .accent: (light, dark) = (0x006958, 0x72d4b7)
+    case .accent: (light, dark) = (0x126452, 0x88d6bf)
     case .ok: (light, dark) = (0x146750, 0x7fd9b4)
-    case .warn: (light, dark) = (0x925611, 0xf0ba78)
-    case .err: (light, dark) = (0xac392f, 0xff958a)
-    case .muted: (light, dark) = (0x546560, 0x9fb2ac)
+    case .warn: (light, dark) = (0x98511e, 0xf8bd74)
+    case .err: (light, dark) = (0xad4036, 0xffa39a)
+    case .muted: (light, dark) = (0x626c69, 0xb2bec6)
     }
     let (day, night) = (Ink.color(light), Ink.color(dark))
     return NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? night : day }
@@ -20,7 +20,7 @@ enum StateTone: Equatable, Sendable {
 
   /// The ground of a button that is on.
   @MainActor static let chosenGround = NSColor(name: nil) {
-    Ink.color($0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 0x24463c : 0xdcebe7)
+    Ink.color($0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 0x273f3b : 0xe4f2eb)
   }
 }
 
@@ -240,6 +240,225 @@ final class StateBadge: NSView {
   }
 }
 
+/// Eight dots of which the bright one goes round. The window server moves it: no frame of it is drawn or laid out by
+/// the app. The place of the bright dot follows the clock, so a wheel that is made anew goes on where it was.
+@MainActor
+private final class DotWheel: NSView {
+  static let turn: CFTimeInterval = 1
+  private static let fades: [Float] = [1, 0.78, 0.58, 0.42, 0.3, 0.22, 0.18, 0.18]
+  private let dots = DotWheel.fades.map { _ in CALayer() }
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    let side: CGFloat = 2.4, radius = (min(frame.width, frame.height) - side) / 2
+    for (index, dot) in dots.enumerated() {
+      let angle = CGFloat(index) / CGFloat(dots.count) * 2 * .pi
+      dot.frame = NSRect(x: frame.width / 2 + sin(angle) * radius - side / 2, y: frame.height / 2 + cos(angle) * radius - side / 2,
+                         width: side, height: side)
+      dot.cornerRadius = side / 2
+      dot.opacity = Self.fades[(dots.count - index) % dots.count]
+      layer?.addSublayer(dot)
+    }
+    paint()
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { nil }
+
+  override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); paint() }
+  private func paint() {
+    effectiveAppearance.performAsCurrentDrawingAppearance { dots.forEach { $0.backgroundColor = StateTone.accent.color.cgColor } }
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    dots.forEach { $0.removeAllAnimations() }
+    guard window != nil else { return }
+    for (index, dot) in dots.enumerated() {
+      let fade = CAKeyframeAnimation(keyPath: "opacity")
+      fade.values = Self.fades + [Self.fades[0]]
+      fade.runs(for: Self.turn, ahead: Self.turn * (1 - Double(index) / Double(dots.count)))
+      dot.add(fade, forKey: "turn")
+    }
+  }
+}
+
+private extension CAAnimation {
+  /// Repeats, in step with every other animation of the same DURATION, at a rate that is calm and costs little.
+  func runs(for duration: CFTimeInterval, ahead: CFTimeInterval = 0) {
+    self.duration = duration
+    timeOffset = (CACurrentMediaTime() + ahead).truncatingRemainder(dividingBy: duration)
+    repeatCount = .infinity
+    preferredFrameRateRange = CAFrameRateRange(minimum: 8, maximum: 24, preferred: 15)
+  }
+}
+
+/// One step's observed stream. The count is events, never an estimate of the model's tokens.
+struct ProviderActivity: Equatable, Sendable {
+  enum Phase: String, Sendable {
+    case requested, connected, reasoning, writing, tool
+
+    var label: String {
+      switch self {
+      case .requested: return "Awaiting model"
+      case .connected: return "Connected"
+      case .reasoning: return "Reasoning"
+      case .writing: return "Writing"
+      case .tool: return "Preparing tool"
+      }
+    }
+  }
+
+  let phase: Phase
+  let date: Date
+  let events: Int
+
+  init?(_ raw: Any?, turn: String?, now: Date = Date()) {
+    guard let turn, !turn.isEmpty, let row = raw as? [String: Any], row["turn"] as? String == turn,
+          let name = row["phase"] as? String, let phase = Phase(rawValue: name),
+          let count = row["events"] as? Int, (phase == .requested ? count == 0 : count > 0),
+          let timestamp = row["updated_at"] as? Double, timestamp.isFinite,
+          timestamp > 0, timestamp <= now.timeIntervalSince1970 else { return nil }
+    self.phase = phase
+    date = Date(timeIntervalSince1970: timestamp)
+    events = count
+  }
+}
+
+/// The one sign that a thread works, or that it waits for the person: a mark, what happens, and the time of the turn.
+@MainActor
+final class TurnSign: NSView {
+  /// AWAY: the runtime cannot be asked, so nobody knows whether the turn still runs.
+  enum Motion { case turning, asking, away }
+  static let height: CGFloat = 18
+  private static let indent: CGFloat = 24, clockRoom: CGFloat = 100, sweep: CFTimeInterval = 2.4
+
+  let words: NSTextField
+  let clock: ElapsedLabel?
+  let motion: Motion
+  private(set) var signal: NSTextField?
+  private var observed: ProviderActivity?
+  /// The words once more, in the accent, seen only where the light passes.
+  private let lit: NSTextField?
+  override var isFlipped: Bool { true }
+
+  convenience init(_ text: String, motion: Motion = .turning, clock: ElapsedLabel? = nil, width: CGFloat) {
+    self.init(text, motion: motion, clock: clock, width: width, moves: Ink.motion)
+  }
+
+  init(_ text: String, motion: Motion, clock: ElapsedLabel?, width: CGFloat, moves: Bool) {
+    words = NSTextField(labelWithString: text)
+    (self.motion, self.clock) = (motion, clock)
+    lit = motion == .turning && moves ? NSTextField(labelWithString: text) : nil
+    lit?.identifier = NSUserInterfaceItemIdentifier("turn-light")
+    super.init(frame: NSRect(x: 0, y: 0, width: width, height: Self.height))
+    let mark: NSView
+    if motion == .turning { mark = BusyMark(motion: moves) } else {
+      let still = NSImageView(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
+      still.image = NSImage(systemSymbolName: (motion == .away ? AgentState.off("Offline") : .needsYou).symbol, accessibilityDescription: nil)
+      still.contentTintColor = WorkspaceType.muted
+      mark = still
+    }
+    mark.setFrameOrigin(NSPoint(x: motion == .turning ? 1 : 0, y: (Self.height - mark.frame.height) / 2))
+    addSubview(mark)
+    let room = max(0, width - Self.indent - (clock == nil ? 0 : Self.clockRoom))
+    for (label, color) in [(words, WorkspaceType.body), (lit, StateTone.accent.color)] {
+      guard let label else { continue }
+      label.font = WorkspaceType.reading(13)
+      label.textColor = color
+      label.lineBreakMode = .byTruncatingTail
+      label.frame = NSRect(x: Self.indent, y: 0, width: min(room, ceil(label.intrinsicContentSize.width) + 4), height: Self.height)
+      addSubview(label)
+    }
+    if let clock {
+      clock.stand(on: words.firstBaselineOffsetFromTop, x: words.frame.maxX, width: Self.clockRoom)
+      addSubview(clock)
+    }
+    toolTip = text
+    for view in subviews { view.setAccessibilityElement(false) }
+    setAccessibilityElement(true)
+    // VoiceOver should read one live summary. The moving highlight draws the
+    // same word a second time and AppKit can expose both labels as children.
+    setAccessibilityChildren([])
+    setAccessibilityRole(motion == .turning ? .busyIndicator : .staticText)
+    setAccessibilityLabel(text)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { nil }
+
+  /// The clock stays anchored. Refresh just the trailing words, including while the stream is quiet.
+  func showActivity(_ incoming: ProviderActivity?) {
+    let activity = incoming?.phase == .requested && words.stringValue != "Working" ? nil : incoming
+    guard motion == .turning, observed != activity else { return }
+    observed = activity
+    guard activity != nil else {
+      clock?.onTick = nil
+      signal?.removeFromSuperview()
+      signal = nil
+      toolTip = words.stringValue
+      setAccessibilityLabel(words.stringValue)
+      return
+    }
+    if signal == nil {
+      let label = NSTextField(labelWithString: "")
+      label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+      label.lineBreakMode = .byTruncatingTail
+      label.setAccessibilityElement(false)
+      label.identifier = NSUserInterfaceItemIdentifier("turn.stream")
+      addSubview(label)
+      signal = label
+      clock?.onTick = { [weak self] in self?.showRecency() }
+    }
+    showRecency()
+  }
+
+  func showRecency(now: Date = Date()) {
+    guard let signal, let observed else { return }
+    let age = max(0, Int(now.timeIntervalSince(observed.date)))
+    let pending = observed.phase == .requested
+    let fresh = !pending && age < 3
+    let phase = observed.phase.label
+    let count = observed.events.formatted() + (observed.events == 1 ? " event" : " events")
+    let since = fresh ? "just now" : ElapsedLabel.words(age) + " ago"
+    let time = clock.flatMap { $0.isHidden ? nil : $0 }
+    let left = time.map { $0.frame.minX + min($0.frame.width, ceil($0.intrinsicContentSize.width)) } ?? words.frame.maxX
+    let room = max(0, bounds.width - left - 11)
+    let short = pending ? "Waiting" : (fresh ? phase : since)
+    let long = fresh ? "↓ \(phase) · \(count)" : "\(phase) · \(since)"
+    signal.stringValue = pending ? phase : long
+    if signal.intrinsicContentSize.width > room { signal.stringValue = short }
+    signal.textColor = fresh ? StateTone.accent.color : WorkspaceType.muted
+    signal.stand(on: words.firstBaselineOffsetFromTop, x: left + 11, width: room)
+    // A short request needs no extra flash. Loading, approvals and running tools have their own states.
+    signal.isHidden = room < 44 || (pending && age < 3)
+    let detail = pending ? "Awaiting model · \(ElapsedLabel.words(age)) this step"
+                         : "\(phase) · \(count) this step · last update \(since)"
+    toolTip = detail
+    setAccessibilityLabel(words.stringValue + " " + (time?.stringValue ?? "") + " · " + detail)
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    guard let lit else { return }
+    lit.wantsLayer = true
+    lit.layer?.mask = nil
+    // Without a window nothing sweeps, and then the lit words must not cover the others.
+    lit.isHidden = window == nil
+    guard window != nil else { return }
+    let band = max(40, lit.bounds.width / 2), light = CAGradientLayer()
+    light.colors = [0, 1, 0].map { NSColor.black.withAlphaComponent($0).cgColor }
+    (light.startPoint, light.endPoint) = (CGPoint(x: 0, y: 0.5), CGPoint(x: 1, y: 0.5))
+    light.frame = NSRect(x: -band, y: 0, width: band, height: lit.bounds.height)
+    let pass = CABasicAnimation(keyPath: "position.x")
+    (pass.fromValue, pass.toValue) = (-band / 2, lit.bounds.width + band / 2)
+    pass.runs(for: Self.sweep)
+    light.add(pass, forKey: "sweep")
+    lit.layer?.mask = light
+  }
+}
+
 /// Work goes on. It turns, or stands still for a person who asked the system for less motion.
 @MainActor
 final class BusyMark: NSView {
@@ -255,11 +474,7 @@ final class BusyMark: NSView {
     setAccessibilityRole(.busyIndicator)
     setAccessibilityLabel("Working")
     if motion {
-      let wheel = NSProgressIndicator(frame: bounds)
-      wheel.style = .spinning
-      wheel.controlSize = .small
-      wheel.startAnimation(nil)
-      addSubview(wheel)
+      addSubview(DotWheel(frame: bounds))
     } else {
       let still = NSImageView(frame: bounds)
       still.image = NSImage(systemSymbolName: AgentState.working("").symbol, accessibilityDescription: nil)?
@@ -277,6 +492,7 @@ final class BusyMark: NSView {
 @MainActor
 final class ElapsedLabel: NSTextField {
   private var ticks: Timer?
+  var onTick: (() -> Void)?
   var start: Date? { didSet { if start != oldValue { follow() } } }
 
   convenience init(since start: Date?) {
@@ -311,6 +527,7 @@ final class ElapsedLabel: NSTextField {
   private func show() {
     isHidden = start == nil
     stringValue = start.map { "· " + Self.words(max(0, Int(Date().timeIntervalSince($0)))) } ?? ""
+    onTick?()
   }
 }
 

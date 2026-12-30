@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Callable, Collection
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TypeVar
 
@@ -82,6 +83,7 @@ class PermissionEnforcer:
         self._grants: dict[str, RuntimeGrant] = {}
         self._revoked_grants: dict[str, str] = {}
         self._handles: dict[str, CapabilityHandle] = {}
+        self._issued_against: dict[str, RuntimeGrant] = {}
         self._revoked_handles: dict[str, str] = {}
         self._policies: list[PolicyExtension] = []
         self._active_revisions: dict[str, str] = {}
@@ -121,6 +123,11 @@ class PermissionEnforcer:
                 f"consent digest mismatch for grant {grant.grant_id!r}; fresh preview required"
             )
 
+        if grant.grant_id in self._revoked_grants:
+            raise PermissionContractError("revoked grant identifiers cannot be reused")
+        existing = self._grants.get(grant.grant_id)
+        if existing is not None and existing.binding.key_without_revision() != grant.binding.key_without_revision():
+            raise PermissionContractError("grant identifier belongs to a different binding")
         prior = self._find_prior_grant(grant.binding)
         if prior is not None:
             widening: list[str] = []
@@ -132,9 +139,19 @@ class PermissionEnforcer:
             if widening and not (re_reviewed and preview.requires_re_review):
                 raise WideningReviewRequiredError(tuple(widening))
 
+        if prior is not None and prior is not grant:
+            if prior.grant_id != grant.grant_id:
+                self.revoke_grant(prior.grant_id, reason="superseded")
+            else:
+                for handle in self._handles.values():
+                    if handle.grant_id == prior.grant_id:
+                        self.revoke_handle(handle.handle_id, reason="superseded")
         self._grants[grant.grant_id] = grant
         self._ledgers.setdefault(grant.grant_id, _BudgetLedger())
-        self._active_revisions.setdefault(grant.binding.package_id, grant.binding.package_revision)
+        if prior is not None and prior.binding.package_revision != grant.binding.package_revision:
+            self.set_active_package_revision(grant.binding.package_id, grant.binding.package_revision)
+        else:
+            self._active_revisions.setdefault(grant.binding.package_id, grant.binding.package_revision)
         return grant
 
     def issue_handle(self, grant_id: str, *, handle_id: str | None = None) -> CapabilityHandle:
@@ -144,7 +161,17 @@ class PermissionEnforcer:
         resolved_id = handle_id or f"hdl-{uuid.uuid4().hex[:12]}"
         handle = CapabilityHandle(handle_id=resolved_id, grant_id=grant_id, binding=grant.binding)
         self._handles[resolved_id] = handle
+        self._issued_against[resolved_id] = grant
         return handle
+
+    def is_current_handle(self, handle: CapabilityHandle) -> bool:
+        """Check identity only. Every operation must still pass dispatch authorization."""
+        return (
+            self._handles.get(handle.handle_id) is handle
+            and self._issued_against.get(handle.handle_id) is self._grants.get(handle.grant_id)
+            and handle.handle_id not in self._revoked_handles
+            and handle.grant_id not in self._revoked_grants
+        )
 
     def revoke_grant(self, grant_id: str, *, reason: str = "owner_revoked") -> None:
         self._revoked_grants[grant_id] = reason
@@ -177,6 +204,65 @@ class PermissionEnforcer:
         secret_values_to_redact: Collection[str] = (),
     ) -> tuple[DecisionReceipt, RuntimeGrant | None, PermissionScope | None]:
         """Re-check every runtime permission constraint for one dispatch."""
+        return self._evaluate(request, now_s, secret_values_to_redact, delivery=False)
+
+    def dispatch_read(
+        self, request: DispatchRequest, read: Callable[[], T], *, handle: CapabilityHandle,
+        clock: Callable[[], float] | None = None,
+    ) -> Callable[[], T | None]:
+        """Deliver this read only while the same approved handle remains valid (SUB-1647)."""
+        if not request.handle_id or not request.approval_digest or request.grant_id is not None:
+            raise PermissionContractError("A retained read requires a handle and reviewed scope")
+        if (
+            request.write_paths
+            or request.network_hosts
+            or request.secret_refs
+            or request.message_recipient
+            or request.requested_compute
+            or request.estimated_spend_usd_micros
+            or request.estimated_tokens
+        ):
+            raise PermissionContractError("Only local, read-only projections can be retained")
+        now = clock or time.time
+        captured_at = now()
+
+        def denied(receipt: DecisionReceipt) -> None:
+            if receipt.allowed:
+                receipt = replace(
+                    receipt, allowed=False, code=DecisionCode.DENIED_HANDLE_REVOKED,
+                    detail="retained read handle changed", external_effect_executed=False, charged_usd_micros=0,
+                )
+            self.record_receipt(receipt)
+
+        if handle.handle_id != request.handle_id or not self.is_current_handle(handle):
+            denied(self._evaluate(request, captured_at, (), delivery=True)[0])
+            return lambda: None
+        result = self.dispatch(request, read, now_s=captured_at)
+        if not result.receipt.allowed:
+            return lambda: None
+        snapshot = deepcopy(result.value)
+        latest = captured_at
+
+        def deliver() -> T | None:
+            nonlocal latest
+            # An expired grant cannot become current after a clock adjustment.
+            latest = max(latest, now())
+            decision, _, _ = self._evaluate(request, latest, (), delivery=True)
+            if not decision.allowed or not self.is_current_handle(handle):
+                denied(decision)
+                return None
+            return deepcopy(snapshot)
+
+        return deliver
+
+    def _evaluate(
+        self,
+        request: DispatchRequest,
+        now_s: float | None,
+        secret_values_to_redact: Collection[str],
+        *,
+        delivery: bool,
+    ) -> tuple[DecisionReceipt, RuntimeGrant | None, PermissionScope | None]:
         ts = time.time() if now_s is None else now_s
 
         def deny(code: DecisionCode, detail: str) -> tuple[DecisionReceipt, None, None]:
@@ -229,7 +315,7 @@ class PermissionEnforcer:
         except PolicyWideningRefused as exc:
             return deny(DecisionCode.DENIED_POLICY_WIDENING, str(exc))
 
-        resource_denial = self._check_resources(grant, effective, request, deny)
+        resource_denial = self._check_resources(grant, effective, request, deny, delivery=delivery)
         if resource_denial is not None:
             return resource_denial
 
@@ -380,6 +466,8 @@ class PermissionEnforcer:
         effective: PermissionScope,
         request: DispatchRequest,
         deny: Callable[[DecisionCode, str], tuple[DecisionReceipt, None, None]],
+        *,
+        delivery: bool,
     ) -> tuple[DecisionReceipt, None, None] | None:
         b = grant.binding
         for path_str in request.read_paths:
@@ -442,6 +530,9 @@ class PermissionEnforcer:
                     DecisionCode.DENIED_COMPUTE_FORBIDDEN,
                     f"requested compute exceeds grant: {', '.join(comp_widening)}",
                 )
+        # Dispatch already reserved this call. Releasing its response incurs no new spend.
+        if delivery:
+            return None
         ledger = self._ledgers.setdefault(grant.grant_id, _BudgetLedger())
         if ledger.spent_usd_micros + request.estimated_spend_usd_micros > effective.budget.max_spend_usd_micros:
             return deny(

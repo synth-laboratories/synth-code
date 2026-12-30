@@ -6,7 +6,7 @@ struct NotebookQuote: Equatable {
   let pageID: String?
   let place: String
   let text: String
-  /// The blocks that the text is from: the first of each branch.
+  /// The blocks that the text is from: in page order.
   let blockIDs: [String]
 }
 
@@ -24,51 +24,50 @@ extension NotebookWorkspace {
     (host ?? self).onAddToChat != nil && titling == nil && matches == nil && response?.blocks.contains { !$0.text.isEmpty } == true
   }
 
-  /// Chosen words, else the chosen lines with what is below them, else the open line, else the page.
-  var quote: NotebookQuote? {
-    guard let response, matches == nil, titling == nil else { return nil }
-    if !isMultiSelect, let words = ownSelection?.selectedText, let id = state.blockID,
-      !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    {
-      return NotebookQuote(pageID: state.pageID, place: place(of: id) ?? "", text: words, blockIDs: [id])
-    }
-    let open = response.blocks.first { $0.id == state.blockID && !$0.text.isEmpty }
-    let chosen = isMultiSelect ? topLevelSelectedBlocks().map(\.id) : open.map { [$0.id] } ?? []
-    return quote(of: chosen.isEmpty ? response.blocks.filter { $0.parentID == nil }.map(\.id) : chosen)
-  }
-
+  /// A selection never implies permission to include an unselected child or the rest of the page.
   func quote(of blockIDs: [String]) -> NotebookQuote? {
-    let blocks = (response?.blocks ?? []).filter { blockIDs.contains($0.id) }
-    guard let first = blocks.first else { return nil }
-    // One line by itself needs no list mark.
-    let text = blocks.count == 1 && !branchIDs.contains(first.id) ? first.text : markdown(of: Set(blockIDs))
-    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-    return NotebookQuote(pageID: state.pageID, place: place(of: blocks.map(\.id)), text: text, blockIDs: blocks.map(\.id))
-  }
-
-  private func place(of blockIDs: [String]) -> String {
-    let page = response?.pageTitle.map { NotebookDay.shown($0, .long) } ?? ""
-    var taken = Set(blockIDs)
-    // A parent stands above its lines, so one pass finds all that is below the chosen ones.
-    let lines = (response?.blocks ?? []).enumerated().compactMap { offset, block -> Int? in
-      guard taken.contains(block.id) || block.parentID.map(taken.contains) == true else { return nil }
-      taken.insert(block.id)
-      return offset + 1
+    let requested = Set(blockIDs)
+    guard !requested.isEmpty, let response else { return nil }
+    let rows = response.blocks.enumerated().filter { requested.contains($0.element.id) }
+    guard rows.count == requested.count, let first = rows.first else { return nil }
+    let blocks = rows.map(\.element)
+    let text = blocks.count == 1 ? first.element.text : markdownList(blocks).text
+    guard blocks.contains(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
+    let page = response.pageTitle.map { NotebookDay.shown($0, .long) } ?? ""
+    let numbers = IndexSet(rows.map { $0.offset + 1 })
+    let ranges = numbers.rangeView.map { range in
+      range.count == 1 ? String(range.lowerBound) : "\(range.lowerBound)–\(range.upperBound - 1)"
     }
-    guard let first = lines.first, let last = lines.last else { return page }
-    return page + (first == last ? ", line \(first)" : ", lines \(first)–\(last)")
+    let place = page + (blocks.count == 1 ? ", line " : ", lines ") + ranges.joined(separator: ", ")
+    return NotebookQuote(pageID: state.pageID, place: place, text: text, blockIDs: blocks.map(\.id))
   }
 
-  /// Puts QUOTE, or what is chosen now, into the message box. The text is saved first, so that its block can be found.
   @objc func addToChat() {
+    guard response != nil, matches == nil, titling == nil else { return }
     takeInHand()
-    afterSave { [weak self] in self?.quote.map { self?.send($0) } }
+    // Saving can reset the editor selection. Keep the chosen words across that round trip.
+    let chosen = isMultiSelect ? Array(selectedBlockIDs) : []
+    let words = chosen.isEmpty ? ownSelection?.selectedText : nil
+    let page = state.pageID
+    let block = state.blockID
+    afterSave { [weak self] in
+      guard let self, self.state.pageID == page, block == nil || self.state.blockID == block else { return }
+      if let words, !words.isEmpty, let id = self.state.blockID {
+        guard !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        self.send(NotebookQuote(pageID: page, place: self.place(of: id) ?? "", text: words, blockIDs: [id]))
+      } else if let quote = self.quote(of: chosen.isEmpty ? [self.state.blockID].compactMap { $0 } : chosen) {
+        self.send(quote)
+      } else {
+        self.showNotice("No text selected")
+      }
+    }
   }
 
   /// A drop of blocks on the message box. True when one of the open pages has them.
   func dropOnChat(_ pasteboard: NSPasteboard) -> Bool {
-    for page in family {
-      let ids = page.draggedBlocks(pasteboard)
+    guard let id = pasteboard.string(forType: Self.blockDragType) else { return false }
+    for page in family where page.visibleBlocks.contains(where: { $0.id == id }) {
+      let ids = page.isMultiSelect && page.selectedBlockIDs.contains(id) ? Array(page.selectedBlockIDs) : [id]
       guard let quote = page.quote(of: ids) else { continue }
       page.send(quote)
       return true
@@ -90,13 +89,13 @@ extension NotebookWorkspace {
 
   /// A right click on a line outside the choice chooses that line, as in the Finder.
   func lineMenu(row: Int) -> NSMenu? {
-    guard matches == nil, !busy, visibleBlocks.indices.contains(row), (host ?? self).onAddToChat != nil else { return nil }
+    guard matches == nil, !busy, visibleBlocks.indices.contains(row) else { return nil }
     let block = visibleBlocks[row]
     if !(isMultiSelect && selectedBlockIDs.contains(block.id)), state.blockID != block.id {
       switchToBlock(block, focus: true, caret: .start)
     }
     let menu = chatMenu()
-    menu.addItem(.separator())
+    if menu.numberOfItems > 0 { menu.addItem(.separator()) }
     add(moreEntries()[0], to: menu)
     return menu
   }

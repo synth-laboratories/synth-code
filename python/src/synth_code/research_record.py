@@ -418,6 +418,50 @@ class RecordSummary(_DictMixin):
 class _LoadedState:
     entries: tuple[ResearchEntry, ...]; by_id: dict[str, ResearchEntry]; by_digest: dict[str, ResearchEntry]
     by_idem: dict[str, tuple[str, str]]; withdrawn_by: dict[str, ResearchEntry]; superseded_by: dict[str, list[str]]; log_bytes: int; log_sha256: str
+    log_hasher: Any
+
+
+_FileSig = tuple[int, int, int, int, int] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _StateCache:
+    log_sig: _FileSig
+    index_sig: _FileSig
+    state: _LoadedState
+
+
+def _stat_sig_private(dir_fd: int, filename: str) -> _FileSig:
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ResearchRecordError(RecordErrorCode.IO_ERROR, f"lstat:{filename}:{exc.errno}") from exc
+    _check_stat_private(st, filename, expect_dir=False)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _advance_state(state: _LoadedState, entry: ResearchEntry, line: bytes) -> _LoadedState:
+    next_hasher = state.log_hasher.copy()
+    next_hasher.update(line)
+    by_id = dict(state.by_id)
+    by_id[entry.entry_id] = entry
+    by_digest = dict(state.by_digest)
+    by_digest[entry.entry_digest_sha256] = entry
+    by_idem = dict(state.by_idem)
+    if entry.idempotency_key is not None:
+        by_idem[entry.idempotency_key] = (entry.entry_id, _idem_digest(entry.to_dict()))
+    withdrawn_by = dict(state.withdrawn_by)
+    if entry.kind is EntryKind.WITHDRAWAL and entry.target_entry_id is not None:
+        withdrawn_by[entry.target_entry_id] = entry
+    superseded_by = {k: list(v) for k, v in state.superseded_by.items()}
+    if entry.supersedes_entry_id is not None:
+        superseded_by.setdefault(entry.supersedes_entry_id, []).append(entry.entry_id)
+    return _LoadedState(
+        (*state.entries, entry), by_id, by_digest, by_idem, withdrawn_by, superseded_by,
+        state.log_bytes + len(line), next_hasher.hexdigest(), next_hasher,
+    )
 
 def _idem_digest(body: Mapping[str, Any]) -> str: return hashlib.sha256(canonical_json_bytes({k: v for k, v in body.items() if k not in _IDEM_EXCLUDED})).hexdigest()
 def _tokenize(text: str) -> frozenset[str]: return frozenset(t for t in _TOKEN_RE.findall(text.lower()) if len(t) >= _b["min_term_len"])
@@ -595,12 +639,31 @@ def _state_from_entries(entries: Sequence[ResearchEntry], raw: bytes) -> _Loaded
         if e.supersedes_entry_id is not None:
             superseded_by.setdefault(e.supersedes_entry_id, []).append(e.entry_id)
         by_id[e.entry_id] = by_digest[e.entry_digest_sha256] = e
-    return _LoadedState(tuple(entries), by_id, by_digest, by_idem, withdrawn_by, superseded_by, len(raw), hashlib.sha256(raw).hexdigest())
-def _load_state(dir_fd: int, *, verify_index: bool) -> tuple[_LoadedState, bool]:
+    hasher = hashlib.sha256(raw)
+    return _LoadedState(tuple(entries), by_id, by_digest, by_idem, withdrawn_by, superseded_by, len(raw), hasher.hexdigest(), hasher)
+def _truncate_log_nofollow(dir_fd: int, size: int) -> None:
+    fd = _open_private_fd(_LOG_FILE, _LOG_FILE, os.O_WRONLY, expect_dir=False, dir_fd=dir_fd)
+    assert fd is not None
+    try:
+        os.ftruncate(fd, size)
+        os.fsync(fd)
+        os.fsync(dir_fd)
+    except OSError as exc:
+        raise ResearchRecordError(RecordErrorCode.IO_ERROR, f"truncate:{_LOG_FILE}:{exc.errno}") from exc
+    finally:
+        os.close(fd)
+
+
+def _load_state(dir_fd: int, *, verify_index: bool) -> tuple[_LoadedState, bool, int | None]:
     raw = _read_file_nofollow(dir_fd, _LOG_FILE, max_bytes=_b["max_log_bytes"]) or b""
     entries, by_id, by_digest, by_idem, withdrawn_by, superseded_by, line_ends = [], {}, {}, {}, {}, {}, []
+    truncate_to: int | None = None
+    if raw and not raw.endswith(b"\n"):
+        # Recover cleanly from a mid-append SIGKILL torn tail by discarding only the incomplete trailing line.
+        last_nl = raw.rfind(b"\n")
+        raw = b"" if last_nl < 0 else raw[: last_nl + 1]
+        truncate_to = len(raw)
     if raw:
-        _req(raw.endswith(b"\n"), RecordErrorCode.CORRUPT_LOG, "unterminated_jsonl_line")
         chunks, offset = raw[:-1].split(b"\n"), 0
         _req(len(chunks) <= _b["max_entries"], RecordErrorCode.LIMIT_EXCEEDED, "entry_cap_exceeded")
         for idx, chunk in enumerate(chunks, start=1):
@@ -625,7 +688,8 @@ def _load_state(dir_fd: int, *, verify_index: bool) -> tuple[_LoadedState, bool]
                 _req(e.supersedes_entry_id in by_id, RecordErrorCode.CORRUPT_LOG, f"dangling_supersedes:{e.entry_id}")
                 superseded_by.setdefault(e.supersedes_entry_id, []).append(e.entry_id)
             entries.append(e); by_id[e.entry_id] = by_digest[e.entry_digest_sha256] = e
-    state = _LoadedState(tuple(entries), by_id, by_digest, by_idem, withdrawn_by, superseded_by, len(raw), hashlib.sha256(raw).hexdigest())
+    hasher = hashlib.sha256(raw)
+    state = _LoadedState(tuple(entries), by_id, by_digest, by_idem, withdrawn_by, superseded_by, len(raw), hasher.hexdigest(), hasher)
     needs_rebuild = False
     if verify_index and (raw_idx := _read_file_nofollow(dir_fd, _INDEX_FILE, max_bytes=_b["max_index_bytes"])) is not None:
         try:
@@ -640,9 +704,11 @@ def _load_state(dir_fd: int, *, verify_index: bool) -> tuple[_LoadedState, bool]
                 prefix_ok = idx_obj == _build_index(_state_from_entries(entries[:prefix_n], prefix_raw))
             _req(prefix_ok, RecordErrorCode.CORRUPT_INDEX, "index_diverged_from_log")
             needs_rebuild = True
-    return state, needs_rebuild
+    return state, needs_rebuild, truncate_to
 def _load_and_repair(dir_fd: int) -> _LoadedState:
-    state, needs_rebuild = _load_state(dir_fd, verify_index=True)
+    state, needs_rebuild, truncate_to = _load_state(dir_fd, verify_index=True)
+    if truncate_to is not None:
+        _truncate_log_nofollow(dir_fd, truncate_to)
     if needs_rebuild:
         atomic_write_dir_fd(dir_fd, _INDEX_FILE, canonical_json_bytes(_build_index(state)))
     return state
@@ -714,22 +780,47 @@ class ResearchRecordStore:
     def __init__(self, root_dir: Path, *, artifact_root: Path | None = None) -> None:
         self.root_dir = Path(root_dir)
         self.artifact_root = None if artifact_root is None else Path(artifact_root)
+        self._state_cache: _StateCache | None = None
     @staticmethod
     def _empty_state() -> _LoadedState:
-        return _LoadedState((), {}, {}, {}, {}, {}, 0, hashlib.sha256(b"").hexdigest())
+        hasher = hashlib.sha256()
+        return _LoadedState((), {}, {}, {}, {}, {}, 0, hasher.hexdigest(), hasher)
+    def _cached_if_fresh(self, dir_fd: int) -> tuple[_LoadedState | None, _FileSig, _FileSig]:
+        log_sig = _stat_sig_private(dir_fd, _LOG_FILE)
+        idx_sig = _stat_sig_private(dir_fd, _INDEX_FILE)
+        cache = self._state_cache
+        if cache is not None and cache.log_sig == log_sig and cache.index_sig == idx_sig:
+            return cache.state, log_sig, idx_sig
+        return None, log_sig, idx_sig
+    def _store_cache(self, dir_fd: int, state: _LoadedState) -> None:
+        self._state_cache = _StateCache(_stat_sig_private(dir_fd, _LOG_FILE), _stat_sig_private(dir_fd, _INDEX_FILE), state)
+    def _load_for_write(self, dir_fd: int) -> _LoadedState:
+        cached, log_sig, idx_sig = self._cached_if_fresh(dir_fd)
+        if cached is not None and (log_sig is None or idx_sig is not None):
+            return cached
+        state = _load_and_repair(dir_fd)
+        self._store_cache(dir_fd, state)
+        return state
     def _read_state(self) -> _LoadedState:
         try:
             with _locked_dir(self.root_dir, exclusive=False, create=False) as dir_fd:
-                state, needs_rebuild = _load_state(dir_fd, verify_index=True)
-                if not needs_rebuild:
+                cached, log_sig, idx_sig = self._cached_if_fresh(dir_fd)
+                if cached is not None and (log_sig is None or idx_sig is not None):
+                    return cached
+                state, needs_rebuild, truncate_to = _load_state(dir_fd, verify_index=True)
+                if not needs_rebuild and truncate_to is None:
+                    self._state_cache = _StateCache(log_sig, idx_sig, state)
                     return state
         except ResearchRecordError as exc:
             if exc.code is RecordErrorCode.ENTRY_NOT_FOUND and exc.detail.startswith("missing:dir:"):
+                self._state_cache = None
                 return self._empty_state()
             raise
         try:
             with _locked_dir(self.root_dir, exclusive=True, create=False, create_lock=True) as dir_fd:
-                return _load_and_repair(dir_fd)
+                state = _load_and_repair(dir_fd)
+                self._store_cache(dir_fd, state)
+                return state
         except ResearchRecordError as exc:
             # The index only repeats the log. Whoever may not write it still read the whole record.
             if isinstance(exc.__cause__, OSError) and exc.__cause__.errno in (errno.EPERM, errno.EACCES, errno.EROFS):
@@ -758,8 +849,9 @@ class ResearchRecordStore:
             assert entry.walkthrough_digest_sha256 is not None
             _write_walkthrough_blob(dir_fd, entry.walkthrough_digest_sha256, walkthrough_blob)
         _append_line_nofollow(dir_fd, _LOG_FILE, line)
-        next_state, _ = _load_state(dir_fd, verify_index=False)
+        next_state = _advance_state(state, entry, line)
         atomic_write_dir_fd(dir_fd, _INDEX_FILE, canonical_json_bytes(_build_index(next_state)))
+        self._store_cache(dir_fd, next_state)
         return AppendReceipt(entry, False, redacted)
     def append_entry(self, *, project_id: str, session_id: str, kind: EntryKind, title: str, claim: str, citations: Sequence[RecordCitation], author_role: str = "advisor", tags: Sequence[str] = (), entities: Sequence[str] = (), build: BuildProvenance | None = None, evidence_status: EvidenceStatus | None = None, supersedes_entry_id: str | None = None, idempotency_key: str | None = None, walkthrough_digest_sha256: str | None = None, walkthrough_document_ref: str | None = None, walkthrough_blob: bytes | None = None, walkthrough_run_id: str | None = None, now: datetime | None = None) -> AppendReceipt:
         _req(isinstance(kind, EntryKind) and kind is not EntryKind.WITHDRAWAL, RecordErrorCode.SCHEMA_INVALID, f"invalid_append_kind:{kind!r}")
@@ -779,7 +871,7 @@ class ResearchRecordStore:
         redacted, sup_id = tuple(dict.fromkeys(bucket)), (None if supersedes_entry_id is None else req_slug(supersedes_entry_id, "supersedes_entry_id"))
         body = _make_body(now=now, project_id=project_id, session_id=session_id, kind=kind, author_role=author_role, title=c_title, claim=c_claim, tags=c_tags, entities=c_ents, build=build, citations=cites, evidence_status=evidence_status, supersedes_entry_id=sup_id, idempotency_key=_check_idem(idempotency_key), redacted=redacted, walkthrough_digest_sha256=wt_digest, walkthrough_document_ref=wt_ref)
         with _locked_dir(self.root_dir, exclusive=True, create=True) as dir_fd:
-            state = _load_and_repair(dir_fd)
+            state = self._load_for_write(dir_fd)
             if (replay := self._check_replay(state, body)) is not None:
                 return replay
             if sup_id is not None:
@@ -804,7 +896,7 @@ class ResearchRecordStore:
         c_reason = req_str(redact_text(req_str(reason, "reason", max_len=_b["reason_max"]), bucket), "reason", max_len=_b["reason_max"])
         cites, redacted = [c.redacted(bucket).to_dict() for c in citations], tuple(dict.fromkeys(bucket))
         with _locked_dir(self.root_dir, exclusive=True, create=True) as dir_fd:
-            state = _load_and_repair(dir_fd)
+            state = self._load_for_write(dir_fd)
             target = state.by_id.get(target_id)
             _req(target is not None, RecordErrorCode.ENTRY_NOT_FOUND, target_id)
             assert target is not None
@@ -853,17 +945,104 @@ class ResearchRecordStore:
         assert raw is not None
         tomb = state.withdrawn_by.get(entry.entry_id)
         return entry, _entry_lifecycle(state, entry.entry_id), tuple(state.superseded_by.get(entry.entry_id, ())), None if tomb is None else tomb.entry_id, None if tomb is None else tomb.withdrawal_reason, raw, len(state.entries), state.log_sha256
+    def _point_read(self, *, entry_id: str | None = None, digest_sha256: str | None = None) -> tuple[bool, ResearchEntry | None]:
+        """Fast single-line lookup using a fresh verified `index.json`; returns `(handled, entry)`."""
+        try:
+            with _locked_dir(self.root_dir, exclusive=False, create=False) as dir_fd:
+                cached, log_sig, idx_sig = self._cached_if_fresh(dir_fd)
+                if cached is not None and (log_sig is None or idx_sig is not None):
+                    found = cached.by_id.get(entry_id) if entry_id is not None else cached.by_digest.get(digest_sha256 or "")
+                    return True, found
+                if log_sig is None and idx_sig is None:
+                    return True, None
+                if log_sig is None or idx_sig is None:
+                    return False, None
+                raw_log = _read_file_nofollow(dir_fd, _LOG_FILE, max_bytes=_b["max_log_bytes"])
+                raw_idx = _read_file_nofollow(dir_fd, _INDEX_FILE, max_bytes=_b["max_index_bytes"])
+                if not raw_log or not raw_log.endswith(b"\n") or raw_idx is None:
+                    return False, None
+                try:
+                    idx_obj = check_keys(loads_strict_json(raw_idx.decode(), error_code=RecordErrorCode.CORRUPT_INDEX), _INDEX_KEYS, "index")
+                except (UnicodeDecodeError, ResearchRecordError) as exc:
+                    raise ResearchRecordError(RecordErrorCode.CORRUPT_INDEX, str(exc)) from exc
+                if (
+                    idx_obj.get("schema") != RESEARCH_INDEX_SCHEMA
+                    or not isinstance(idx_obj.get("log_sha256"), str)
+                    or not hmac.compare_digest(idx_obj["log_sha256"], hashlib.sha256(raw_log).hexdigest())
+                ):
+                    return False, None
+                chunks = raw_log[:-1].split(b"\n")
+                by_id, by_digest = idx_obj.get("by_id"), idx_obj.get("by_digest")
+                if (
+                    type(idx_obj.get("entry_count")) is not int
+                    or idx_obj["entry_count"] != len(chunks)
+                    or not isinstance(by_id, Mapping)
+                    or not isinstance(by_digest, Mapping)
+                    or len(by_id) != len(chunks)
+                    or len(by_digest) != len(chunks)
+                ):
+                    return False, None
+                eid = entry_id
+                if eid is None:
+                    resolved = by_digest.get(digest_sha256 or "")
+                    if resolved is None:
+                        return True, None
+                    if not isinstance(resolved, str):
+                        return False, None
+                    eid = resolved
+                meta = by_id.get(eid)
+                if meta is None:
+                    return True, None
+                if (
+                    not isinstance(meta, Mapping)
+                    or type(meta.get("seq")) is not int
+                    or not (1 <= meta["seq"] <= len(chunks))
+                    or not isinstance(meta.get("digest_sha256"), str)
+                ):
+                    return False, None
+                seq = meta["seq"]
+                chunk = chunks[seq - 1]
+                if b"\r" in chunk:
+                    return False, None
+                try:
+                    line = chunk.decode()
+                except UnicodeDecodeError:
+                    return False, None
+                if not line.strip():
+                    return False, None
+                entry = ResearchEntry.from_stored(loads_strict_json(line, error_code=RecordErrorCode.CORRUPT_LOG), expected_seq=seq)
+                expected_meta = {
+                    "seq": entry.seq, "digest_sha256": entry.entry_digest_sha256, "kind": entry.kind.value,
+                    "project_id": entry.project_id, "session_id": entry.session_id, "created_at_utc": entry.created_at_utc,
+                }
+                if entry.entry_id != eid or meta != expected_meta:
+                    return False, None
+                if digest_sha256 is not None and not hmac.compare_digest(entry.entry_digest_sha256, digest_sha256):
+                    return False, None
+                return True, entry
+        except ResearchRecordError as exc:
+            if exc.code is RecordErrorCode.ENTRY_NOT_FOUND and exc.detail.startswith("missing:dir:"):
+                self._state_cache = None
+                return True, None
+            raise
     def get_entry(self, entry_id: str) -> ResearchEntry | None:
-        return self._read_state().by_id.get(req_slug(entry_id, "entry_id"))
+        eid = req_slug(entry_id, "entry_id")
+        handled, entry = self._point_read(entry_id=eid)
+        return entry if handled else self._read_state().by_id.get(eid)
     def get_by_digest(self, digest_sha256: str) -> ResearchEntry | None:
-        return self._read_state().by_digest.get(req_sha256(digest_sha256, "digest_sha256"))
+        dig = req_sha256(digest_sha256, "digest_sha256")
+        handled, entry = self._point_read(digest_sha256=dig)
+        return entry if handled else self._read_state().by_digest.get(dig)
     def list_entries(self, *, project_id: str | None = None, include_withdrawals: bool = False) -> tuple[ResearchEntry, ...]:
         proj = None if project_id is None else req_slug(project_id, "project_id")
         return tuple(e for e in self._read_state().entries if (proj is None or e.project_id == proj) and (include_withdrawals or e.kind is not EntryKind.WITHDRAWAL))
     def rebuild_index(self) -> RecordSummary:
         with _locked_dir(self.root_dir, exclusive=True, create=True) as dir_fd:
-            state, _ = _load_state(dir_fd, verify_index=False)
+            state, _, truncate_to = _load_state(dir_fd, verify_index=False)
+            if truncate_to is not None:
+                _truncate_log_nofollow(dir_fd, truncate_to)
             atomic_write_dir_fd(dir_fd, _INDEX_FILE, canonical_json_bytes(_build_index(state)))
+            self._store_cache(dir_fd, state)
         return self.summarize()
     def query_record(self, *, project_id: str | None = None, session_id: str | None = None, exclude_session_id: str | None = None, kinds: Sequence[EntryKind] = (), tags: Sequence[str] = (), entities: Sequence[str] = (), run_ids: Sequence[str] = (), text_query: str = "", include_withdrawn: bool = False, include_superseded: bool = False, limit: int = DEFAULT_QUERY_RESULTS, max_bytes: int = DEFAULT_QUERY_BYTES) -> QueryResult:
         cap, budget = _req_pos_int(limit, "limit", upper=_b["max_query_results"], code=RecordErrorCode.LIMIT_EXCEEDED), _req_pos_int(max_bytes, "max_bytes", upper=_b["max_query_bytes"], code=RecordErrorCode.BUDGET_EXCEEDED)

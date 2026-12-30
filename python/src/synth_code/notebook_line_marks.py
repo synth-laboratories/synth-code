@@ -38,7 +38,8 @@ _ADDRESS = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://\S+|\]\([^(
 # A number alone is the number of an issue, not a tag.
 _TAG = re.compile(r"(?<![^\s(\"',;*])#((?!\d+(?![\w/.-]))\w+(?:[/.-]\w+)*)")
 # `std::vector` and `x :: xs` are code: the colons follow the key at once, and a space or the end follows them.
-_KEY = re.compile(r"(?=[^\n]*[^\W\d_][^\n]*::)([^\s:`\[\]{}#|$\\](?:[^\n:`\[\]{}#|$\\]{0,1022}[^\s:`\[\]{}#|$\\])?)::(?=\s|\Z)")
+_KEY = re.compile(r"([^\s:`\[\]{}#|$\\](?:[^\n:`\[\]{}#|$\\]{0,1022}[^\s:`\[\]{}#|$\\])?)::(?=\s|\Z)")
+_KEY_LETTER = re.compile(r"[^\W\d_]")
 
 
 def line_task(text: str) -> LineTask | None:
@@ -54,7 +55,7 @@ def in_code(text: str, position: int) -> bool:
 def name_spans(text: str) -> tuple[NameSpan, ...]:
     """The names of a line that lead to a page and have no brackets, in the order they stand."""
     spans = []
-    if "::" in text and (key := _KEY.match(text)) is not None:
+    if "::" in text[:1026] and (key := _KEY.match(text)) is not None and _KEY_LETTER.search(key.group(1)) is not None:
         spans.append(NameSpan(*key.span(1)))
     if "#" in text:
         closed = [match.span() for form in (_CODE, _ADDRESS) for match in form.finditer(text)]

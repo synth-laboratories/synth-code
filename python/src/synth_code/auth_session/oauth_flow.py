@@ -10,7 +10,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
@@ -45,8 +45,8 @@ class OAuthResult:
     base_url: str
     issuer: str
     client_id: str
-    access_token: str
-    refresh_token: str | None
+    access_token: str = field(repr=False)
+    refresh_token: str | None = field(repr=False)
     expires_at: float
 
 
@@ -134,7 +134,7 @@ def run_pkce_flow(
 
     with (
         HTTPServer(("127.0.0.1", 0), _Callback) as server,
-        httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False) as client,
+        httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False, trust_env=False) as client,
     ):
         redirect = f"http://127.0.0.1:{server.server_port}/callback"
         metadata = sdk.discover(client, issuer)
@@ -223,7 +223,7 @@ def run_device_flow(
 
     base = sdk.status(base_url).base_url
     issuer = sdk.oauth_base(base)
-    with httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False) as client:
+    with httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False, trust_env=False) as client:
         metadata = sdk.discover(client, issuer)
         if metadata.device_authorization_endpoint is None:
             raise SynthError("Device sign-in is not offered by this server")
@@ -324,11 +324,13 @@ def commit_oauth_token(sdk: Any, result: OAuthResult) -> None:
     """Persist an `OAuthResult` into the SDK token store (caller holds the short write lock)."""
     from synth_ai._auth_models import CredentialRecord
 
+    from ..synth_authority import new_sign_in
+
     records = sdk.read_tokens()
-    records[result.base_url] = CredentialRecord(
+    records[result.base_url] = new_sign_in(CredentialRecord(
         access_token=result.access_token,
         refresh_token=result.refresh_token,
         client_id=result.client_id,
         expires_at=result.expires_at,
-    )
+    ))
     sdk.save_tokens(records)

@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from .client import Rejected
-from .turn_failure import fault_may_pass
 
 __all__ = ["resend", "resume_work", "send_again"]
 
@@ -22,9 +21,11 @@ def resume_work(client, providers: Iterable[str]) -> int:
 
 
 def _answer_lost(client, asked: str) -> bool:
-    """The turn of this input failed on the way to an answer. The runtime never asks again by itself."""
+    """The turn of this input failed on the way to an answer. The runtime has used up its own repeats."""
     match client.send("get_input_result", id=asked):
         case {"result": {"fault": {"code": str(code)}}}:
+            from .turn_failure import fault_may_pass
+
             return fault_may_pass(code)
     return False
 

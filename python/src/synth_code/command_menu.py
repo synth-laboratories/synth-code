@@ -14,7 +14,7 @@ from .cells import cell_width, clip_words
 from .commands import CommandSpec
 from .limits import LIMITS
 
-__all__ = ["PLACES", "Group", "Menu", "Moment", "Place", "grouped_help", "menu_rows", "offer", "worded"]
+__all__ = ["IN_THE_APP", "ONLY_IN_THE_APP", "PLACES", "AppCommand", "Group", "Menu", "Moment", "Place", "grouped_help", "menu_rows", "offer", "worded"]
 
 Choice = tuple[str, CommandSpec]
 
@@ -73,13 +73,70 @@ def _places(group: Group, listed: str, rare: str = "") -> dict[str, Place]:
 
 # The order here is the order on screen.
 PLACES: Mapping[str, Place] = {
-    **_places(Group.SESSION, "status context usage new resume compact memory help exit",
+    **_places(Group.SESSION, "status goal plan context usage new resume fork compact memory thread help exit",
               "back trace steer cancel failed rerun withdraw checkpoint version"),
     **_places(Group.AGENTS, "subagents sideagents manager", "agents ask angel sidebar"),
-    **_places(Group.MODEL, "model permissions approvals login", "approve deny later yolo service-tier providers keys settings-apply profile"),
-    **_places(Group.WORK, "diff notebook panels blocks", "edit create review command-log layout portals pin publish note event cause grade constraint panel"),
-    **_places(Group.RESEARCH, "research index", "forge rhodes experimental explain recommend preference choose study trial workflow save-workflow"),
+    **_places(Group.MODEL, "model permissions approvals login", "approve deny later yolo auto-allow throttle folder off-limits model-access security auto-approve box leak sites service-tier providers keys settings-apply profile"),
+    **_places(Group.WORK, "diff notebook panels blocks", "edit create review command-log layout portals results views pin publish note event cause grade constraint panel"),
+    **_places(Group.RESEARCH, "research index", "graph forge rhodes experimental explain recommend preference choose study trial workflow save-workflow"),
     **_places(Group.SETUP, "plugins skills mcp notify feedback", "events composition"),
+}
+
+
+class AppCommand(StrEnum):
+    """What the Mac app does for a command. Its `ComposerCommand` has the same values."""
+
+    NEW = "new"
+    SESSIONS = "sessions"
+    MANAGER = "manager"
+    STOP = "stop"
+    RERUN = "rerun"
+    USAGE = "usage"
+    MODEL = "model"
+    PERMISSIONS = "permissions"
+    PLUGINS = "plugins"
+    PORTALS = "portals"
+    SUBAGENTS = "subagents"
+    SIDE_AGENTS = "side_agents"
+    EFFORT = "effort"
+    FOLDER = "folder"
+    OFF_LIMITS = "off_limits"
+    MODEL_ACCESS = "model_access"
+    SECURITY = "security"
+    BOX = "box"
+    LEAK = "leak"
+    AUTO_APPROVE = "auto_approve"
+    SITES = "sites"
+    COPY = "copy"
+    INSPECTOR = "inspector"
+    GOAL = "goal"
+    PLAN = "plan"
+    COMPACT = "compact"
+    STEER = "steer"
+    MANUAL = "manual"
+    YOLO = "yolo"
+    LOGIN = "login"
+    TERMINAL = "terminal"
+    STATUS = "status"
+
+
+# The commands that the message box of the app offers.
+IN_THE_APP: Mapping[str, AppCommand] = {
+    "goal": AppCommand.GOAL, "plan": AppCommand.PLAN,
+    "new": AppCommand.NEW, "resume": AppCommand.SESSIONS, "manager": AppCommand.MANAGER, "cancel": AppCommand.STOP,
+    "rerun": AppCommand.RERUN, "usage": AppCommand.USAGE, "model": AppCommand.MODEL,
+    "permissions": AppCommand.PERMISSIONS, "plugins": AppCommand.PLUGINS, "portals": AppCommand.PORTALS,
+    "subagents": AppCommand.SUBAGENTS, "sideagents": AppCommand.SIDE_AGENTS,
+    "folder": AppCommand.FOLDER, "off-limits": AppCommand.OFF_LIMITS, "model-access": AppCommand.MODEL_ACCESS, "security": AppCommand.SECURITY, "box": AppCommand.BOX, "leak": AppCommand.LEAK, "auto-approve": AppCommand.AUTO_APPROVE, "sites": AppCommand.SITES, "compact": AppCommand.COMPACT, "steer": AppCommand.STEER, "yolo": AppCommand.YOLO,
+    "login": AppCommand.LOGIN, "status": AppCommand.STATUS,
+}
+# What only the app has: there is no such command in the terminal, or it stands under another one.
+ONLY_IN_THE_APP: Mapping[str, tuple[AppCommand, str]] = {
+    "effort": (AppCommand.EFFORT, "How long Core thinks"),
+    "manual": (AppCommand.MANUAL, "Ask before each change again"),
+    "copy": (AppCommand.COPY, "Copy the conversation, its folder or its ID"),
+    "inspector": (AppCommand.INSPECTOR, "Workflow and papers"),
+    "terminal": (AppCommand.TERMINAL, "The terminal of this session"),
 }
 
 

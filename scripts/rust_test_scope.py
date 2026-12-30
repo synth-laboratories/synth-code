@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import bisect
 import re
+import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+
+if sys.flags.isolated and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_engine_core_boundary import COMMENT_EDGE, TOKEN
 

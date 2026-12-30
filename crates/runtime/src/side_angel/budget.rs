@@ -332,7 +332,7 @@ pub(crate) fn failure(error: &anyhow::Error) -> (bool, Value) {
     };
     let mut payload = json!({"reason":fault.fault_code().name()});
     let refused = match fault {
-        E::CredentialBusy(_) | E::Start { .. } | E::BudgetSettleRefused { .. } => true,
+        E::CredentialBusy(_) | E::Start { .. } | E::BudgetSettleRefused { .. } | E::StoppedBeforeSending => true,
         E::Fault {
             fault,
             partial,

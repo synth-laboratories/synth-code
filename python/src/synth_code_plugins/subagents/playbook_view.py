@@ -11,7 +11,6 @@ from __future__ import annotations
 import difflib
 from dataclasses import dataclass
 
-from synth_code.conversation import markdown_text
 from synth_code.playbook_history import PlaybookHistory
 from synth_code.view import fit_cells
 
@@ -101,6 +100,8 @@ class PlaybookView:
             return []
         if not self.expanded:
             return self.summary_rows(width)
+        from synth_code.conversation import markdown_text
+
         rows = [("brand", _fit(f"Playbook · r{current.revision}", width))]
         rows.extend(("detail", row) for row in markdown_text(current.body, width).splitlines())
         rows.append(("muted", _fit("Revisions", width)))

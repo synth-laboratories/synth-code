@@ -30,7 +30,7 @@ pub(super) fn after_owner_sql() -> String {
 
 /// Whether a newer notice that says the same as the one at `message_seq` waits for Core. As when a wake
 /// fires (`wakes::emit_inner`): a deadline or a monitor's fire for the same source replaces an older one,
-/// and a failed job's or Manager's wake stands for all such mail. Other signals each name an event of their own.
+/// and a failed job's, a late answer's or Manager's wake stands for all such mail. Other signals each name an event of their own.
 pub(super) fn newer_waits(tx: &Transaction<'_>, run: &str, message_seq: i64) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(
@@ -39,11 +39,12 @@ pub(super) fn newer_waits(tx: &Transaction<'_>, run: &str, message_seq: i64) -> 
            JOIN events newer ON newer.run=q.run AND newer.seq=q.message_seq AND newer.kind=mine.kind
              AND json_extract(newer.payload,'$.key')=json_extract(mine.payload,'$.key')
            WHERE mine.run=?1 AND mine.seq=?2 AND mine.kind=?5
-             AND (json_extract(mine.payload,'$.key') IN (?6,?7)
+             AND (json_extract(mine.payload,'$.key') IN (?6,?7,?8)
                OR (json_type(mine.payload,'$.trigger.signal') IS NULL
                  AND json_extract(newer.payload,'$.trigger.monitor.monitor.source')
                    IS json_extract(mine.payload,'$.trigger.monitor.monitor.source'))))",
-        params![run, message_seq, CORE, Input::Queued.phase(), WAKE_FIRED, core_job_failure::KEY, core_manager::KEY],
+        params![run, message_seq, CORE, Input::Queued.phase(), WAKE_FIRED, core_job_failure::KEY, core_manager::KEY,
+                core_job_failure::LATE_ANSWER.key],
         |row| row.get(0),
     )?)
 }
@@ -62,8 +63,10 @@ pub(super) fn outdated(tx: &Transaction<'_>, run: &str, id: &str, target: &str, 
         .optional()?;
     let Some(key) = key else { return Ok(false) };
     let answered = || Ok::<_, anyhow::Error>(!NodeActor { run, id: CORE }.lost_since(tx, message_seq)?);
+    if let Some(news) = core_job_failure::news(&key) {
+        return Ok(core_job_failure::all_read(tx, run, news)? && answered()?);
+    }
     Ok(match key.as_str() {
-        core_job_failure::KEY => core_job_failure::all_read(tx, run)? && answered()?,
         core_manager::KEY => core_manager::all_read(tx, run)? && answered()?,
         // Until its first turn a wake is withdrawn together with its sender.
         _ => {

@@ -31,6 +31,7 @@ _HINTS = {
 _AUTHORITY_HINTS = {
     AuthorityRefusal.CREDENTIAL_FILE_PERMISSIONS: "The Synth credential file is readable by other users; restrict it with `chmod 600 ~/.config/synth/credentials.json`",
     AuthorityRefusal.CREDENTIAL_STORE_BUSY: "Wait for the other Synth sign-in or credential refresh to finish, then retry",
+    AuthorityRefusal.SIGN_IN_CHANGED: "Another sign-in replaced the one that this work began with; start it again",
     AuthorityRefusal.TOKEN_REFRESH_UNAVAILABLE: "The Synth sign-in service is unreachable; check the network and retry",
 }
 # The account client raises one class for both; `account_refusal` tells them apart.

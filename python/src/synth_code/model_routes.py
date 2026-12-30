@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from importlib.resources import files
+from functools import cache
 from types import MappingProxyType
 
 from .model_catalog_schema import Modality, ReasoningEffort, SupportState
@@ -72,11 +72,22 @@ def _model(raw: Mapping[str, object]) -> ModelRoute:
     return ModelRoute(id=raw["id"], **capabilities)
 
 
+def _resource_files():
+    fn = globals().get("files")
+    if fn is None:
+        from importlib.resources import files as fn
+
+        globals()["files"] = fn
+    return fn
+
+
 def _load() -> Mapping[str, ProviderRoutes]:
+    files = _resource_files()
+
     document = json.loads(files("synth_code").joinpath("schema/model_routes.json").read_text("utf-8"))
     if document["schema"] != SCHEMA:
         raise ValueError(f"model_routes_schema: {document['schema']}")
-    return MappingProxyType({
+    providers = {
         raw["id"]: ProviderRoutes(
             id=raw["id"],
             default_model=raw["default_model"],
@@ -85,21 +96,77 @@ def _load() -> Mapping[str, ProviderRoutes]:
             models=MappingProxyType({model["id"]: _model(model) for model in raw["models"]}),
         )
         for raw in document["providers"]
-    })
+    }
+    if len(providers) != len(document["providers"]):
+        raise ValueError("duplicate provider route")
+    for raw in document["providers"]:
+        route = providers[raw["id"]]
+        if len(route.models) != len(raw["models"]) or route.default_model not in route.models:
+            raise ValueError(f"invalid model routes for {route.id}")
+    records = json.loads(files("synth_code").joinpath("schema/model_records.json").read_text("utf-8"))
+    _validate_records(providers, records)
+    return MappingProxyType(providers)
 
 
-_PROVIDERS = _load()
+def _validate_records(providers: Mapping[str, ProviderRoutes], records: list[dict]) -> None:
+    """Reject ambiguous or contradictory bundled defaults before selecting a route."""
+    remaining = {(route.id, model) for route in providers.values() for model in route.models}
+    for record in records:
+        identity = record["identity"]
+        key = identity["provider_id"], identity["model_id"]
+        if key not in remaining:
+            raise ValueError(f"duplicate or unknown model record: {key}")
+        remaining.remove(key)
+        provider = providers[key[0]]
+        default = key[1] == provider.default_model
+        if record["visibility"]["default"] is not default:
+            raise ValueError(f"model default mismatch: {key}")
+        if default:
+            if record["visibility"]["hidden"] or record["visibility"]["lifecycle"] != "active":
+                raise ValueError(f"unavailable default model: {key}")
+            effort = provider.efforts.default
+            if record["efforts"]["default"] != effort or (
+                effort is not None and (
+                    effort not in provider.efforts.levels
+                    or effort not in (record["efforts"]["supported"] or ())
+                    or effort in record["efforts"]["rejected"]
+                )
+            ):
+                raise ValueError(f"effort default mismatch: {key}")
+    if remaining:
+        raise ValueError(f"missing model record: {min(remaining)}")
+
+
+@cache
+def _loaded_providers() -> Mapping[str, ProviderRoutes]:
+    return _load()
+
+
+def _providers() -> Mapping[str, ProviderRoutes]:
+    if "_PROVIDERS" in globals():
+        return globals()["_PROVIDERS"]
+    return _loaded_providers()
+
+
+def __getattr__(name: str):
+    if name == "_PROVIDERS":
+        value = _providers()
+        globals()[name] = value
+        return value
+    if name == "files":
+        return _resource_files()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def all_provider_routes() -> tuple[ProviderRoutes, ...]:
-    return tuple(_PROVIDERS.values())
+    return tuple(_providers().values())
 
 
 def provider_routes(provider_id: str) -> ProviderRoutes | None:
     """The provider's routes, or None for one that offers no selectable model."""
-    return _PROVIDERS.get(provider_id)
+    return _providers().get(provider_id)
 
 
 def model_route(provider_id: str, model_id: str) -> ModelRoute | None:
-    routes = _PROVIDERS.get(provider_id)
+    routes = _providers().get(provider_id)
     return None if routes is None else routes.models.get(model_id)

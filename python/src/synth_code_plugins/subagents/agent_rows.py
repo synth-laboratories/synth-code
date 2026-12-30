@@ -16,7 +16,6 @@ from typing import Final
 from rich.cells import cell_len
 from rich.segment import Segment
 from rich.style import Style
-from synth_code.agent_incidents import SIGN_IN_NEEDED
 from synth_code.cells import clip_words
 
 __all__ = ["STANDINGS", "AgentRow", "Standing", "first_line", "refusal_lines", "render", "standing_of", "whole_items"]
@@ -149,9 +148,9 @@ class AgentRow:
     unread: bool = False
 
     @classmethod
-    def signed_out(cls, name: str, *, unread: bool) -> AgentRow:
-        """A missing sign-in is the whole row: how the agent stands and the one step that changes it."""
-        return cls(name, Standing.SIGN_IN, SIGN_IN_NEEDED, unread=unread)
+    def signed_out(cls, name: str, words: str, *, unread: bool) -> AgentRow:
+        """A missing sign-in is the whole row: the account it waits for, or the step that changes it."""
+        return cls(name, Standing.SIGN_IN, words, unread=unread)
 
     @property
     def rank(self) -> int:

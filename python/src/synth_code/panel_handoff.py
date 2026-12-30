@@ -13,11 +13,12 @@ import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Final
 
 from .limits import LIMITS
 from .script_sandbox import Surface
 
-__all__ = ("Handoff", "HandoffCode", "HandoffRefused", "handoff_path", "now_ms", "read", "withdraw", "write")
+__all__ = ("PANEL_CONNECTED", "PANEL_SOCKET", "Handoff", "HandoffCode", "HandoffRefused", "handoff_path", "now_ms", "read", "withdraw", "write")
 
 _FOLDER = "panel-launches"
 _FIELDS = frozenset({"digest", "expires_ms", "environment", "socket", "frame", "port"})
@@ -35,6 +36,12 @@ class HandoffRefused(ValueError):
         super().__init__(f"{code.value}: {cause}")
         self.code = code
         self.cause = cause
+
+
+# Where a panel's program finds its panel: a path to connect to, or, for an approved program on Linux, its
+# standard input, which is connected already.
+PANEL_SOCKET: Final = "SYNTH_PANEL_MUX_SOCK"
+PANEL_CONNECTED: Final = "fd:0"
 
 
 @dataclass(frozen=True, slots=True)

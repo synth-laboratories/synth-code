@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import bubblewrap
+from . import bubblewrap, bubblewrap_filter
 from .limits import LIMITS
 from .promotion_review import (
     PROMOTION_EVENT_KIND,
@@ -183,7 +183,7 @@ def _scenario(engine: Path, request: dict) -> dict:
             command.extend(("--ro-bind", path, path))
     with tempfile.TemporaryFile(dir=engine.parent) as output:
         subprocess.run(
-            [*command, "--", "/scenario"],
+            bubblewrap_filter.closed([*command, "--", "/scenario"]),
             input=_encoded(request),
             stdout=output,
             stderr=subprocess.PIPE,

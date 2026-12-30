@@ -13,6 +13,7 @@ final class NotebookRepositoryCoordinator {
   private var activeExport = NotebookObject()
   private var pending = NotebookObject()
   private var consent = ""
+  private var card = NotebookObject()
   private var transfer = NotebookObject()
   private var job: Task<Void,Never>?
   private var cycle = UUID()
@@ -111,6 +112,7 @@ final class NotebookRepositoryCoordinator {
     activeExport = [:]
     pending = [:]
     consent = ""
+    card = [:]
     transfer = [:]
     changed?(project)
   }
@@ -135,6 +137,7 @@ final class NotebookRepositoryCoordinator {
         consent = UUID().uuidString
         var ready = response
         ready["consent"] = consent
+        ready["card"] = card
         stage(ready)
         return
       case "waiting","staged","reviewed":
@@ -156,7 +159,8 @@ final class NotebookRepositoryCoordinator {
       do { try await operation() }
       catch {
         guard self.cycle == token else { return }
-        let reason = (error as? RepositoryRefusal)?.code ?? "connection_interrupted"
+        let refusal = error as? RepositoryRefusal
+        let reason = refusal?.detail ?? refusal?.code ?? "connection_interrupted"
         if self.session?.browser == nil {
           self.finish()
           return
@@ -166,7 +170,7 @@ final class NotebookRepositoryCoordinator {
     }
   }
 
-  func action(_ project: String, _ message: NotebookObject) async throws -> NotebookObject {
+  func action(_ project: String, folder: String, _ message: NotebookObject) async throws -> NotebookObject {
     let command = message["operation"] as? String
     switch command {
     case "info": break
@@ -181,7 +185,11 @@ final class NotebookRepositoryCoordinator {
       session = client
       transfer = ["state":"pairing"]
       do {
-        _ = try await client.select(path,project:project,digest:sha)
+        let checked = try await client.select(path,project:project,folder:folder,digest:sha)
+        guard let shown = checked["card"] as? NotebookObject, shown["shown"] is String else {
+          throw RepositoryRefusal(code:"share_card_missing")
+        }
+        card = shown
         guard client === session else { throw RepositoryRefusal(code:"cancelled") }
         let url = try await client.begin()
         guard client === session else { throw RepositoryRefusal(code:"cancelled") }
@@ -197,6 +205,7 @@ final class NotebookRepositoryCoordinator {
       }
     case "send":
       guard let client = session, activeProject == project, !consent.isEmpty,
+        let agreed = card["shown"] as? String, message["agreed"] as? String == agreed,
         message["consent"] as? String == consent, transfer["state"] as? String == "uploading" else {
         throw RepositoryRefusal(code:"confirmation_changed")
       }
@@ -204,7 +213,7 @@ final class NotebookRepositoryCoordinator {
       consent = ""
       stage(["state":"sending"])
       run {
-        let next = try await client.send(reviewed) { received,total in
+        let next = try await client.send(reviewed,agreed:agreed) { received,total in
           if client === self.session && !Task.isCancelled {
             self.stage(["state":"sending","received":received,"total":total])
           }
@@ -314,6 +323,7 @@ extension NotebookController {
   func handleRepositoryMessage(
     _ sender: NotebookPanel,
     id: String,
+    folder: String,
     fence: String,
     message: NotebookObject,
     reply: @escaping NotebookPanel.Reply
@@ -322,7 +332,7 @@ extension NotebookController {
     Task { @MainActor in
       guard generation == fence else { reply(["error": "project_changed"]); return }
       do {
-        let answer = try await repository.action(id, message)
+        let answer = try await repository.action(id, folder: folder, message)
         guard generation == fence else { reply(["error": "project_changed"]); return }
         reply(["data": answer])
       } catch {

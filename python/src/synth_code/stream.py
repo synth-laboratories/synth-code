@@ -20,10 +20,26 @@ def say_no_runtime() -> None:
         print_text("No Synth Code runtime is running · waiting for one", file=sys.stderr)
 
 
+def _cli_value_error(code: str, detail: str) -> ValueError:
+    """Raise a typed CliInputError (exit 2) that remains a ValueError for library callers."""
+    main_cls = getattr(sys.modules.get("__main__"), "CliInputError", None)
+    if isinstance(main_cls, type) and hasattr(main_cls, "payload"):
+        cli_error_cls = main_cls
+    else:
+        from .cli_refusal import CliInputError
+
+        cli_error_cls = CliInputError
+
+    class _StreamCliError(cli_error_cls, ValueError):  # type: ignore[misc,valid-type]
+        pass
+
+    return _StreamCliError(code, detail)
+
+
 def follow(client, after=0, until=None, *, waiting=lambda: None):
     """The events after AFTER. WAITING is told once for each time that no runtime answers."""
     if after < 0 or until is not None and until < after:
-        raise ValueError("Invalid cursor range")
+        raise _cli_value_error("invalid_cursor_range", "Invalid cursor range")
     if after == until:
         return
     lost = False
@@ -101,11 +117,17 @@ def _usage_counters(usage) -> dict[str, int]:
 
 def diagnostic(client, destination, after, ttl):
     if not 1 <= ttl <= 86400 or after < 0:
-        raise ValueError("Invalid diagnostic bounds")
+        raise _cli_value_error("invalid_diagnostic_bounds", "Invalid diagnostic bounds")
     folder = Path(destination)
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as error:
+        raise _cli_value_error(
+            "invalid_diagnostic_directory",
+            f"Diagnostic directory unavailable: {error.strerror or error}",
+        ) from error
     if folder.is_symlink() or folder.stat().st_mode & 0o077:
-        raise ValueError("Private diagnostic directory required")
+        raise _cli_value_error("invalid_diagnostic_directory", "Private diagnostic directory required")
     now = int(time.time())
     purge(folder, now)
     head = client.send("snapshot")["cursor"]

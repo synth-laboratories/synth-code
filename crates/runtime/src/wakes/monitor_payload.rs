@@ -90,7 +90,7 @@ mod tests {
     /// The other trigger arms keep their wire shape.
     #[test]
     fn deadline_and_signal_round_trip() -> anyhow::Result<()> {
-        for case in [r#"{"deadline":{"at_ms":1000}}"#, r#"{"signal":{"kind":"k","seq":3}}"#] {
+        for case in [r#"{"deadline":{"at_ms":1000}}"#, r#"{"deadline":{"at_ms":1000,"by":"owner"}}"#, r#"{"signal":{"kind":"k","seq":3}}"#] {
             let trigger: Trigger = serde_json::from_str(case)?;
             assert_eq!(serde_json::to_string(&trigger)?, case);
         }

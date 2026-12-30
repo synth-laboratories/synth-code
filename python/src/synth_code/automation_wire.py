@@ -60,6 +60,7 @@ from .automation_model import (
     UnreadableDefinition,
     Wake,
 )
+from .command_network import CommandNetwork
 
 __all__ = ["AutomationError", "AutomationWireError", "decode_definition", "decode_receipt", "decode_snapshot"]
 
@@ -183,9 +184,9 @@ def _job(raw: object, path: str) -> Job:
     if (argv is None) == (command is None):
         raise AutomationWireError(path, "expected one of argv and command")
     network = row.text("network")
-    if network not in ("off", "on"):
+    if network not in tuple(CommandNetwork):
         raise AutomationWireError(row.at("network"), f"unknown value {network!r}")
-    return Job(argv, command, row.text("cwd"), row.number("timeout_seconds"), row.texts("writes"), network == "on")
+    return Job(argv, command, row.text("cwd"), row.number("timeout_seconds"), row.texts("writes"), CommandNetwork(network))
 
 
 def _action(raw: object, path: str) -> Action:
@@ -403,7 +404,8 @@ _ROW_FIELDS: Final = frozenset({
 
 
 def _row(raw: object, path: str) -> AutomationRow:
-    row = _Object.read(raw, path, _ROW_FIELDS)
+    # A runtime started before the client was updated sends neither `created_seq` nor `purpose`.
+    row = _Object.read(raw, path, _ROW_FIELDS, {"created_seq", "purpose"})
     kind, definition = row.child("definition", decode_definition)
     if row.one_of("kind", AutomationKind) is not kind:
         raise AutomationWireError(row.at("kind"), f"differs from its definition, {kind.value}")
@@ -415,6 +417,8 @@ def _row(raw: object, path: str) -> AutomationRow:
         last_checked_ms=row.number_or_none("last_checked_ms"),
         machine=row.child_or_none("machine", _machine_state), steps=row.each("steps", _step_row),
         history=row.each("history", _history_row), controls=row.each("controls", _control),
+        created_seq=row.number_or_none("created_seq"),
+        purpose=row.text_or_none("purpose"),
     )
 
 

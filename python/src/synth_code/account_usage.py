@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from .account_summary import local_time_text, parse_instant
+from .accounting import cut_without_count
+from .agent_accounts import CHATGPT, SYNTH, AgentAccount, by_provider, key_accounts
+from .agent_labels import lost_answers_label
 from .chatgpt_usage import UsageReadFault
 from .labels import code_label
 from .model_ui.rate_limits import AccountUsageSummary, RateLimitTracker
@@ -41,13 +44,18 @@ from .model_ui.rate_limits_schema import (
 
 __all__ = [
     "CHATGPT_PROVIDER", "SYNTH_PROVIDER", "SynthReadFault", "UsagePorts", "UsageReading",
-    "chatgpt_limits", "command_text", "last_turn_price", "read_usage_document",
+    "chatgpt_limits", "command_text", "last_turn_price", "paying_account", "read_usage_document",
 ]
 
-SYNTH_PROVIDER = "inkling-2-mini"
-CHATGPT_PROVIDER = "chatgpt-subscription"
+SYNTH_PROVIDER = SYNTH.provider
+CHATGPT_PROVIDER = CHATGPT.provider
 _NO_CORE = "none"
-_SOURCES = {SYNTH_PROVIDER: RateLimitSource.SYNTH, CHATGPT_PROVIDER: RateLimitSource.CHATGPT}
+
+
+def paying_account(core: str | None) -> str | None:
+    """The name of the account that pays for CORE; None when it is none that a person signs in to here."""
+    account = by_provider(core)
+    return None if account is None else account.label
 
 
 class SynthReadFault(StrEnum):
@@ -59,14 +67,23 @@ class SynthReadFault(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class UsagePorts:
-    """The two account reads, in the shapes of ``account.account_status`` and ``chatgpt_limits``."""
+    """The two account reads, in the shapes of ``account.account_status`` and ``chatgpt_limits``, and the
+    connected accounts that report no limits."""
 
     synth: Callable[[], Mapping[str, Any] | SynthReadFault]
     chatgpt: Callable[[], Mapping[str, Any]]
+    keyed: Callable[[], tuple[AgentAccount, ...]] = tuple
 
     @classmethod
     def live(cls) -> UsagePorts:
-        return cls(synth=_live_synth, chatgpt=chatgpt_limits)
+        return cls(synth=_live_synth, chatgpt=chatgpt_limits, keyed=connected_key_accounts)
+
+
+def connected_key_accounts() -> tuple[AgentAccount, ...]:
+    """The accounts that a stored key opens, while they are connected. Reads files only."""
+    from .subscriptions import signed_in
+
+    return tuple(account for account in key_accounts() if signed_in(account.key))
 
 
 def chatgpt_limits(*, path: Path | None = None, opener: Any = None) -> Mapping[str, Any]:
@@ -81,6 +98,8 @@ def chatgpt_limits(*, path: Path | None = None, opener: Any = None) -> Mapping[s
         cause = "The saved ChatGPT sign-in could not be read"
         return {"connected": True, "windows": [], "plan": None, "cause": cause}
     reply = codex_sub.account_usage_reply(auth, opener=opener)
+    if not codex_sub.usage_session_current(auth, path):
+        return {"connected": False, "windows": [], "plan": None, "cause": "ChatGPT sign-in changed"}
     windows = codex_sub._usage_windows(reply.rate_limit or {})
     fault = reply.fault or (None if windows else UsageReadFault.NOT_REPORTED)
     cause = None if fault is None else fault.cause
@@ -210,16 +229,28 @@ def chatgpt_snapshot(limits: Mapping[str, Any], observed_at: str) -> RateLimitSn
 
 
 def last_turn_price(events: Sequence[Mapping[str, Any]], role: str) -> str | None:
+    """What the last finished turn of ROLE cost, and the calls of it whose answer was lost and has no count."""
+    last = next((event for event in reversed(events)
+                 if event["kind"] == "turn.finished" and event["payload"].get("role") == role), None)
+    if last is None:
+        return None
+    lost = lost_answers_label(last["payload"].get("repeated_calls") or 0)
+    return " · ".join(filter(None, (_last_turn_price(events, role), lost))) or None
+
+
+def _last_turn_price(events: Sequence[Mapping[str, Any]], role: str) -> str | None:
     """What the last finished turn of ROLE cost, by the provider that ran it.
 
     A turn on a ChatGPT subscription carries no price. For a provider without an account here the
     amount is not in the journal, so the label says that. None means nothing to add: no finished turn,
     its start is not in EVENTS, or it ran on Synth, where only the account's own row (`_price_label`)
-    knows whether the allowance covers it.
+    knows whether the allowance covers it. An answer that was cut off has no count, and that is said.
     """
     for event in reversed(events):
         if event["kind"] != "turn.finished" or event["payload"].get("role") != role:
             continue
+        if cut_without_count(event["payload"]):
+            return "Usage of the cut answer not reported"
         turn = event.get("turn")
         for start in events:
             row = start["payload"]
@@ -229,9 +260,14 @@ def last_turn_price(events: Sequence[Mapping[str, Any]], role: str) -> str | Non
                         return None
                     case provider if provider == CHATGPT_PROVIDER:
                         return "Included in ChatGPT subscription"
-                return "Price not reported"
+                account = by_provider(row.get("provider"))
+                return "Price not reported" if account is None else _billed_by(account)
         return None
     return None
+
+
+def _billed_by(account: AgentAccount) -> str:
+    return f"Billed by {account.label}"
 
 
 def _price_label(source: RateLimitSource, allowance: SynthAllowanceSummary | None) -> str:
@@ -251,6 +287,7 @@ class UsageReading:
     synth: RateLimitSnapshot
     chatgpt: RateLimitSnapshot
     chatgpt_plan: str | None
+    keyed: tuple[AgentAccount, ...] = ()
 
     @classmethod
     def take(
@@ -266,6 +303,7 @@ class UsageReading:
             synth_snapshot(synth, observed_at),
             chatgpt_snapshot(chatgpt, observed_at),
             chatgpt.get("plan"),
+            ports.keyed(),
         )
 
     def tracker(self, core: str | None) -> RateLimitTracker:
@@ -294,6 +332,11 @@ class UsageReading:
             source = RateLimitSource(row["source"])
             row["plan"] = plans[source.value]
             row["price_label"] = _price_label(source, self.synth.synth_allowance)
+        payload["key_accounts"] = [
+            {"provider": account.provider, "label": account.label, "state": "connected",
+             "is_active_core": account.provider == core, "price_label": _billed_by(account)}
+            for account in self.keyed
+        ]
         return payload
 
     def _synth_plan(self) -> str | None:
@@ -315,6 +358,9 @@ class UsageReading:
             facts = _facts(snapshot, tz, moment)
             width = max(len(name) for name, _ in facts)
             lines.extend(f"      {name:<{width}}   {value}" for name, value in facts)
+        for account in self.keyed:
+            lines.append(f"{'›' if account.provider == core else ' '} {account.label}")
+            lines.append(f"      Price   {_billed_by(account)}")
         read = parse_instant(self.observed_at)
         assert read is not None
         lines.append(f"Read {local_time_text(read, tz)}")
@@ -324,8 +370,7 @@ class UsageReading:
 def _core_line(core: str | None) -> str:
     if core is None:
         return "No session selected"
-    source = _SOURCES.get(core)
-    return f"Core uses {core if source is None else source_display_label(source)}"
+    return f"Core uses {paying_account(core) or core}"
 
 
 def _reset(reset_at: str | None, tz: tzinfo | None, now: datetime) -> str:

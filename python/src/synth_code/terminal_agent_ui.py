@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from hashlib import blake2s
 from uuid import uuid4
 
@@ -10,6 +11,7 @@ from .job_tray import JobRow
 from .labels import code_words
 from .limits import LIMITS
 from .omission import fit_rows, fit_tail, more_marker
+from .panel_pill import PillItem, PillOf, face_text
 from .terminal_automations import AutomationsPane, render_automation_list
 from .view import fit_cells, sanitize_text
 
@@ -31,7 +33,13 @@ class AgentUi:
         self.panel_revisions: dict[str, int] = {}
         self.positioned = None
         self.can_undo = False
+        # The panels that the person keeps as pills. The agent's own pills are in `presentation`.
+        self.kept: tuple[PillItem, ...] = ()
         self._trace_scope: str | None = None
+
+    def kept_ids(self, of: PillOf) -> frozenset[str]:
+        """The things of one kind that a pill shows already."""
+        return frozenset(pill.panel.removeprefix(f"{of.value}:") for pill in self.kept if pill.of is of and pill.panel)
 
     def observe(self, frame) -> None:
         if frame["type"] == "history":
@@ -176,7 +184,9 @@ class AgentUi:
             return []
         if prompt := self.confirmation(width):
             return [("status", prompt)]
-        rows = [
+        now = datetime.now(UTC)
+        rows = [("status", "◇ " + (pill.text if pill.face is None else face_text(pill.face, now))) for pill in self.kept]
+        rows += [
             ("status", f"◆ Agent · {text}")
             for text in self.presentation.get("pills", {}).values()
         ]

@@ -9,6 +9,8 @@ Create a trusted `model` file and a `target` challenge containing a declaration 
 
 A reviewer independent of the source, argument, model, and target authors records the statement verdict via `synth-econ review`. Bind to the exact revision. If the model or challenge changes, repeat the review against the new files.
 
+A checked theorem can still be empty. In a Synth Code notebook the check of a theorem with hypotheses gives the statement of its witness, `assumptions.statement` in the receipt. Prove exactly that statement as its own theorem and link it to the claim with the role Witness of the theorem. The kernel compares the two, so a weaker statement is refused.
+
 In Synth Code, run `synth-econ` with `command_run`, keep the project folder inside the workspace and name that folder in `writes`. Each write takes the current `--revision`, which `synth-econ resume PROJECT` gives.
 
 ```

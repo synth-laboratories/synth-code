@@ -322,6 +322,8 @@ fn reran_with_provider(name: &str) -> Result<bool> {
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", &test])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
+        // Other tests move this process into folders that they remove afterwards.
+        .current_dir(std::env::temp_dir())
         .status()?;
     anyhow::ensure!(status.success(), "{test} failed in its provider child");
     Ok(true)
@@ -335,28 +337,7 @@ async fn restart_mid_step_resumes_delegates_and_wakes_the_parent() -> Result<()>
     }
     let fixture = super::step_park::fixture("restart-delegate")?;
     let db = &fixture.db;
-    let core = super::step_park::TURN;
-    locked(db, |db| {
-        let cause: i64 = db.query_row("SELECT seq FROM jobs WHERE run=?1 AND id=?2", [RUN, core], |row| row.get(0))?;
-        let arguments = json!({"assignments":[{"id":"scout","goal":"Map"},{"id":"tester","goal":"Test"}]}).to_string();
-        let step = crate::tool_registry::StepContext {
-            run: RUN, identity: "routing/stepped", step: 0, turn: core, actor: "core", cause,
-        };
-        let call = crate::tool_registry::ToolCall { call_id: "d1", name: "delegate_subagents", arguments: &arguments };
-        let tx = db.transaction()?;
-        ToolRegistry::new(ToolSurface::WorkspaceAndAgent).dispatch(&tx, &step, &call)?;
-        tx.commit()?;
-        crate::turn_settlement::finish(db, RUN, core, completed("Delegated.")?).map(drop)
-    })?;
-    // Both subagent turns are claimed and in flight when the daemon dies.
-    let mut turns = Vec::new();
-    for _ in 0..2 {
-        let claimed = locked(db, |db| match crate::composition::claim(db)? {
-            Some(crate::advice::jobs::Claim::Dispatch { id, .. }) => Ok(id),
-            _ => anyhow::bail!("expected a dispatched subagent claim"),
-        })?;
-        turns.push(claimed);
-    }
+    let turns = delegate_pair(db)?;
     let sent: Sent = Arc::default();
     let mut keys = Vec::new();
     for turn in &turns {
@@ -711,3 +692,41 @@ async fn crash_after_the_retiring_request_resends_identical_bytes() -> Result<()
     assert_eq!(settle_core_then_claim(db, core)?, None);
     Ok(())
 }
+
+#[path = "step_restart_tool.rs"]
+mod tool;
+
+#[path = "durability.rs"]
+mod durability;
+
+
+#[cfg(not(feature = "public-edition"))]
+fn delegate_pair(db: &Mutex<Connection>) -> Result<Vec<String>> {
+    let core = super::step_park::TURN;
+    locked(db, |db| {
+        let cause: i64 = db.query_row("SELECT seq FROM jobs WHERE run=?1 AND id=?2", [RUN, core], |row| row.get(0))?;
+        let arguments = json!({"assignments":[{"id":"scout","goal":"Map"},{"id":"tester","goal":"Test"}]}).to_string();
+        let step = crate::tool_registry::StepContext {
+            run: RUN, identity: "routing/stepped", step: 0, turn: core, actor: "core", cause,
+        };
+        let call = crate::tool_registry::ToolCall { call_id: "d1", name: "delegate_subagents", arguments: &arguments };
+        let tx = db.transaction()?;
+        ToolRegistry::new(ToolSurface::WorkspaceAndAgent).dispatch(&tx, &step, &call)?;
+        tx.commit()?;
+        crate::turn_settlement::finish(db, RUN, core, completed("Delegated.")?).map(drop)
+    })?;
+    // Both subagent turns are claimed and in flight when the daemon dies.
+    let mut turns = Vec::new();
+    for _ in 0..2 {
+        let claimed = locked(db, |db| match crate::composition::claim(db)? {
+            Some(crate::advice::jobs::Claim::Dispatch { id, .. }) => Ok(id),
+            _ => anyhow::bail!("expected a dispatched subagent claim"),
+        })?;
+        turns.push(claimed);
+    }
+    Ok(turns)
+}
+
+#[cfg(not(feature = "public-edition"))]
+#[path = "interleave.rs"]
+mod interleave;

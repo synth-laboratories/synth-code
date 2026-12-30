@@ -1,0 +1,12 @@
+{
+  "input": "metric_point.v1[]",
+  "output": "point_selection",
+  "fields": {
+    "run_id": "text",
+    "attempt_id": "text",
+    "revision": "integer",
+    "step": "integer",
+    "cumulative_cost_usd_micros": "optional_integer",
+    "reward": "optional_number"
+  }
+}

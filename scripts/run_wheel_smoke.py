@@ -39,7 +39,8 @@ def main() -> None:
         [
             args.python.absolute(), "-I", script, entry["native_sha256"], json.dumps(GATED_COMMANDS),
             json.dumps(ABSENT_MODULES), json.dumps(BASE_COMMANDS), project["version"],
-            json.dumps(sorted(packs)), args.producer_python.absolute(), "nightly",
+            json.dumps(sorted(packs)), args.producer_python.absolute(),
+            "nightly" if ".dev" in project["version"] else "stable",
         ],
         check=True, capture_output=True, text=True, timeout=240,
     )

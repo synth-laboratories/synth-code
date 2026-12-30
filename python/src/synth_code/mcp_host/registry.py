@@ -16,15 +16,18 @@ Workspace enablement and per-role grants live in `<workspace>/synth-code.toml` (
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import secrets
 import tomllib
 from dataclasses import dataclass, field
 from enum import StrEnum
 from importlib import resources
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from ..limits import LIMITS
 from ..project_file import ProjectFileRefused, read_text
@@ -83,10 +86,29 @@ class CatalogEntry:
     scopes: str
     policy: Policy
     always_show: tuple[str, ...] = ()
+    transport: str = "streamable_http"
+    auth: str = "oauth"
+    auth_token_env: str | None = None
 
 
 SUPPORTED_TRANSPORTS: Final = frozenset({"streamable_http", "stdio"})
-SUPPORTED_AUTH_MODES: Final = frozenset({"oauth", "none"})
+SUPPORTED_AUTH_MODES: Final = frozenset({"oauth", "none", "bearer_env"})
+
+
+def valid_server_url(url: object) -> bool:
+    if not isinstance(url, str) or not url.isprintable() or any(ch.isspace() for ch in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+            return False
+        if parsed.port == 0 or parsed.netloc.endswith(":") or "\\" in parsed.netloc:
+            return False
+    except ValueError:
+        return False
+    return parsed.scheme == "https" or (
+        parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +140,7 @@ class ServerDef:
     auth: str = "oauth"
     bundled: bool = False  # ships in this package (bundled.py)
     call_timeout_seconds: int | None = None  # a bundled server that needs longer than the usual limit
+    auth_token_env: str | None = None
 
     @property
     def identity(self) -> str:
@@ -148,6 +171,7 @@ class Workspace:
     role: str | None = None
     directory: Path | None = None  # the workspace the grants came from; trust is keyed by its realpath
     run: str | None = None  # the run Core named. None: no run asked (CLI use)
+    turn: str | None = None  # the turn Core named, as its provider calls do
 
     def check_server(self, server_id: str) -> None:
         if self.grants is None:
@@ -200,6 +224,8 @@ class Home:
 
     def private_dir(self, path: Path) -> Path:
         path.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
+        if path.is_symlink():
+            raise McpRefusal(Code.TRANSPORT_FAILED, Stage.REGISTRY, "refusing symlink private directory")
         os.chmod(path, DIR_MODE)
         return path
 
@@ -225,9 +251,18 @@ def curated(catalog_id: str) -> CatalogEntry:
     if not source.is_file():
         raise McpRefusal(Code.SERVER_UNKNOWN, Stage.REGISTRY, f"no catalog server is named {catalog_id!r} · {_catalog_names()}")
     raw = tomllib.loads(source.read_text(encoding="utf-8"))
+    transport = raw.get("transport", "streamable_http")
+    if transport not in SUPPORTED_TRANSPORTS:
+        raise McpRefusal(Code.TRANSPORT_FAILED, Stage.REGISTRY, f"catalog {catalog_id!r} has unsupported transport {transport!r}")
+    auth = raw.get("auth", "none" if transport == "stdio" else "oauth")
+    if auth not in SUPPORTED_AUTH_MODES:
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"catalog {catalog_id!r} has unsupported auth {auth!r}")
     return CatalogEntry(
         raw["id"], raw["title"], raw["url"], raw["scopes"], _policy(raw.get("policy", {})),
         tuple(raw.get("always_show", ())),
+        transport=transport,
+        auth=auth,
+        auth_token_env=raw.get("auth_token_env"),
     )
 
 
@@ -242,6 +277,22 @@ NO_POLICY: Final = Policy()
 def policy_for(server: ServerDef) -> Policy:
     """A server without a curated table starts with every tool as a write."""
     return curated(server.catalog).policy if server.catalog else NO_POLICY
+
+
+def check_auth_binding(server: ServerDef) -> None:
+    """Only the curated Hillclimb endpoint can use its dedicated environment binding."""
+    if server.auth == "bearer_env":
+        if (
+            server.catalog == "hillclimb"
+            and server.transport == "streamable_http"
+            and server.url == curated("hillclimb").url
+            and server.auth_token_env == "HILLCLIMB_MCP_TOKEN"
+            and server.account is None
+        ):
+            return
+    elif server.auth_token_env is None:
+        return
+    raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, "invalid server authentication binding")
 
 
 def _check_id(server_id: str) -> None:
@@ -271,7 +322,7 @@ def load(home: Home, server_id: str) -> ServerDef:
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} field 'account' must be a non-empty string")
     auth = raw.get("auth", "oauth")
     if not isinstance(auth, str) or auth not in SUPPORTED_AUTH_MODES:
-        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} field 'auth' must be 'oauth' or 'none'")
+        raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} has unsupported auth mode")
     if transport == "stdio":
         raw_argv = raw.get("argv")
         if not isinstance(raw_argv, list):
@@ -288,12 +339,12 @@ def load(home: Home, server_id: str) -> ServerDef:
         url = ""
     else:
         url = raw.get("url", "")
-        if not isinstance(url, str) or not url:
-            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} requires 'url'")
+        if not valid_server_url(url):
+            raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"server {server_id!r} requires HTTPS or loopback HTTP")
         argv = ()
         env_map = ()
         writes = ()
-    return ServerDef(
+    server = ServerDef(
         id=server_id,
         url=url,
         transport=transport,
@@ -307,7 +358,10 @@ def load(home: Home, server_id: str) -> ServerDef:
         sandbox=sandbox,
         writes=writes,
         auth=auth,
+        auth_token_env=raw.get("auth_token_env"),
     )
+    check_auth_binding(server)
+    return server
 
 
 def all_servers(home: Home) -> list[ServerDef]:
@@ -324,7 +378,8 @@ def _toml_value(value: object) -> str:
     if isinstance(value, (tuple, list)):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
     text = str(value)
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
+    return '"' + escaped + '"'
 
 
 def save(home: Home, server: ServerDef) -> Path:
@@ -338,6 +393,7 @@ def save(home: Home, server: ServerDef) -> Path:
         raise McpRefusal(Code.TRANSPORT_FAILED, Stage.REGISTRY, f"unsupported transport {server.transport!r}")
     if server.auth not in SUPPORTED_AUTH_MODES:
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REGISTRY, f"unsupported auth mode {server.auth!r}")
+    check_auth_binding(server)
     if server.transport == "stdio":
         argv = validate_argv(server.argv)
         env_map = validate_env_map(server.env_map)
@@ -351,7 +407,7 @@ def save(home: Home, server: ServerDef) -> Path:
             "writes": writes if writes else None,
         }
     else:
-        if not server.url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+        if not valid_server_url(server.url):
             raise McpRefusal(Code.SERVER_UNKNOWN, Stage.REGISTRY, "server URL must be https (or loopback http)")
         fields = {
             "url": server.url,
@@ -362,15 +418,23 @@ def save(home: Home, server: ServerDef) -> Path:
             "callback_port": server.callback_port,
             "account": server.account,
             "auth": server.auth if server.auth != "oauth" else None,
+            "auth_token_env": server.auth_token_env,
         }
     home.private_dir(home.servers)
     body = "".join(f"{k} = {_toml_value(v)}\n" for k, v in fields.items() if v is not None)
     path = home.servers / f"{server.id}.toml"
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, SERVER_FILE_MODE)
-    with os.fdopen(fd, "w", encoding="utf-8") as out:
-        out.write(body)
-    os.replace(tmp, path)
+    tmp = home.servers / f".{server.id}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, SERVER_FILE_MODE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(body)
+        _invalidate_latest(home, server.id)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
     return path
 
 
@@ -379,15 +443,23 @@ def remove(home: Home, server_id: str) -> bool:
     path = home.servers / f"{server_id}.toml"
     if not path.exists():
         return False
+    _invalidate_latest(home, server_id)
     path.unlink()
     return True
 
 
-def workspace(directory: Path | None, role: str | None, run: str | None = None) -> Workspace:
+def _invalidate_latest(home: Home, server_id: str) -> None:
+    # Registry edits apply only to user servers, whose latest pin is version-independent.
+    (home.state / "catalogs" / server_id / "latest.json").unlink(missing_ok=True)
+
+
+def workspace(
+    directory: Path | None, role: str | None, run: str | None = None, turn: str | None = None
+) -> Workspace:
     if run is not None and not (0 < len(run) <= RUN_CHARS_MAX and run.isprintable()):
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "--run must be a run ID")
     if directory is None:
-        return Workspace(None, role, run=run)
+        return Workspace(None, role, run=run, turn=turn)
     if role is None:
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, "--workspace needs --role: grants are per role")
     try:
@@ -406,4 +478,4 @@ def workspace(directory: Path | None, role: str | None, run: str | None = None) 
             allow=None if "allow" not in tools else frozenset(tools["allow"]),
             deny=frozenset(tools.get("deny", ())),
         )
-    return Workspace(grants, role, directory, run)
+    return Workspace(grants, role, directory, run, turn)

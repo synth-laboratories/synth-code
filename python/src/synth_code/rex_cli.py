@@ -7,16 +7,19 @@ import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .cli_refusal import print_error
 from .edition import EditionUnavailable, Feature, feature_available
 from .rex_actions import RexActionRefused, find
 from .rex_client_ops import RexClientError
 from .rex_layers import RexLayerError
-from .rex_lua import RexLuaRefused
 from .rex_protocol import RexProtocolRefused, validate_unix_endpoint
 from .rex_scope import Place, Scope, rex_client
 from .terminal_output import print_text
+
+if TYPE_CHECKING:
+    from .rex_lua import RexLuaRefused
 
 __all__ = ["LOCAL", "hooks_beside", "main", "refusal_text"]
 
@@ -347,6 +350,8 @@ def refusal_text(command: str, refusal: RexActionRefused | RexLayerError | RexLu
 
 def main(args: Args) -> None:
     """Run one command, or print its refusal and exit 2: words on a terminal, JSON for `--json` or a pipe."""
+    from .rex_lua import RexLuaRefused
+
     command = str(args["seq"])
     # `hooks --store` reads the record of MCP events, which every build keeps.
     acts = command in _ACTS and not (command == "hooks" and args.get("store_path") is not None)

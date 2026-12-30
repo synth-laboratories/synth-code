@@ -7,6 +7,9 @@ Resolution order, lowest precedence first: user (`<home>/<store>/`), checked-in
 
 from __future__ import annotations
 
+import contextlib
+import os
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,9 +23,11 @@ from .errors import (
     MemoryEntryNotFound,
     MemoryEntryTooLarge,
     MemoryStage,
+    MemoryWithheld,
 )
 from .git_repo import CommitId, MemoryRepo
 from .journal import MemoryRead, ReadSink
+from .origin import Reader, note
 from .paths import MemoryHome, Scope, StoreName
 from .redact import SecretKind, redact
 
@@ -37,6 +42,42 @@ __all__ = [
 ]
 
 _PRECEDENCE: tuple[Scope, ...] = (Scope.USER, Scope.CHECKED_IN, Scope.PROJECT)
+
+
+def _fsync_directory(directory: Path) -> None:
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 text via sibling temp file, fsync, atomic replace, and parent-dir fsync."""
+    parent = path.parent
+    tmp = parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+    encoded = text.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        _fsync_directory(parent)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +192,11 @@ class MemoryStore:
         found = self.get(entry_id)
         if found is None:
             raise MemoryEntryNotFound(MemoryStage.READ, f"{self.store.value}/{entry_id} not found")
+        reader = Reader(self.home)
+        if not reader.may_read(found):
+            why = ("counts as Local only, because the record of its project cannot be read" if reader.origin_unreadable(found)
+                   else "comes from a project that does not allow it here · /security")
+            raise MemoryWithheld(MemoryStage.READ, f"{self.store.value}/{entry_id} {why}")
         if self.sink is not None:
             self.sink.record(MemoryRead.of(found))
         return found
@@ -165,6 +211,16 @@ class MemoryStore:
                 if resolved is not None:
                     merged[resolved.entry.id] = resolved
         return tuple(sorted(merged.values(), key=lambda r: r.entry.id.value))
+
+    def readable(self) -> tuple[ResolvedEntry, ...]:
+        """Those of `list` that a turn in this project may show. The sink counts the others."""
+        reader, found = Reader(self.home), self.list()
+        shown = tuple(resolved for resolved in found if reader.may_read(resolved))
+        if self.sink is not None and len(shown) < len(found):
+            names = tuple(f"{self.store.value}/{resolved.entry.id}" for resolved in found
+                          if resolved not in shown and reader.origin_unreadable(resolved))
+            self.sink.withhold(len(found) - len(shown), names)
+        return shown
 
     def walk(self) -> tuple[ResolvedEntry, ...]:
         """`list()` of the store root, then of each sub-folder one level down, in name order."""
@@ -196,7 +252,9 @@ class MemoryStore:
                     raise MemoryConflict(MemoryStage.COMMIT, f"{path.name} changed since {commit}",
                                          expected=str(commit), actual=str(actual) if actual else None)
             directory.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
+            if scope is Scope.USER:
+                note(self.home, path.read_bytes() if path.exists() else None, text.encode())
+            _atomic_write_text(path, text)
             where = self.store.value if self.folder is None else f"{self.store.value}/{self.folder.value}"
             message = f"{where}: {'record' if isinstance(expect, ExpectAbsent) else 'revise'} {entry.id}"
             commit = self.repo.commit((path,), message)

@@ -26,7 +26,9 @@ extension NotebookWorkspace {
 
   /// A key of the editor that is not typing: it waits for the store, or it moves the line.
   func takesKey(_ event: NSEvent) -> Bool {
-    if hold(.key(event)) { return true }
+    if saving.strays, !busy, !goesOn(event) { settleStray() }
+    // The keys of a word that is being put together belong to the input method.
+    if !editor.hasMarkedText(), hold(.key(event)) { return true }
     guard let step = Self.lineStep(event), !editor.hasMarkedText() else { return false }
     editor.doCommand(by: step)
     return true

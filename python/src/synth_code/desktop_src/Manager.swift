@@ -67,6 +67,8 @@ struct NativeManagerTarget: Equatable, Sendable {
 
   var refusalMessage: String {
     switch reason {
+    case "core_sign_in_required":
+      return "Sign in required · Draft kept"
     case "chatgpt_sign_in_required":
       return "ChatGPT sign-in required · Draft kept"
     case "manager_provider_unavailable":
@@ -110,7 +112,7 @@ struct ManagerVoiceTarget: Equatable {
       // settlement cannot retarget an utterance. Admission checks current funds.
       spendingBoundary = teamRevision == nil ? left : cap
       nativeTarget = nil
-    } else if destination.run.hasPrefix("code-") && binding["status"] as? String == "unbound" {
+    } else if destination.codingThread && binding["status"] as? String == "unbound" {
       guard let nativeManager, nativeManager.available else { return nil }
       spendingBoundary = nil
       nativeTarget = nativeManager
@@ -159,11 +161,32 @@ final class ConversationCard: NSView {
     let lines = source.components(separatedBy: "\n")
     func cells(_ line: String) -> [String]? {
       let text = line.trimmingCharacters(in: .whitespaces)
-      guard text.hasPrefix("|"), text.hasSuffix("|"), text.count > 2,
-        !text.contains("\\|"), !text.contains("`") else { return nil }
-      let values = text.dropFirst().dropLast().split(separator: "|", omittingEmptySubsequences: false)
+      guard text.hasPrefix("|"), text.hasSuffix("|"), text.count > 2 else { return nil }
+      let inner = text.dropFirst().dropLast()
+      var values = [String]()
+      var current = ""
+      var inCode = false
+      var escaped = false
+      for ch in inner {
+        if escaped {
+          current.append(ch)
+          escaped = false
+        } else if ch == "\\" && !inCode {
+          escaped = true
+        } else if ch == "`" {
+          inCode.toggle()
+          current.append(ch)
+        } else if ch == "|" && !inCode {
+          values.append(current.trimmingCharacters(in: .whitespaces))
+          current = ""
+        } else {
+          current.append(ch)
+        }
+      }
+      if escaped { current.append("\\") }
+      values.append(current.trimmingCharacters(in: .whitespaces))
       guard (2...8).contains(values.count) else { return nil }
-      return values.map { $0.trimmingCharacters(in: .whitespaces) }
+      return values
     }
     var rows = [String]()
     var i = 0
@@ -190,21 +213,47 @@ final class ConversationCard: NSView {
     return rows
   }
 
+  private struct ReplyTextKey: Hashable {
+    let source: String
+    let compact: Bool
+    let workspace: String
+    let formulaSize: Int
+    let proseSize: Int
+    let leading: Int?
+    let hasFormulas: Bool
+    let dark: Bool
+  }
+  private static var replyTextCache = [ReplyTextKey: NSAttributedString]()
+  private static var replyTextOrder = [ReplyTextKey]()
+
   /// Agent text with its Markdown and formulas drawn. `formulas` is set when SOURCE holds its marks.
   static func replyText(_ source: String, compact: Bool, workspace: String? = nil, formulas: FormulaText? = nil,
-                        ink: NSColor = WorkspaceType.body, formulaSize: CGFloat = 14) -> NSAttributedString {
+                        ink: NSColor = WorkspaceType.body, formulaSize: CGFloat = 14, proseSize: CGFloat = 14,
+                        leading: Int? = nil) -> NSAttributedString {
     let read = formulas ?? FormulaReader.shared.read(source)
+    let isDark = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    let cacheable = read.formulas.isEmpty && source.utf8.count <= 24_000
+    let cacheKey = ReplyTextKey(
+      source: source, compact: compact, workspace: workspace ?? "",
+      formulaSize: Int(formulaSize.rounded()), proseSize: Int(proseSize.rounded()), leading: leading,
+      hasFormulas: !read.formulas.isEmpty, dark: isDark
+    )
+    if cacheable, let cached = replyTextCache[cacheKey] {
+      return cached
+    }
     let marked = formulas == nil ? read.lines(standing: \.display).joined(separator: "\n") : source
     let result = NSMutableAttributedString()
-    let size: CGFloat = 14
+    let size = proseSize
     let links = workspace != nil
     for line in displayLines(marked, links: links) {
       if result.length > 0 { result.append(NSAttributedString(string: "\n")) }
-      let prefix = ["### ", "## ", "# "].first { line.hasPrefix($0) }
+      let prefix = ["#### ", "### ", "## ", "# "].first { line.hasPrefix($0) }
       let heading = prefix != nil
       let bullet = line.hasPrefix("- ") || line.hasPrefix("* ")
       let style = NSMutableParagraphStyle()
-      style.lineSpacing = compact ? 4 : 5
+      if let leading, !compact {
+        style.lineSpacing = max(0, size * (CGFloat(leading) / 100 - 1.2))
+      } else { style.lineSpacing = compact ? 4 : max(4, size - 9) }
       let digits = line.prefix { $0.isNumber }
       let numbered = (1...3).contains(digits.count) && line.dropFirst(digits.count).hasPrefix(". ")
       if bullet || numbered {
@@ -223,22 +272,29 @@ final class ConversationCard: NSView {
         body = line
       }
       let font = NSFont.systemFont(ofSize: heading ? size + 2 : size, weight: heading ? .medium : WorkspaceType.readingWeight)
-      func append(_ value: String, mono: Bool, strong: Bool, link: URL? = nil) {
-        let face = mono ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-          : strong ? NSFont.systemFont(ofSize: size, weight: .semibold) : font
+      func place(_ value: String, mono: Bool, strong: Bool, slanted: Bool, link: URL? = nil) {
+        guard !value.isEmpty else { return }
+        let upright = mono ? ReplyLayout.codeFont : strong ? NSFont.systemFont(ofSize: size, weight: .semibold) : font
+        let face = slanted && !mono ? NSFontManager.shared.convert(upright, toHaveTrait: .italicFontMask) : upright
         var attrs: [NSAttributedString.Key: Any] = [.font: face, .paragraphStyle: style]
         if !mono { attrs[.kern] = 0.1 }
-        if mono { attrs[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.055) }
+        // Keep pill tint for short inline code only; long wrapping spans stay clean monospace.
+        if mono && value.count <= 48 && !value.contains("\n") {
+          attrs[.codeGround] = true
+        }
         if let link {
           attrs[.link] = link
           attrs.merge(ReplyEditor.link) { $1 }
         }
         result.append(NSAttributedString(string: value, attributes: attrs))
       }
-      // Parse links and code within emphasis. A bold span cannot start another bold span.
-      func inline(_ span: Substring, bold: Bool) {
+      // Parse links and code within emphasis. A span cannot start another one of its own kind.
+      func inline(_ span: Substring, bold: Bool, slanted: Bool = false) {
+        func append(_ value: String, mono: Bool, strong: Bool, link: URL? = nil) {
+          place(value, mono: mono, strong: strong, slanted: slanted && !mono, link: link)
+        }
         var rest = span
-        while let start = rest.firstIndex(where: { (!bold && $0 == "*") || $0 == "`" || (links && $0 == "[") }) {
+        while let start = rest.firstIndex(where: { $0 == "*" || $0 == "`" || (links && $0 == "[") }) {
           append(String(rest[..<start]), mono: false, strong: bold)
           let tail = rest[start...]
           if tail.first == "[" {
@@ -256,7 +312,12 @@ final class ConversationCard: NSView {
             }
             continue
           }
-          let marker = tail.hasPrefix("**") ? "**" : "`"
+          if !slanted, let end = Self.slantEnd(of: tail, in: body) {
+            inline(tail[tail.index(after: start)..<end], bold: bold, slanted: true)
+            rest = tail[tail.index(after: end)...]
+            continue
+          }
+          let marker = tail.hasPrefix("**") && !bold ? "**" : "`"
           let after = tail.dropFirst(marker.count)
           guard tail.hasPrefix(marker), let end = after.range(of: marker) else {
             append(String(tail.prefix(1)), mono: false, strong: bold)
@@ -264,7 +325,7 @@ final class ConversationCard: NSView {
             continue
           }
           if marker == "**" {
-            inline(after[..<end.lowerBound], bold: true)
+            inline(after[..<end.lowerBound], bold: true, slanted: slanted)
           } else {
             append(String(after[..<end.lowerBound]), mono: true, strong: bold)
           }
@@ -275,11 +336,41 @@ final class ConversationCard: NSView {
       inline(body[...], bold: false)
     }
     read.drawn(result, size: formulaSize, ink: ink)
-    return result.length > 0 ? result : NSAttributedString(string: source)
+    let finalText = result.length > 0 ? result : NSAttributedString(string: source)
+    if cacheable {
+      if replyTextOrder.count >= 256 {
+        let evicted = replyTextOrder.removeFirst()
+        replyTextCache.removeValue(forKey: evicted)
+      }
+      replyTextCache[cacheKey] = finalText
+      replyTextOrder.append(cacheKey)
+    }
+    return finalText
+  }
+
+  /// Where the `*` stands that ends the emphasis TAIL starts with, or nil when its `*` is a plain one, as in
+  /// `2 * 3`, `a*b*c`, `*.md` and `**bold**`. BODY is the line around it.
+  private static func slantEnd(of tail: Substring, in body: String) -> Substring.Index? {
+    func isWord(_ character: Character) -> Bool { character.isLetter || character.isNumber || character == "*" }
+    guard tail.first == "*", let next = tail.dropFirst().first, isWord(next) && next != "*" || "`[(\"“'‘".contains(next),
+          tail.startIndex == body.startIndex || !isWord(body[body.index(before: tail.startIndex)]) else { return nil }
+    var at = tail.index(after: tail.startIndex), inCode = false
+    while at < tail.endIndex {
+      let after = tail.index(after: at)
+      if tail[at] == "`" { inCode.toggle() }
+      if tail[at] == "*", !inCode, !tail[tail.index(before: at)].isWhitespace, tail[tail.index(before: at)] != "*",
+         after == tail.endIndex || !isWord(tail[after]) { return at }
+      at = after
+    }
+    return nil
   }
 
   static func response(_ text: String) -> NSAttributedString {
     let body = NSMutableAttributedString(attributedString: replyText(text, compact: true, ink: Ink.paper))
+    // The pill's text view has AppKit's own layout.
+    body.enumerateAttribute(.codeGround, in: NSRange(location: 0, length: body.length)) { value, range, _ in
+      if value != nil { body.addAttribute(.backgroundColor, value: NSColor.labelColor.withAlphaComponent(0.055), range: range) }
+    }
     body.addAttribute(.foregroundColor, value: Ink.paper, range: NSRange(location: 0, length: body.length))
     return body
   }

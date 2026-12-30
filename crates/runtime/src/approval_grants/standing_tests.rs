@@ -18,12 +18,16 @@ fn command(command: &str, writes: &str, network: &str) -> Card {
 fn a_card_that_spends_leaves_the_device_or_changes_authority_is_the_owners() -> Result<()> {
     for (action, standing) in [
         (Action::HillclimbLaunch, Standing::Spends),
+        (Action::SwarmLaunch, Standing::Spends),
+        (Action::BoxAgentLaunch, Standing::UsesKey),
         (Action::ScriptLaunch, Standing::LeavesDevice),
-        (Action::McpCall, Standing::LeavesDevice),
+        (Action::OutsideWrite, Standing::LeavesDevice),
         (Action::EnablePack, Standing::ChangesAuthority),
         (Action::AgentProfile, Standing::ChangesAuthority),
         (Action::MemoryAdopt, Standing::ChangesAuthority),
         (Action::Automation, Standing::ChangesAuthority),
+        (Action::ExpandCapacity, Standing::ChangesAuthority),
+        (Action::SecurityChange, Standing::ChangesAuthority),
         (Action::PluginRead, Standing::ExactContent),
         (Action::WorkspaceCompare, Standing::ExactContent),
         (Action::ReadExternal, Standing::ExactContent),
@@ -34,6 +38,18 @@ fn a_card_that_spends_leaves_the_device_or_changes_authority_is_the_owners() -> 
     ] {
         let label = format!("{action:?}");
         assert_eq!(card(action, "card", "{}").by_kind()?, standing, "{label}");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_readable_free_call_can_be_classed_as_leaving_the_device() -> Result<()> {
+    let free = r#"{"server":"linear","identity":"local","tool":"save_issue","arguments":{},
+        "summary":{"kind":"mcp_call","server":"linear","tool":"save_issue","arguments":"{}"},
+        "catalog_digest":"cat-d1","role":"core","workspace":"/w"}"#;
+    assert_eq!(card(Action::McpCall, "card", free).by_kind()?, Standing::LeavesDevice);
+    for unreadable in ["{", "{}", "null"] {
+        assert_eq!(card(Action::McpCall, "card", unreadable).by_kind()?, Standing::Spends);
     }
     Ok(())
 }
@@ -63,7 +79,17 @@ fn a_write_to_synth_code_settings_or_a_hook_is_the_owners() -> Result<()> {
 #[test]
 fn a_command_with_the_network_on_is_the_owners() -> Result<()> {
     let push = r#"{"argv":["git","push"]}"#;
-    assert_eq!(command(push, "[]", "on").by_kind()?, Standing::LeavesDevice);
+    for network in ["on", "listed"] {
+        assert_eq!(command(push, "[]", network).by_kind()?, Standing::LeavesDevice, "{network}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_command_that_uses_a_key_is_the_owners() -> Result<()> {
+    let body = r#"{"command":{"argv":["true"]},"writes":[],"network":"off","keys":["openai.ask"]}"#;
+    assert_eq!(card(Action::CommandRun, "c.json", body).by_kind()?, Standing::UsesKey);
+    assert!(!crate::command_run::is_read_only(body)?);
     Ok(())
 }
 

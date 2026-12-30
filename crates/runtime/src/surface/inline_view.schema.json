@@ -1,0 +1,46 @@
+{
+  "type": "object",
+  "properties": {
+    "action": {"type": "string", "enum": ["inline_view"], "description": "A small live view in the conversation, fed by a registered data stream such as a running script or job. Null view removes it."},
+    "expected_revision": {"type": "integer", "minimum": 0},
+    "id": {"type": "string", "pattern": "^[a-zA-Z0-9_.-]{1,48}$"},
+    "view": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "source": {"type": "string", "minLength": 1, "maxLength": 128, "description": "An id from data_sources."},
+            "kind": {"type": "string", "enum": ["progress", "metric", "line", "bars", "table"]},
+            "title": {"type": "string", "minLength": 1, "maxLength": 96},
+            "fields": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1, "maxLength": 64},
+              "maxItems": 12,
+              "description": "Metric names. progress: [done, total]. metric and line: 1 to 3 of one unit. bars: 1 to 12 of one unit. table: up to 12, [] for all."
+            },
+            "anchor": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "turn": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "tool": {"type": "string", "minLength": 1, "maxLength": 128}
+                  },
+                  "required": ["turn", "tool"],
+                  "additionalProperties": false
+                },
+                {"type": "null"}
+              ],
+              "description": "The tool step it stands at. Null is this step."
+            }
+          },
+          "required": ["source", "kind", "title", "fields", "anchor"],
+          "additionalProperties": false
+        },
+        {"type": "null"}
+      ]
+    }
+  },
+  "required": ["action", "expected_revision", "id", "view"],
+  "additionalProperties": false
+}

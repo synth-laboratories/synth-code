@@ -47,7 +47,7 @@ one workspace. An effect that a client proposed itself always waits for you.
 | Send a prompt and follow its result | `send_message` with a stable `input_id`, then `input_result` |
 | Intervene in a turn | `steer_turn`, `cancel_turn` |
 | Review and refuse effects | `pending_approvals`, then `decide_effect` with the reviewed digest. It approves only while you allow it. |
-| Invoke another native operation | `session_command` with its wire operation name and argument object. Use `execute` with an approved effect ID to apply it. |
+| Invoke another native operation | `session_command` with its wire operation name and argument object. Use `execute` with an approved effect ID to apply it. Your settings, models and folders are refused with `person_command_required`. |
 
 Journal sequence numbers and Glyph source cursors belong to their respective streams.
 Closing an MCP client leaves the daemon and the run available for another client.
@@ -144,7 +144,8 @@ A repository can't add a server or sign you in: servers and sign-ins live in you
 
 Synth Code keeps its own read/write table for each curated server, so it does not rely on a server describing its own tools.
 
-- **Reads run without asking you.** Listing or reading issues, for example, runs as soon as the agent calls it. The request still leaves your machine and goes to the server.
+- **Reads run without asking you.** Listing or reading issues, for example, runs as soon as the agent calls it. The words of the request leave your machine and go to the server.
+- **A read with a lot to say asks first.** When a read to a server elsewhere carries text that looks like a key or a password, or more than 1,024 bytes of text, you get an approval card with the exact text. Side agents and scripts are refused with `mcp_text_needs_approval`. This catches an accident or a crude attempt. It can't see a secret in ordinary words, or one that is sent in small parts. A server that runs on your machine is not checked.
 - **Writes always ask.** Creating, updating or deleting anything shows an approval card with the server, the tool and the exact arguments. Nothing is written until you approve it.
 - A tool that Synth Code can't classify is treated as a write.
 

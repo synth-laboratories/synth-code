@@ -24,7 +24,7 @@ stale = ["card"]
 
 [guards]
 painted_binding_required = ["view", "approve", "deny", "later", "stale"]
-approve_key = "a"
+approve_key = "at!"
 deny_key = "d"
 # Only a pack offer has it.
 later_key = "l"

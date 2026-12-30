@@ -8,6 +8,7 @@ import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, gettempdir
 from typing import Any
@@ -15,7 +16,7 @@ from typing import Any
 from synth_code_plugins._sdk.backend_process import invoke_backend
 
 from ..edition import Edition
-from ..plugin_sdk.approvals import approves
+from ..plugin_sdk.approvals import ApprovalBook, approves
 from ..plugin_sdk.bundle_models import InstalledPackageRecord
 from ..plugin_sdk.contracts import (
     ApprovalTier,
@@ -23,6 +24,7 @@ from ..plugin_sdk.contracts import (
     ComputeMode,
     WorkspaceAccess,
 )
+from ..plugin_sdk.core_authority import core_authority
 from .active_packages import (
     Activation,
     ActivePackages,
@@ -33,7 +35,15 @@ from .active_packages import (
 )
 from .package_files import PACKAGE_DEPTH_MAX, capture_file
 
-__all__ = ["core_access", "main"]
+__all__ = ["CoreApprovalState", "core_access", "core_approval_state", "legacy_core_approvals", "main"]
+
+
+class CoreApprovalState(StrEnum):
+    """Whether Core may serve a package's read-only tools under the active authority."""
+
+    ACTIVE = "active"
+    REAPPROVAL_REQUIRED = "reapproval_required"
+    UNAVAILABLE = "unavailable"
 
 _MAX_REQUEST = 16 * 1024
 _MAX_REPLY = 64 * 1024
@@ -44,6 +54,22 @@ _WORKER = "synth_code.plugin_runtime._core_tool_worker"
 _SAFE_SUFFIX = {".csv", ".tsv", ".json", ".txt"}
 _PROTECTED_NAME = re.compile(r"credential|secret|token|password|auth|keychain", re.IGNORECASE)
 _READ_CAPABILITIES = frozenset({Capability.WORKSPACE_READ})
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for",
+    "from", "how", "i", "in", "is", "it", "of", "on", "or", "that", "the", "this",
+    "to", "was", "what", "when", "where", "which", "who", "why", "with",
+})
+_CONCEPT_SYNONYMS: dict[str, frozenset[str]] = {
+    "compare": frozenset({
+        "compare", "comparison", "beat", "beats", "beating", "outperform", "outperforms",
+        "better", "worse", "versus", "vs", "diff", "delta", "gain", "regression", "winner",
+    }),
+    "candidate": frozenset({"candidate", "treatment", "variant", "challenger", "arm", "experiment", "campaign", "run"}),
+    "baseline": frozenset({"baseline", "control", "reference", "base", "benchmark", "campaign"}),
+    "proof": frozenset({"proof", "prove", "theorem", "lemma", "lean", "verify", "verified", "formal"}),
+    "search": frozenset({"search", "find", "lookup", "query", "list", "inspect", "show", "read"}),
+    "metrics": frozenset({"metric", "metrics", "score", "scores", "accuracy", "loss", "reward", "result", "results"}),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +78,11 @@ class _Tool:
     description: str
     package: Path
     source: bytes | None
+    authority: str
+    tool_name: str
+    summary: str
+    aliases: tuple[str, ...]
+    intents: tuple[str, ...]
 
 
 class _GrantRevoked(ValueError):
@@ -93,6 +124,49 @@ def core_access(workspace: Path, package_id: str, edition: Edition) -> frozenset
         return frozenset()  # A package that cannot be read is not served either.
     reads = {Capability.WORKSPACE_READ.value} if any(tool.binding["read_scope"] for tool in served) else set()
     return frozenset(reads | {f"tool:{tool.binding['tool']}" for tool in served})
+
+
+def legacy_core_approvals(workspace: Path) -> tuple[str, ...]:
+    """Enabled v0.0.8/stale read-only Core packages needing re-approval under the current authority.
+
+    Offline owners (`core_authority == ""`) keep legacy v0.0.8 unscoped approvals active automatically.
+    Signed-in owners fail closed on unscoped/stale entries and get explicit visibility here so UI and
+    migration flows can prompt "Re-approve for Core" without weakening v0.0.9 validation.
+    """
+    try:
+        snapshot = read_activation(workspace)
+        if snapshot is None:
+            return ()
+        store = workspace / ".synth/plugins"
+        authority = core_authority(store)
+        if authority is None:
+            return ()
+        book = ApprovalBook.of_person()
+        current = book.core_revisions(store, snapshot.approvals, authority)
+        active = ActivePackages.decode(workspace, snapshot)
+        pending: list[str] = []
+        with TemporaryDirectory(prefix="synth-core-legacy-") as private:
+            scratch = Path(private).resolve()
+            for name in sorted(active.versions):
+                record = active.records[name]
+                if (name, record.content_digest) in current:
+                    continue
+                if _package_tools(workspace, "legacy", scratch, name, record, snapshot, active.versions, authority):
+                    pending.append(name)
+        return tuple(pending)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return ()
+
+
+def core_approval_state(workspace: Path, package_id: str, edition: Edition) -> CoreApprovalState:
+    """Explicit Core approval state for PACKAGE_ID: active, re-approval required, or unavailable."""
+    if edition is not Edition.PUBLIC:
+        return CoreApprovalState.UNAVAILABLE
+    if core_access(workspace, package_id, edition):
+        return CoreApprovalState.ACTIVE
+    if package_id in legacy_core_approvals(workspace):
+        return CoreApprovalState.REAPPROVAL_REQUIRED
+    return CoreApprovalState.UNAVAILABLE
 
 
 def _decode(data: bytes) -> dict[str, Any]:
@@ -138,7 +212,7 @@ def _handle(request: dict[str, Any]) -> dict[str, Any]:
             candidates = _tools(workspace, request["run"], Path(private))
             return {"ok": True, "tools": [
                 {**item.binding, "description": item.description}
-                for item in candidates if _matches(query, item)
+                for item in _rank_tools(query, candidates)
             ]}
     if op != "call" or set(request) != common | {"binding", "arguments"}:
         raise ValueError("unsupported native plugin operation")
@@ -158,7 +232,8 @@ def _handle(request: dict[str, Any]) -> dict[str, Any]:
         matches = [item for item in candidates if item.binding == binding]
         if len(matches) != 1:
             raise _GrantRevoked("approved tool binding no longer matches")
-        output = _invoke(matches[0], root, arguments, lambda: _require_activation(workspace, snapshot))
+        tool = matches[0]
+        output = _invoke(tool, root, arguments, lambda: _require_activation(workspace, snapshot, tool.authority))
         return {"ok": True, "binding": matches[0].binding, "output": output}
 
 
@@ -180,15 +255,51 @@ def _identifier(value: object) -> bool:
     return isinstance(value, str) and bool(_NAME.fullmatch(value))
 
 
-def _matches(query: str, tool: _Tool) -> bool:
-    words = set(re.findall(r"[a-z0-9]+", query.casefold()))
-    identity_words = set(re.findall(
-        r"[a-z0-9]+", f"{tool.binding['package']} {tool.binding['tool']}".casefold()
-    ))
-    return not words or bool(words.intersection(identity_words))
+def _tokens(text: str) -> frozenset[str]:
+    return frozenset(t for t in re.findall(r"[a-z0-9]+", text.casefold()) if t not in _STOPWORDS)
 
 
-def _require_activation(workspace: Path, expected: Activation | None) -> None:
+def _concepts(tokens: frozenset[str]) -> frozenset[str]:
+    return frozenset(
+        concept for concept, words in _CONCEPT_SYNONYMS.items() if tokens & words
+    )
+
+
+def _score_tool(query: str, words: frozenset[str], tool: _Tool) -> int:
+    """Give each term its strongest match so repeating it across fields cannot inflate rank."""
+    identity = _tokens(f"{tool.binding['package']} {tool.binding['tool']} {tool.tool_name}")
+    aliases = _tokens(" ".join(tool.aliases))
+    intents = _tokens(" ".join(tool.intents))
+    summary = _tokens(tool.summary)
+    description = _tokens(tool.description)
+    concepts = _concepts(identity | aliases | intents | summary | description)
+    score = 5 * len(_concepts(words) & concepts)
+    remaining = words
+    for weight, field in ((10, identity), (8, aliases), (6, intents), (4, summary), (3, description)):
+        score += weight * len(remaining & field)
+        remaining = remaining - field
+    if any(query == alias.strip().casefold() for alias in tool.aliases):
+        score += 30
+    if any(query == intent.strip().casefold() for intent in tool.intents):
+        score += 40
+    return score
+
+
+def _rank_tools(query: str, candidates: list[_Tool]) -> list[_Tool]:
+    """Only tools admitted by the current owner's exact revision grants reach this step."""
+    normalized = query.strip().casefold()
+    words = _tokens(normalized)
+    if not words:
+        return candidates
+    scored = [(_score_tool(normalized, words, item), item) for item in candidates]
+    matched = [(score, item) for score, item in scored if score > 0]
+    matched.sort(key=lambda pair: (-pair[0], pair[1].binding["package"], pair[1].binding["tool"]))
+    return [item for _, item in matched]
+
+
+def _require_activation(workspace: Path, expected: Activation | None, authority: str) -> None:
+    if core_authority(workspace / ".synth/plugins") != authority:
+        raise _GrantRevoked("account changed during tool dispatch")
     if expected is None or read_activation(workspace) != expected:
         raise _GrantRevoked("active plugin state changed before dispatch")
 
@@ -201,27 +312,32 @@ def _tools(
         snapshot = read_activation(workspace)
     if snapshot is None:
         return []
+    store = workspace / ".synth/plugins"
+    authority = core_authority(store)
+    if authority is None:
+        return []
+    approved = ApprovalBook.of_person().core_revisions(store, snapshot.approvals, authority)
     active = ActivePackages.decode(workspace, snapshot)
     versions = active.versions
     candidate_ids = (package_id,) if package_id is not None else sorted(versions)
     tools: list[_Tool] = []
     for name in candidate_ids:
-        if name not in versions:
+        if name not in versions or (name, active.records[name].content_digest) not in approved:
             continue
         try:
             tools.extend(
-                _package_tools(workspace, run, scratch, name, active.records[name], snapshot.incarnation, versions)
+                _package_tools(workspace, run, scratch, name, active.records[name], snapshot, versions, authority)
             )
         except (ValueError, OSError):
-            _require_activation(workspace, snapshot)
+            _require_activation(workspace, snapshot, authority)
             raise
-    _require_activation(workspace, snapshot)
+    _require_activation(workspace, snapshot, authority)
     return tools
 
 
 def _package_tools(
     workspace: Path, run: str, scratch: Path, name: str, record: InstalledPackageRecord,
-    incarnation: tuple[int, int, int], installed: dict[str, str],
+    snapshot: Activation, installed: dict[str, str], authority: str,
 ) -> list[_Tool]:
     if (
         record.plugin_id != name
@@ -284,14 +400,22 @@ def _package_tools(
         identity = {
             "workspace": str(workspace), "run": run, "tool": tool_id,
             "install": record.to_dict(), "scope": paths,
-            "activation_incarnation": incarnation,
+            "activation_incarnation": snapshot.incarnation,
+            "core_authority": authority,
+            "approval_incarnation": snapshot.approval_incarnation,
             "source_sha256": None if content is None else _hash(content),
         }
         binding = {
             "package": name, "install_identity": _hash(_canonical(identity)),
             "revision": record.content_digest, "tool": tool_id, "read_scope": paths,
         }
-        tools.append(_Tool(binding, tool.description[:512], package, content))
+        agent = manifest.agent
+        aliases = tuple(dict.fromkeys((*tool.aliases, *(agent.aliases if agent else ()))))
+        intents = tuple(dict.fromkeys((*tool.intents, *(agent.intents if agent else ()))))
+        tools.append(_Tool(
+            binding, tool.description[:512], package, content, authority,
+            tool.name, agent.summary if agent else "", aliases, intents,
+        ))
     return tools
 
 
@@ -341,6 +465,7 @@ def _invoke(
         },
         timeout=10, read_paths=tuple(mounts), writable_state=False,
     )
+    authorize()
     if staged_source is not None and "source_path" in result:
         if result["source_path"] != staged_source:
             raise ValueError("tool returned a different input path")

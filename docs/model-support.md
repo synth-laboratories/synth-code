@@ -15,11 +15,36 @@ The models built into this version. `/model` shows the ones your account can use
 
 | Model | Model id | Price | Context | You can send | Effort | Effort change applies | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| GPT-6.2 Sol (default) | `gpt-6.2-sol` | ChatGPT subscription | 1,050,000 tokens | text, image | Low, Medium (default), High, XHigh | next turn | In service |
-| GPT-5.3 Codex | `gpt-5.3-codex` | ChatGPT subscription | 400,000 tokens | text, image | Low, Medium (default), High, XHigh | after compaction | Being retired |
-| GPT-5.4 | `gpt-5.4` | ChatGPT subscription | 1,050,000 tokens | text, image | Low, Medium (default), High, XHigh | after compaction | In service |
-| GPT-6 Luna | `gpt-6-luna` | ChatGPT subscription | 1,050,000 tokens | text, image | Low, Medium (default), High, XHigh | after compaction | In service |
-| GPT-6.1 Terra | `gpt-6.1-terra` | ChatGPT subscription | 1,050,000 tokens | text, image | Low, Medium (default), High, XHigh | after compaction | In service |
-| GPT-6.3 Astra | `gpt-6.3-astra` | ChatGPT subscription | 1,050,000 tokens | text, image | Low, Medium (default), High, XHigh | next turn | In service |
+| GPT-6.3 Astra (default) | `gpt-6.3-astra` | ChatGPT subscription | 1,050,000 tokens | text, image | None, Low, Medium (default), High, XHigh, Max | next turn | In service |
+| GPT-5.3 Codex | `gpt-5.3-codex` | ChatGPT subscription | 400,000 tokens | text, image | None, Low, Medium (default), High, XHigh, Max | after compaction | Being retired |
+| GPT-5.4 | `gpt-5.4` | ChatGPT subscription | 1,050,000 tokens | text, image | None, Low, Medium (default), High, XHigh, Max | after compaction | In service |
+| GPT-6 Luna | `gpt-6-luna` | ChatGPT subscription | 1,050,000 tokens | text, image | None, Low, Medium (default), High, XHigh, Max | after compaction | In service |
+| GPT-6.1 Terra | `gpt-6.1-terra` | ChatGPT subscription | 1,050,000 tokens | text, image | None, Low, Medium (default), High, XHigh, Max | after compaction | In service |
+| GPT-6.2 Sol | `gpt-6.2-sol` | ChatGPT subscription | 1,050,000 tokens | text, image | None, Low, Medium (default), High, XHigh, Max | next turn | In service |
 | GPT-5 Mini | `gpt-5-mini` | ChatGPT subscription | 400,000 tokens | text, image | no setting | no setting | Retired |
 | GPT-5.2 Codex | `gpt-5.2-codex` | ChatGPT subscription | 400,000 tokens | text, image | no setting | no setting | Retired |
+
+## Morph
+
+| Model | Model id | Price | Context | You can send | Effort | Effort change applies | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Morph DeepSeek V4.1 (default) | `morph-dsv41flash-1214` | Your key | 131,072 tokens | text | None, Minimal, Low, Medium (default), High, XHigh, Max | after compaction | In service |
+| Morph DeepSeek V4.1 Fast | `morph-dsv41flash-1214-fast` | Your key | 131,072 tokens | text | None, Minimal, Low, Medium (default), High, XHigh, Max | after compaction | In service |
+| Morph GLM 5.3 744B | `morph-glm53-744b` | Your key | 131,072 tokens | text | None, Minimal, Low, Medium (default), High, XHigh, Max | after compaction | In service |
+| Morph GLM 5.3 744B Fast | `morph-glm53-744b-fast` | Your key | 131,072 tokens | text | None, Minimal, Low, Medium (default), High, XHigh, Max | after compaction | In service |
+| Morph Kimi K3.1 | `morph-kimik31` | Your key | 131,072 tokens | text | None, Minimal, Low, Medium (default), High, XHigh, Max | after compaction | In service |
+| Morph Kimi K3.1 Fast | `morph-kimik31-fast` | Your key | 131,072 tokens | text | None, Minimal, Low, Medium (default), High, XHigh, Max | after compaction | In service |
+| Morph Qwen 4 35B | `morph-qwen4-35b-a3b` | Your key | 131,072 tokens | text | None, Minimal, Low, Medium (default), High, XHigh, Max | after compaction | In service |
+
+## Reflection
+
+| Model | Model id | Price | Context | You can send | Effort | Effort change applies | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Beam 1.0 (default) | `Beam-501B-A23B` | Your key | 1,048,576 tokens | text | Low, Medium, High, XHigh, Max (default) | after compaction | In service |
+
+## On-device
+
+| Model | Model id | Price | Context | You can send | Effort | Effort change applies | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Inkling 2 Mini (on this Mac) (default) | `Inkling-2-Mini-UD-Q4_K_M` | Local | not reported | text | Low (default), Medium, High | after compaction | In service |
+| Inkling 2 Mini DFlash2 (on this Mac) | `Inkling-2-Mini-DFlash2` | Local | 1,048,576 tokens | text | no setting | no setting | Retired |

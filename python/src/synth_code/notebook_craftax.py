@@ -8,11 +8,11 @@ import math
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from statistics import mean, stdev
+from statistics import mean
 from typing import Any
 
 from .limits import LIMITS
-from .notebook_paired import paired_delta
+from .notebook_paired import paired_delta, standard_error
 
 __all__ = ["CraftaxImportError", "compare_retained", "import_retained"]
 
@@ -261,7 +261,7 @@ def compare_retained(raw: dict, source: str = "") -> dict:
             "rounded": sum(row["delta"] != row["raw_delta"] for row in pairs),
         },
         "mean_delta": average,
-        "standard_error": stdev(differences) / math.sqrt(len(pairs)) if len(pairs) > 1 else None,
+        "standard_error": standard_error(differences),
         "denominator": len(pairs),
         "complete_pairs": len(pairs),
         "rows": pairs,

@@ -6,15 +6,16 @@ import base64
 import csv
 import hashlib
 import importlib.metadata as importlib_metadata
-import io
 import os
 import stat
+import subprocess
 import sys
 import sysconfig
 from pathlib import Path, PurePosixPath
 
 from .limits import LIMITS
 from .notebook_handoff import _privacy_issues
+from .notebook_handoff_export import _decompress_flate_bounded, _pdf_streams
 from .notebook_paper import PaperError
 from .pdf_wheel import PDF_WHEEL, PdfWheelRefusal, PdfWheelRefused
 
@@ -26,7 +27,11 @@ _MAX_PAGES = LIMITS.notebook_pdf_max_pages
 
 
 def _bundled_wheel_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "vendor" / PDF_WHEEL.filename
+    package = Path(__file__).resolve().parent
+    installed = package / "desktop_src" / "NotebookVendor" / PDF_WHEEL.filename
+    if installed.exists() or installed.is_symlink():
+        return installed
+    return package.parents[1] / "vendor" / PDF_WHEEL.filename
 
 
 def wheel() -> Path:
@@ -142,85 +147,49 @@ def verify_installed_pypdf(*, search_paths: list[str] | None = None) -> Path | N
     return dist_root
 
 
-def _resolve_pypdf_source() -> Path:
-    if "SYNTH_NOTEBOOK_PDF_WHEEL" in os.environ:
-        return wheel()
-    if os.path.lexists(_bundled_wheel_path()):
-        return wheel()
-    installed = verify_installed_pypdf()
-    if installed is None:
-        raise PaperError("static PDF tool unavailable")
-    return installed
-
-
-def _evict_mismatched_pypdf(expected_prefix: Path) -> None:
-    existing = sys.modules.get("pypdf")
-    if existing is None:
-        return
-    origin = getattr(existing, "__file__", None)
-    if not isinstance(origin, str) or not Path(origin).is_relative_to(expected_prefix):
-        for key in [name for name in sys.modules if name == "pypdf" or name.startswith("pypdf.")]:
-            sys.modules.pop(key, None)
+def _verify_bounded_pdf_streams(content: bytes, limit: int) -> None:
+    """Reject FlateDecode zip-bombs before starting the isolated parser."""
+    total_expanded = 0
+    for stream, is_flate in _pdf_streams(content):
+        if not is_flate:
+            continue
+        expanded = _decompress_flate_bounded(stream, limit - total_expanded)
+        if expanded is None:
+            raise ValueError("Flate expansion limit")
+        total_expanded += len(expanded)
 
 
 def static_copy(content: bytes) -> bytes:
-    """Import only page content, retaining selectable text and vector figures.
+    """Process only with the pinned wheel in an isolated interpreter.
 
-    A new file is mandatory. The unmodified PDF and its SyncTeX map stay
-    associated with the original build. This path never opens imported PDFs.
+    The local RECORD diagnostic cannot establish a library's provenance.
+    Keep the original build and its SyncTeX map separate from this copy.
     """
     if len(content) > _MAX_BYTES:
         raise PaperError("PDF exceeds static copy limit")
-    source_path = _resolve_pypdf_source().resolve()
-    source = str(source_path)
-    _evict_mismatched_pypdf(source_path)
-    sys.path.insert(0, source)
     try:
-        import pypdf
-        from pypdf import PdfReader, PdfWriter
-        from pypdf.errors import PyPdfError
-
-        origin = getattr(pypdf, "__file__", None)
-        if (
-            getattr(pypdf, "__version__", None) != _REQUIRED_VERSION
-            or not isinstance(origin, str)
-            or not Path(origin).is_relative_to(source_path)
-        ):
-            raise PaperError("static PDF tool verification failed")
-        try:
-            reader = PdfReader(io.BytesIO(content), strict=True)
-            if reader.is_encrypted or not 0 < len(reader.pages) <= _MAX_PAGES:
-                raise PaperError("unsupported static PDF")
-            writer = PdfWriter()
-            for page in reader.pages:
-                writer.add_page(
-                    page,
-                    excluded_keys=(
-                        "/Annots",
-                        "/AA",
-                        "/Metadata",
-                        "/PieceInfo",
-                        "/PresSteps",
-                        "/Trans",
-                        "/AF",
-                        "/Dur",
-                        "/Thumb",
-                    ),
-                )
-            writer.metadata = None
-            stream = io.BytesIO()
-            writer.write(stream)
-            result = stream.getvalue()
-            if len(result) > _MAX_BYTES or _privacy_issues("selected.pdf", result):
-                raise PaperError("static PDF needs further privacy review")
-            check = PdfReader(io.BytesIO(result), strict=True)
-            if check.metadata or len(reader.pages) != len(check.pages):
-                raise PaperError("static PDF verification failed")
-            return result
-        except PyPdfError as exc:
-            raise PaperError("static PDF could not be prepared") from exc
-    finally:
-        if sys.path and sys.path[0] == source:
-            sys.path.pop(0)
-        elif source in sys.path:
-            sys.path.remove(source)
+        _verify_bounded_pdf_streams(content, _MAX_BYTES)
+    except ValueError as exc:
+        raise PaperError("PDF exceeds static copy limit or has ambiguous stream boundaries") from exc
+    try:
+        worker = Path(__file__).with_name("notebook_pdf_worker.py").resolve(strict=True)
+        source = wheel().resolve(strict=True)
+    except OSError as exc:
+        raise PaperError("static PDF worker unavailable") from exc
+    command = [
+        sys.executable, "-I", "-S", "-B", str(worker), str(source), PDF_WHEEL.sha256,
+        _REQUIRED_VERSION, str(_MAX_BYTES), str(_MAX_PAGES),
+    ]
+    try:
+        result = subprocess.run(
+            command, input=content, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={}, cwd=worker.parent, check=False,
+            timeout=LIMITS.notebook_pdf_static_copy_timeout_seconds,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PaperError("static PDF worker unavailable or timed out") from exc
+    if result.returncode or not result.stdout.startswith(b"%PDF-"):
+        raise PaperError("static PDF could not be prepared within resource limits")
+    if len(result.stdout) > _MAX_BYTES or _privacy_issues("selected.pdf", result.stdout):
+        raise PaperError("static PDF needs further privacy review")
+    return result.stdout

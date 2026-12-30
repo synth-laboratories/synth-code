@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
+import tempfile
 from pathlib import Path
+
+_MAX_PERSONA_BYTES = 64 * 1024
+_MAX_OPENING_BYTES = 256 * 1024
 
 SKILL = (
     Path(__file__).parent / "rune_assets/vendor/socratic-tutor/SKILL.md"
-).read_text()
+).read_text(encoding="utf-8")
 SYSTEM = (
     SKILL
     + r"""
@@ -134,11 +141,41 @@ optional fields, never Markdown fences. Schema:
 )
 
 
+def _read_bounded_utf8(path: Path, *, max_bytes: int) -> str | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink for {path.name}") from exc
+        if exc.errno in (errno.ENOTDIR, errno.EISDIR):
+            return None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Refusing non-regular file for {path.name}")
+        if info.st_size > max_bytes:
+            raise ValueError(f"{path.name} exceeds {max_bytes} byte limit")
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{path.name} exceeds {max_bytes} byte limit")
+    return raw.decode("utf-8")
+
+
 def system_prompt(directory):
-    profile = directory / "persona.md"
-    if not profile.is_file():
+    profile = Path(directory) / "persona.md"
+    text = _read_bounded_utf8(profile, max_bytes=_MAX_PERSONA_BYTES)
+    if text is None:
         return SYSTEM
-    return SYSTEM + "\n\n" + profile.read_text(encoding="utf-8")
+    return SYSTEM + "\n\n" + text
 
 
 STAGES = (
@@ -161,12 +198,13 @@ def saved_opening(payload, directory):
         or payload.get("flagged_turn") is not None
     ):
         return None
-    digest = hashlib.sha256(payload["latex"].encode()).hexdigest()
-    path = directory / "openings" / f"{digest}.txt"
-    if not path.is_file():
-        return None
-    text = path.read_bytes().decode()
-    if not text.strip():
+    openings_dir = Path(directory) / "openings"
+    if openings_dir.is_symlink():
+        raise ValueError("Refusing symlink for openings")
+    digest = hashlib.sha256(payload["latex"].encode("utf-8")).hexdigest()
+    path = openings_dir / f"{digest}.txt"
+    text = _read_bounded_utf8(path, max_bytes=_MAX_OPENING_BYTES)
+    if text is None or not text.strip():
         return None
     return {
         "reply": text,
@@ -250,8 +288,11 @@ and hints in closed-book questions. The manuscript is the document in latex.
 
 
 def pi_text(payload, prompt, model, effort, directory):
+    executable = shutil.which("pi")
+    if executable is None or not Path(executable).is_absolute():
+        raise RuntimeError("Rune requires Pi on an absolute PATH")
     command = [
-        "/opt/homebrew/bin/pi",
+        executable,
         "--provider",
         "openai-codex",
         "--model",
@@ -267,23 +308,33 @@ def pi_text(payload, prompt, model, effort, directory):
         "--no-session",
         "--print",
         "--system-prompt",
-        prompt,
     ]
     env = {k: os.environ[k] for k in ("HOME", "USER", "LANG") if k in os.environ}
-    env.update(PATH="/opt/homebrew/bin:/usr/bin:/bin", TMPDIR=str(directory))
-    result = subprocess.run(
-        command,
-        check=False,
-        input=json.dumps(payload, ensure_ascii=False),
-        text=True,
-        capture_output=True,
-        timeout=180,
-        env=env,
-        cwd=directory,
-    )
+    env.update(PATH=f"{Path(executable).parent}:/usr/bin:/bin", TMPDIR=str(directory))
+    # Pi accepts a file path here. Keep private persona text out of process listings.
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=Path(directory).resolve(), suffix=".md"
+    ) as prompt_file:
+        prompt_file.write(prompt)
+        prompt_file.flush()
+        result = subprocess.run(
+            [*command, prompt_file.name],
+            check=False,
+            input=json.dumps(payload, ensure_ascii=False),
+            text=True,
+            capture_output=True,
+            timeout=180,
+            env=env,
+            cwd=directory,
+        )
     if result.returncode:
+        # Diagnostics may echo private model input. Expose only known error categories.
+        diagnostic = (result.stderr or "").lower()
+        categories = ("model quota exceeded", "rate limit", "authentication failed", "connection refused")
+        category = next((label for label in categories if label in diagnostic), None)
+        suffix = f": {category}" if category else ""
         raise RuntimeError(
-            f"Rune Pi request failed for {model} (exit {result.returncode})"
+            f"Rune Pi request failed for {model} (exit {result.returncode}){suffix}"
         )
     if not result.stdout.strip():
         raise RuntimeError(f"{model} returned no text")

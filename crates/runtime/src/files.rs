@@ -6,7 +6,7 @@ use std::{
     ffi::{CStr, CString},
     fs::File,
     io::Read,
-    os::fd::{AsRawFd, FromRawFd},
+    os::{fd::{AsRawFd, FromRawFd}, unix::fs::MetadataExt},
     path::{Component, Path},
 };
 
@@ -111,6 +111,9 @@ pub(super) fn path_error(error: std::io::Error) -> anyhow::Error {
             DomainRefusalCode::TargetSymlinkDenied,
             "target_is_not_symlink",
         )
+    } else if error.raw_os_error() == Some(libc::ENOTDIR) {
+        // A link to a folder, or a file, in the middle of the path.
+        (DomainRefusalCode::InvalidTarget, "parent_is_an_unlinked_folder")
     } else {
         return error.into();
     };
@@ -118,39 +121,40 @@ pub(super) fn path_error(error: std::io::Error) -> anyhow::Error {
 }
 
 pub(super) fn target(name: &str) -> Result<(File, CString)> {
-    validate_target(name, DomainRefusalCode::InvalidTarget, None)?;
-    let mut parts = name.split('/').collect::<Vec<_>>();
-    let leaf = CString::new(parts.pop().context("empty_target")?)?;
-    let mut dir = File::open(".")?;
-    for part in parts {
-        dir = open_at(
-            &dir,
-            &CString::new(part)?,
-            libc::O_RDONLY | libc::O_DIRECTORY,
-        )
-        .map_err(path_error)?;
-    }
-    Ok((dir, leaf))
+    refuse_off_limits(Path::new(name))?;
+    target_below(File::open(".")?, name, false, None)
 }
 /// [`target`] for an approved create: missing intermediate directories are made (`0o755` less
 /// umask), because the card names the full path and its parents are part of what the owner
 /// approved. Every component is still opened `O_NOFOLLOW | O_DIRECTORY`, so a symlinked or
 /// non-directory parent refuses exactly as in [`target`].
 pub(super) fn target_creating(name: &str) -> Result<(File, CString)> {
+    refuse_off_limits(Path::new(name))?;
+    target_below(File::open(".")?, name, true, None)
+}
+/// The parent directory of NAME below ROOT, and its file name. With DEVICE, a folder on another
+/// volume refuses: one can be mounted inside the folder that the person gave.
+pub(crate) fn target_below(root: File, name: &str, create: bool, device: Option<u64>) -> Result<(File, CString)> {
     validate_target(name, DomainRefusalCode::InvalidTarget, None)?;
     let mut parts = name.split('/').collect::<Vec<_>>();
     let leaf = CString::new(parts.pop().context("empty_target")?)?;
-    let mut dir = File::open(".")?;
+    let mut dir = root;
     for part in parts {
         let part = CString::new(part)?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY;
         dir = match open_at(&dir, &part, flags) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
                 mkdir_at(&dir, &part)?;
                 open_at(&dir, &part, flags).map_err(path_error)?
             }
             opened => opened.map_err(path_error)?,
         };
+        if let Some(device) = device {
+            ensure!(
+                dir.metadata()?.dev() == device,
+                DomainRefusalCode::InvalidTarget.required(None, "target_on_folder_volume")
+            );
+        }
     }
     Ok((dir, leaf))
 }
@@ -294,7 +298,12 @@ pub(crate) struct ReadFile<'a> {
 
 pub fn read(name: &str) -> Result<ReadFile<'_>> {
     let (dir, leaf) = target(name)?;
-    let data = read_at(&dir, &leaf)?;
+    read_below(&dir, &leaf, name)
+}
+
+/// The text of LEAF in the opened folder DIR; NAME is what the reader called it.
+pub(crate) fn read_below<'a>(dir: &File, leaf: &CStr, name: &'a str) -> Result<ReadFile<'a>> {
+    let data = read_at(dir, leaf)?;
     let digest = format!("{:x}", Sha256::digest(&data));
     Ok(ReadFile {
         name,
@@ -411,12 +420,33 @@ fn read_external_bytes(canonical_path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Refuse PATH when it is in a folder the person put off limits, also after its card was approved.
+pub(crate) fn refuse_off_limits(path: &Path) -> Result<()> {
+    match crate::off_limits::refused(path) {
+        Some(_) => Err(DomainRefusalCode::OffLimits.required(None, "target_not_off_limits").into()),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a direct read of a person's notebooks. PATH may be relative; one that is not there is left
+/// to the read itself.
+pub(crate) fn refuse_notebook(path: &Path) -> Result<()> {
+    match std::fs::canonicalize(path) {
+        Ok(real) if crate::notebook_privacy::is_private(&real) => {
+            Err(DomainRefusalCode::HiddenTargetRefused.required(None, "target_not_hidden").into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Resolve an explicit absolute path for `read_file` / `count_bytes`. A missing file refuses as
 /// `target_not_found`; a path inside the workspace comes back workspace-relative; any other
 /// path comes back canonical, for `read_external` or `read_external_range`.
 pub(crate) fn resolve_external(raw: &str) -> Result<ExternalReadTarget> {
     validate_external_path(raw)?;
     let canonical = std::fs::canonicalize(raw).map_err(path_error)?;
+    refuse_off_limits(&canonical)?;
+    refuse_notebook(&canonical)?;
     let canonical_str = canonical
         .to_str()
         .ok_or_else(|| DomainRefusalCode::InvalidTarget.required(None, "external_path_utf8"))?
@@ -456,15 +486,15 @@ pub(crate) fn read_external_json_index(canonical_path: &str, index: u64) -> Resu
     )
 }
 
-/// Deliver a `read_external` card proposed before SYN-6688: re-read the exact canonical file
-/// and verify its SHA-256 still matches the approved proposal. Nothing proposes these cards
-/// any more; ones already in a journal still deliver.
+/// Deliver a `read_external` card: re-read the exact canonical file and verify its SHA-256 still
+/// matches the approved proposal.
 pub(crate) fn read_external_pinned(
     canonical_path: &str,
     expected_sha256: &str,
 ) -> Result<ExternalReadFile> {
     validate_external_path(canonical_path)?;
     let resolved = std::fs::canonicalize(canonical_path).map_err(path_error)?;
+    refuse_off_limits(&resolved)?;
     let resolved_str = resolved
         .to_str()
         .ok_or_else(|| DomainRefusalCode::InvalidTarget.required(None, "external_path_utf8"))?;
@@ -487,8 +517,8 @@ pub enum Action {
     Create,
     Replace,
     CountBytes,
-    /// A read/count of a file outside the workspace, approval-gated before SYN-6688 (2026-12-10).
-    /// Nothing proposes it now; journaled ones still deliver through `read_external_pinned`.
+    /// One read of one credential file (`credential_read`), or, in a journal from before SYN-6688
+    /// (2026-12-10), of any file outside the workspace. Delivered by `read_external_pinned`.
     ReadExternal,
     HillclimbLaunch,
     GlyphMount,
@@ -513,6 +543,18 @@ pub enum Action {
     /// An approval-gated shell command run as a confined detached job (SYN-6712); delivery
     /// starts `synth_code.command_launch` through the retained effect root (not a file write).
     CommandRun,
+    /// An approval-gated Temper or Jesterky swarm launch (paid spend); delivery spawns the
+    /// detached swarm worker and wakes Core on completion.
+    SwarmLaunch,
+    /// An approval-gated subagent concurrency/per-run cap expansion for the active run; delivery
+    /// commits inside the journal transaction without touching the filesystem.
+    ExpandCapacity,
+    /// An approval-gated launch of an isolated outside boxed agent (`codex`, `mirror`, `grok-build`).
+    BoxAgentLaunch,
+    /// A change that lets more companies get the project's text (`security_change`, SUB-1523).
+    SecurityChange,
+    /// A push, an issue, a comment or a pull request that code makes with the person's key (`outside_write`, SUB-1527).
+    OutsideWrite,
 }
 
 impl Action {
@@ -527,7 +569,7 @@ impl Action {
     /// client that wants one uses the command made for it.
     pub(crate) fn needs_a_turn(&self) -> bool {
         match self {
-            Self::AgentProfile | Self::MonitorProbe | Self::Automation | Self::McpCall | Self::PluginRead | Self::ReadExternal => true,
+            Self::AgentProfile | Self::MonitorProbe | Self::Automation | Self::McpCall | Self::PluginRead | Self::ReadExternal | Self::SwarmLaunch | Self::ExpandCapacity | Self::BoxAgentLaunch | Self::SecurityChange | Self::OutsideWrite => true,
             Self::HillclimbLaunch | Self::GlyphMount | Self::WorkspaceEvaluate | Self::EnablePack | Self::ScriptLaunch => true,
             Self::Create | Self::Replace | Self::CountBytes | Self::WorkspaceCompare | Self::MemoryAdopt | Self::CommandRun => false,
         }
@@ -535,6 +577,6 @@ impl Action {
 
     /// Delivered inside the settling journal transaction, never on the filesystem.
     pub(crate) fn is_journal(&self) -> bool {
-        matches!(self, Self::AgentProfile | Self::MonitorProbe | Self::Automation | Self::MemoryAdopt)
+        matches!(self, Self::AgentProfile | Self::MonitorProbe | Self::Automation | Self::MemoryAdopt | Self::ExpandCapacity)
     }
 }

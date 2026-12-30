@@ -13,7 +13,7 @@ final class NotebookLeanWatch {
   static let longest: DispatchTimeInterval = .seconds(2)
   /// Folders in which nothing of the Proof page looks: both the list of files (`notebook_files.py`) and the
   /// walk over the declarations (`notebook_theory_graph.py`) leave them out, and folders with a leading dot.
-  static let omitted: Set<String> = ["node_modules", "__pycache__", "build"]
+  static let omitted: Set<String> = ["node_modules", "__pycache__", "build", "target"]
 
   /// The folder that was asked for.
   let folder: String
@@ -84,6 +84,7 @@ extension NotebookController {
     let bound = generation
     leanWatch = try NotebookLeanWatch(root: folder) { [weak self] in
       self?.inspector.send(["type": "stale", "generation": bound])
+      self?.workspace.reloadIfClean()
     }
   }
 

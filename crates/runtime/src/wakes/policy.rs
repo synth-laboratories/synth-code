@@ -16,11 +16,14 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, anyhow};
-use engine_core::lifecycle::Run as RunLifecycle;
+use engine_core::lifecycle::{MAX_REACTION_DEPTH, ReactionDepth, Run as RunLifecycle};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
-use super::{Condition, SignalSource, WakeState, latest_seq, register, rearm::CADENCE_KEY};
+use super::{
+    Condition, SignalSource, Trigger, WAKE_FIRED, WakeState, WokenBy, latest_seq, register,
+    rearm::CADENCE_KEY,
+};
 use crate::journal::append_explicit;
 use crate::profile_agents::{self, AgentEntry, Cadence, ToolCatalog, store};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
@@ -76,6 +79,144 @@ pub(super) fn allows_signal(
             return Ok(false);
         }
     }
+    Ok(true)
+}
+
+/// Signal filter with journal context: in addition to [`allows_signal`], suppresses automatic
+/// `signal:turn.settled:core` wakes for Manager-initiated Core turns so Core <-> Manager cannot
+/// enter an unbounded feedback loop.
+pub(super) fn allows_signal_in_tx(
+    tx: &Transaction<'_>,
+    run: &str,
+    seq: i64,
+    role: &str,
+    key: &str,
+    source: &SignalSource,
+    payload: &str,
+) -> Result<bool> {
+    if !allows_signal(role, key, source, payload)? {
+        return Ok(false);
+    }
+    if role == "manager"
+        && key.strip_prefix(SIGNAL_KEY_PREFIX) == Some("turn.settled:core")
+        && matches!(source, SignalSource::TurnSettled { role } if role == "core")
+    {
+        let turn_id: Option<String> = tx
+            .query_row(
+                "SELECT m.turn FROM fact_metadata m WHERE m.run=?1 AND m.seq=?2",
+                params![run, seq],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(turn_id) = turn_id
+            && super::core_manager::limits_reach(tx, run, &turn_id)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Sequence of the most recent owner-authored `input.received` in `run`, or `0` if none.
+fn last_owner_input_seq(tx: &Transaction<'_>, run: &str) -> Result<i64> {
+    Ok(tx.query_row(
+        "SELECT coalesce(max(e.seq), 0)
+         FROM events e
+         LEFT JOIN fact_metadata m ON m.run=e.run AND m.seq=e.seq
+         WHERE e.run=?1
+           AND e.kind='input.received'
+           AND coalesce(json_extract(m.actor,'$.kind'), 'owner')='owner'
+           AND json_extract(e.payload,'$.sender') IS NULL",
+        [run],
+        |row| row.get(0),
+    )?)
+}
+
+/// Current autonomous reaction depth in `run` since the latest owner input, capped at
+/// [`MAX_REACTION_DEPTH`]. Coalesced/superseded wakes whose queued input was never delivered
+/// do not advance autonomous reaction depth.
+pub(crate) fn reaction_depth(tx: &Transaction<'_>, run: &str) -> Result<ReactionDepth> {
+    let since = last_owner_input_seq(tx, run)?;
+    let not_delivered = engine_core::lifecycle::Input::NotDelivered {
+        reason: engine_core::lifecycle::NonDelivery::Superseded,
+    }
+    .phase();
+    // Rendered, not bound: SQLite uses the partial index `wakes_autonomous_fired` only for matching constants.
+    let fired: i64 = tx.query_row(
+        &format!(
+            "SELECT count(*) FROM events e
+             WHERE e.run=?1 AND e.seq>?2 AND e.kind='{WAKE_FIRED}'
+               AND coalesce(json_extract(e.payload,'$.trigger.deadline.by'),'')!='owner'
+               AND NOT EXISTS(
+                   SELECT 1 FROM input_queue q
+                   WHERE q.run=e.run AND q.message_seq=e.seq AND q.status=?3
+               )"
+        ),
+        params![run, since, not_delivered],
+        |row| row.get(0),
+    )?;
+    let mut depth = ReactionDepth::default();
+    for _ in 0..fired.clamp(0, i64::from(MAX_REACTION_DEPTH)) {
+        let Some(next) = depth.descend() else {
+            break;
+        };
+        depth = next;
+    }
+    Ok(depth)
+}
+
+/// Whether an autonomous wake for `trigger` may fire without exceeding [`MAX_REACTION_DEPTH`].
+/// Explicit owner-triggered wakes (`wake.fire_now`) bypass the autonomous reaction cap.
+pub(crate) fn reaction_depth_allows(
+    tx: &Transaction<'_>,
+    run: &str,
+    trigger: &Trigger,
+) -> Result<bool> {
+    if matches!(trigger, Trigger::Deadline { by: Some(WokenBy::Owner), .. }) {
+        return Ok(true);
+    }
+    Ok(reaction_depth(tx, run)?.descend().is_some())
+}
+
+/// Journal `wake.skipped { reason: "reaction_depth_exceeded" }` once per `(run, role, key)`
+/// after the latest owner input so held wakes do not append duplicate skip facts on later ticks.
+pub(crate) fn skip_reaction_depth_once(
+    tx: &Transaction<'_>,
+    run: &str,
+    role: &str,
+    key: &str,
+    trigger: &Trigger,
+    observed_ms: i64,
+) -> Result<bool> {
+    let since = last_owner_input_seq(tx, run)?;
+    // Rendered, not bound: SQLite uses the partial index `wakes_reaction_depth_skipped` only for matching constants.
+    let skipped = super::stale_card::WAKE_SKIPPED;
+    let already_skipped: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM events
+                 WHERE run=?1 AND seq>?2 AND kind='{skipped}'
+                   AND json_extract(payload,'$.role')=?3
+                   AND json_extract(payload,'$.key')=?4
+                   AND json_extract(payload,'$.reason')='reaction_depth_exceeded'
+             )"
+        ),
+        params![run, since, role, key],
+        |row| row.get(0),
+    )?;
+    if already_skipped {
+        return Ok(false);
+    }
+    super::stale_card::journal_skip(
+        tx,
+        run,
+        role,
+        key,
+        trigger,
+        super::stale_card::SkipReason::ReactionDepthExceeded,
+        observed_ms,
+    )?;
     Ok(true)
 }
 
@@ -373,17 +514,22 @@ pub(crate) fn initial_agents(profile: &crate::profiles::Profile) -> Result<Vec<A
 /// SYN-6299: a configure that leaves the subagents pack on applies its agents (or seeds the
 /// shipped defaults when `agents` is omitted over an empty active set); it is never accepted
 /// and ignored. Before the run is seeded nothing happens here (the seed reads this profile).
-/// Explicit `Some(vec![])` stays empty; an already non-empty set is left intact when `agents`
-/// is omitted. The set already in effect is a no-op. Over an empty set (the pack was off at
-/// start) it applies at once and the ticker arms it as at run start; over a non-empty set it
-/// is staged for the next turn boundary like any agent change.
+/// An explicit empty set stays empty. With the pack on, omitting `agents` keeps a non-empty
+/// roster. With it off, the idle boundary retires the roster and its staged edits together.
+/// The next ticker pass clears those roles' timers and signals before firing any due wake.
 pub(crate) fn configure_agents(db: &Connection, run: &str, profile: &crate::profiles::Profile) -> Result<()> {
-    if !profile.subagents_enabled() {
-        return Ok(());
-    }
     let Some(active) = store::active(db, run)? else {
         return Ok(());
     };
+    let catalog = ToolCatalog::new(crate::tool_registry::catalog_names());
+    if !profile.subagents_enabled() {
+        if !active.agents.is_empty() || !store::working(db, run)?.agents.is_empty() {
+            // Configuration holds the idle boundary. Waiting for another turn would let
+            // the very timer the owner disabled start a new subscription request.
+            store::apply_configured(db, run, &[], &catalog, &store::ChangeActor::User)?;
+        }
+        return Ok(());
+    }
     let defaults;
     let agents = match profile.agents.as_ref() {
         Some(agents) => agents,
@@ -396,7 +542,6 @@ pub(crate) fn configure_agents(db: &Connection, run: &str, profile: &crate::prof
     if &store::working(db, run)?.agents == agents {
         return Ok(());
     }
-    let catalog = ToolCatalog::new(crate::tool_registry::catalog_names());
     let active_jobs: i64 = db.query_row(
         "SELECT count(*) FROM jobs WHERE run=?1 AND phase IN (?2,?3)",
         params![
@@ -446,5 +591,181 @@ fn routine_command_burst_skips_automatic_reviews() -> Result<()> {
             assert!(allows_signal(role,"custom",&SignalSource::GlyphSourceRegistered,&payload)?);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn reaction_depth_circuit_breaker_halts_autonomous_chain_until_owner_input() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("sc-wake-depth-{}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    std::fs::create_dir_all(&dir)?;
+    let mut db = crate::journal::open(&dir)?;
+    db.execute("INSERT INTO runs(run) VALUES('r')", [])?;
+    let tx = db.transaction()?;
+    let trigger = Trigger::Deadline { at_ms: 100, by: Some(WokenBy::Time) };
+    for index in 0..i64::from(MAX_REACTION_DEPTH) {
+        assert!(reaction_depth_allows(&tx, "r", &trigger)?, "depth {index} must be allowed");
+        append_explicit(
+            &tx,
+            "r",
+            WAKE_FIRED,
+            index,
+            json!({"key": format!("k-{index}"), "role": "manager", "trigger": &trigger, "observed_at": 100 + index}),
+            FactMetadata {
+                actor: ActorRef::Engine,
+                cause: CauseRef::System("wake"),
+                subject: SubjectId::Wake("k"),
+                turn: None,
+                kind_version: 1,
+            },
+        )?;
+    }
+    assert_eq!(reaction_depth(&tx, "r")?.occupied(), MAX_REACTION_DEPTH);
+    assert!(!reaction_depth_allows(&tx, "r", &trigger)?, "autonomous wake at MAX_REACTION_DEPTH must be blocked");
+    assert!(
+        reaction_depth_allows(&tx, "r", &Trigger::Deadline { at_ms: 200, by: Some(WokenBy::Owner) })?,
+        "explicit owner wake.fire_now must bypass autonomous depth cap"
+    );
+    assert!(skip_reaction_depth_once(&tx, "r", "manager", "cadence", &trigger, 200)?);
+    assert!(!skip_reaction_depth_once(&tx, "r", "manager", "cadence", &trigger, 201)?);
+    // A new owner `input.received` resets autonomous reaction depth to 0.
+    let latest = latest_seq(&tx, "r")?;
+    append_explicit(
+        &tx,
+        "r",
+        "input.received",
+        latest,
+        json!({"id": "owner-1", "target": "core", "parts": [{"type": "text", "text": "continue"}]}),
+        FactMetadata {
+            actor: ActorRef::Owner,
+            cause: CauseRef::System("owner"),
+            subject: SubjectId::Run("r"),
+            turn: None,
+            kind_version: 1,
+        },
+    )?;
+    assert_eq!(reaction_depth(&tx, "r")?.occupied(), 0);
+    assert!(reaction_depth_allows(&tx, "r", &trigger)?);
+    tx.commit()?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn manager_turn_settled_signal_skips_manager_initiated_core_turns() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("sc-wake-loop-{}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    std::fs::create_dir_all(&dir)?;
+    let mut db = crate::journal::open(&dir)?;
+    db.execute("INSERT INTO runs(run) VALUES('r')", [])?;
+    let tx = db.transaction()?;
+    let wake_seq = append_explicit(
+        &tx,
+        "r",
+        WAKE_FIRED,
+        0,
+        json!({"key": super::core_manager::KEY, "role": "core", "trigger": {"signal": {"kind": "agent.message", "seq": 1}}, "observed_at": 1}),
+        FactMetadata {
+            actor: ActorRef::Engine,
+            cause: CauseRef::System("wake"),
+            subject: SubjectId::Wake(super::core_manager::KEY),
+            turn: None,
+            kind_version: 1,
+        },
+    )?;
+    let reserved_seq = append_explicit(
+        &tx,
+        "r",
+        "turn.reserved",
+        wake_seq,
+        json!({"id": "woken-1", "role": "core"}),
+        FactMetadata {
+            actor: ActorRef::Engine,
+            cause: CauseRef::Turn("woken-1"),
+            subject: SubjectId::Turn("woken-1"),
+            turn: Some("woken-1"),
+            kind_version: 1,
+        },
+    )?;
+    let finished_payload = r#"{"outcome":{"kind":"completed"}}"#;
+    let finished_seq = append_explicit(
+        &tx,
+        "r",
+        "turn.finished",
+        reserved_seq,
+        json!({"outcome": {"kind": "completed"}}),
+        FactMetadata {
+            actor: ActorRef::Engine,
+            cause: CauseRef::Turn("woken-1"),
+            subject: SubjectId::Turn("woken-1"),
+            turn: Some("woken-1"),
+            kind_version: 1,
+        },
+    )?;
+    let source = SignalSource::TurnSettled { role: "core".to_owned() };
+    assert!(
+        !allows_signal_in_tx(&tx, "r", finished_seq, "manager", "signal:turn.settled:core", &source, finished_payload)?,
+        "Manager must not auto-wake on a Core turn started by message:manager"
+    );
+    tx.commit()?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn policy_reaction_depth_queries_use_partial_indexes() -> Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("sc-wake-idx-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let db = crate::journal::open(&dir)?;
+    let plan = |sql: &str| -> Result<String> {
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let lines = stmt
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(lines.join("\n"))
+    };
+    let owner_plan = plan(
+        "SELECT coalesce(max(e.seq), 0)
+         FROM events e
+         LEFT JOIN fact_metadata m ON m.run=e.run AND m.seq=e.seq
+         WHERE e.run='r'
+           AND e.kind='input.received'
+           AND coalesce(json_extract(m.actor,'$.kind'), 'owner')='owner'
+           AND json_extract(e.payload,'$.sender') IS NULL",
+    )?;
+    assert!(owner_plan.contains("wakes_owner_inputs"), "{owner_plan}");
+
+    let fired_plan = plan(&format!(
+        "SELECT count(*) FROM events e
+         WHERE e.run='r' AND e.seq>0 AND e.kind='{WAKE_FIRED}'
+           AND coalesce(json_extract(e.payload,'$.trigger.deadline.by'),'')!='owner'
+           AND NOT EXISTS(
+               SELECT 1 FROM input_queue q
+               WHERE q.run=e.run AND q.message_seq=e.seq AND q.status='not_delivered'
+           )"
+    ))?;
+    assert!(fired_plan.contains("wakes_autonomous_fired"), "{fired_plan}");
+
+    let skipped = super::stale_card::WAKE_SKIPPED;
+    let skipped_plan = plan(&format!(
+        "SELECT EXISTS(
+             SELECT 1 FROM events
+             WHERE run='r' AND seq>0 AND kind='{skipped}'
+               AND json_extract(payload,'$.role')='manager'
+               AND json_extract(payload,'$.key')='cadence'
+               AND json_extract(payload,'$.reason')='reaction_depth_exceeded'
+         )"
+    ))?;
+    assert!(skipped_plan.contains("wakes_reaction_depth_skipped"), "{skipped_plan}");
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

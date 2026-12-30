@@ -30,6 +30,8 @@ struct AgentIncident: Equatable {
   /// The runtime resumes a paused provider and a blocked check with two different commands.
   enum Recovery: Equatable {
     case signIn(AuthProviderKind)
+    /// The account that a key opens, by the runtime's name for its provider.
+    case connect(String)
     case resumeProvider(String)
     case resumeWork
     case grantAccess
@@ -39,6 +41,7 @@ struct AgentIncident: Equatable {
     var title: String {
       switch self {
       case .signIn: return "Sign in"
+      case .connect: return "Connect"
       case .resumeProvider, .resumeWork: return "Resume"
       case .grantAccess: return "Plugins"
       case .sendAgain: return "Send again"
@@ -64,6 +67,7 @@ struct AgentIncident: Equatable {
     let subject = progress["incident_subject"] ?? ""
     switch (progress["recovery"], kind) {
     case ("sign_in", _): recovery = UsageProvider(subject).map { .signIn($0.auth) }
+    case ("connect", _): recovery = subject.isEmpty ? nil : .connect(subject)
     case ("resume", .unavailable): recovery = subject.isEmpty ? nil : .resumeProvider(subject)
     case ("resume", _): recovery = .resumeWork
     case ("grant_access", _): recovery = .grantAccess
@@ -77,7 +81,8 @@ struct AgentIncident: Equatable {
 /// Why a session stands still, as the pill says it. The keys are the codes of `companion/state.py`.
 enum SessionTrouble {
   private static let words = [
-    "inference_paused": "Model paused", "provider_denied": "Provider refused", "inference_failed": "Model failed",
+    "inference_paused": "Model paused", "signed_out": "Signed out", "not_connected": "Not connected",
+    "provider_denied": "Provider refused", "inference_failed": "Model failed",
     "effect_unconfirmed": "Action not confirmed", "effect_declined": "Action declined", "effect_failed": "Action failed",
     "input_skipped": "Message not delivered", "wake_skipped": "Check skipped", "wake_superseded": "Check replaced",
     "wake_blocked": "Check not run", "child_blocked": "Subagent blocked", "delegation_limit_reached": "Subagent limit reached",

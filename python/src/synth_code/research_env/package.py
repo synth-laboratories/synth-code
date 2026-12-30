@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import zipfile
 from collections.abc import Mapping
@@ -175,7 +176,7 @@ def pack_folder(folder: Path) -> Environment:
     """Read exactly the files the manifest names. Everything else in the folder stays where it is."""
     def read(name: str) -> bytes:
         path = folder / name
-        if not path.exists(follow_symlinks=False):
+        if not os.path.lexists(path):
             raise _refuse(ResearchCode.FILE_UNREADABLE, f"{folder.name or folder} has no {name}", Stage.PACK)
         if path.is_symlink() or not path.is_file():
             raise _refuse(ResearchCode.ENVIRONMENT_PATH, f"{name} is not a plain file", Stage.PACK)

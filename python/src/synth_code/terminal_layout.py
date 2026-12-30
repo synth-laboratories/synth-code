@@ -7,25 +7,25 @@ import os
 import re
 import sys
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
-from importlib.metadata import PackageNotFoundError, version
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
-from rich.segment import Segment
-from rich.style import Style
-
-from . import permission_mode
+from . import permission_mode, versioning
 from .arrival import Arrival
-from .cells import cell_width, fit_cells, sanitize_text
+from .cells import cell_width, fit_cells, in_screen_cells, sanitize_text
 from .command_menu import Menu, menu_rows
 from .edition import Edition, SubagentsPack, side_agents_available
 from .image_preview import IMAGE_LABEL, preview_draft
 from .labels import event_words
 from .limits import LIMITS
+from .math_macros import NO_MACROS
 from .mention_completion import MENU_TITLE, PathChoice
 from .paste_blob import display_draft
 from .render_types import Attention, DisplayRole, PanelState, Row, Span
+from .terminal_chrome import welcome_rows  # noqa: F401 - part of the layout API
 from .terminal_palette import palette  # noqa: F401 - the terminal and the Econ panels read it through this module
 from .transcript_wrap import wrap_line
 from .turn_status import IDLE, NEEDS_YOU
@@ -34,12 +34,22 @@ from .view import (
     composer_view,
 )
 
+if TYPE_CHECKING:
+    from .automation_view import AutomationsView
+    from .inline_views import InlineViews
+    from .math_macros import Scope
+    from .result_cards import ResultCards
+
 
 def header_version(*, development):
-    try:
-        release = version("synth-code")
-    except PackageNotFoundError:
-        return "dev" if development else ""
+    release = versioning.HOST_RELEASE
+    if not release:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            release = version("synth-code")
+        except PackageNotFoundError:
+            return "dev" if development else ""
     return f"dev{release}" if development else release
 
 
@@ -96,6 +106,8 @@ _COUNT_TAIL = re.compile(r"( · \d+ of \d+| \(\d+ of \d+\))$")
 
 def fit_status(text: str, room: int) -> str:
     """TEXT in ROOM cells, ending `…`; a trailing count (` · 1 of 3`) stays whole (qha43 cut `(1 of…`)."""
+    if room <= 0:
+        return ""
     if cell_width(text) <= room:
         return text
     tail = match.group(1) if (match := _COUNT_TAIL.search(text)) is not None else ""
@@ -198,6 +210,8 @@ def _paint_row(put, y, x, width, row: Row | tuple) -> None:
                     segment_style = "code"
                 elif task_state := markup.meta.get("task_state"):
                     segment_style = task_state
+                elif markup.dim:
+                    segment_style = DisplayRole.MUTED
         put(y, x, fitted, end - x, segment_style, attributes)
         x += cell_width(fitted)
         if x >= end:
@@ -259,7 +273,6 @@ def compose_frame(
     subagents="",
     subagents_attention=Attention.QUIET,
     recipient="",
-    tray=(),
     type_ahead=(),
     dock=(),
     footer=None,
@@ -275,6 +288,8 @@ def compose_frame(
     visible_tools=None,
     mounted_inline=(),
     disclosure_row=None,
+    inspecting=False,
+    panel_focused=False,
 ) -> PaintFrame:
     height, width = size
     ops: list[tuple[int, int, str, int]] = []
@@ -289,13 +304,26 @@ def compose_frame(
 
     padding = panes.composer_padding
     footer_row = height - 2
-    disclosure_lines = 1 if disclosure_row is not None and footer_row > 1 else 0
-    tray_top = footer_row - disclosure_lines - len(tray)
-    prompt = max(0, tray_top - len(panes.composer.lines) - padding)
-    composer_top = prompt - padding - len(panes.thumbnail)
-    # Typed-ahead prompts sit directly above the composer band (`type_ahead.py`); the
-    # `/context` dock sits above them, under the transcript.
-    band_top = composer_top - len(type_ahead) - len(dock)
+    composer_floor = 1 if height >= 3 else 0
+    # Reserve header row 0 and at least one composer row before mounting a disclosure row.
+    disclosure_lines = 1 if disclosure_row is not None and footer_row - composer_floor > 1 else 0
+    box_end = max(composer_floor, footer_row - disclosure_lines)
+    visible_composer = panes.composer.lines
+    if len(visible_composer) + 2 * padding > box_end - composer_floor:
+        padding = 0
+        visible_composer = visible_composer[: max(0, box_end - composer_floor)]
+    prompt = max(composer_floor, box_end - len(visible_composer) - padding)
+    thumb_room = max(0, prompt - padding - composer_floor)
+    visible_thumbnail = panes.thumbnail[:thumb_room]
+    composer_top = prompt - padding - len(visible_thumbnail)
+    # Typed-ahead prompts sit directly above the composer band (`type_ahead.py`); above them stand the
+    # groups of what still runs (`terminal_standing.py`), and over those the `/context` dock.
+    # Clamp stacked dock/type-ahead rows to rows >= 2 so tiny viewports never overwrite header row 0.
+    band_room = max(0, composer_top - 2)
+    visible_type_ahead = tuple(type_ahead)[-band_room:] if band_room else ()
+    dock_room = max(0, band_room - len(visible_type_ahead))
+    visible_dock = tuple(dock)[:dock_room]
+    band_top = composer_top - len(visible_type_ahead) - len(visible_dock)
     status_row = band_top - 1 - bool(workflow)
     left = 2 if panes.core_end >= 20 else 0
     inset = max(0, left - 1)
@@ -321,28 +349,40 @@ def compose_frame(
         if first_row >= 2:
             inline_visible = True
             for row, content in enumerate(mounted_inline, first_row):
+                if inspecting and content[0] == "approval-actions":
+                    paused = "Esc back · keys paused"
+                    if panes.core_width >= _CARD_CHROME + LIMITS.approval_hash_chars_shown:
+                        paused = _frame_border_row(_CARD_BOTTOM_LEFT, paused, _CARD_BOTTOM_RIGHT, panes.core_width)
+                    content = Row("approval-actions", paused)
                 _paint_row(put, row, left, panes.core_width, content)
     untrimmed = len(body)
     if menu or workflow:
         # One space line between the text and the menu.
         body_room = max(0, menu_top - 2 - bool(menu))
         body = body[-body_room:] if body_room else []
+    body_limit = 0
     if not panes.side_only:
-        put(0, left, "◆ synth code", panes.core_width, "brand")
-        put(0, left + 15, version_label, panes.core_width - 15, "muted")
-        mode_start = 15 + (len(version_label) + 3 if version_label else 0)
-        header_mode = " · ".join(
-            part for part in (arrival.value, mode, hidden_badge) if part
-        )
+        brand = "◆ synth code"
+        if inspecting and panes.core_width < 18 + cell_width(version_label) + cell_width(mode):
+            version_label = ""
+            if panes.core_width < 15 + cell_width(mode):
+                brand = "◆"
+        elif cell_width(version_label) > panes.core_width - 15:
+            version_label = version_label.split(" · ")[0]
+        put(0, left, brand, panes.core_width, "brand")
+        start = cell_width(brand) + 3
+        put(0, left + start, version_label, panes.core_width - start, "muted")
+        mode_start = start + (cell_width(version_label) + 3 if version_label else 0)
+        attached = arrival.value if arrival is Arrival.ATTACHED else ""
+        if inspecting and cell_width(f"{attached} · {mode}") > panes.core_width - mode_start:
+            attached = ""
+        header_mode = " · ".join(part for part in (attached, mode, hidden_badge) if part)
         put(0, left + mode_start, header_mode, panes.core_width - mode_start, "muted")
         capacity = panes.capacity + (idle_status_rows(height) if status_free else 0)
-        body_limit = min(capacity, max(0, status_row - 1 - (not status_free))) if disclosure_lines else capacity
+        body_limit = min(capacity, max(0, status_row - 1 - (not status_free)), max(0, band_top - 2))
         for i, content in enumerate(body[:body_limit]):
             row = 2 + i
             style, line = content
-            if style == "user" and mode in {"", "Conversation"} and shaded:
-                content = Row("user-turn", line)
-                put(row, inset, " " * band_width, band_width, "user-turn")
             if style in {"agent-notice", "agent-warning"}:
                 put(row, inset, " " * min(band_width, LIMITS.transcript_width + 2), band_width, style)
             _paint_row(put, row, left, panes.core_width, content)
@@ -362,9 +402,11 @@ def compose_frame(
             put(roster_top, x, "Side agents", panes.side_width, "muted")
             for i, content in enumerate(visible_roster, roster_top + 1):
                 _paint_row(put, i, x, panes.side_width, content)
-        page = side_page(side, side_offset, side_capacity)
         # The shortest terminal has no blank line under the title: the message box would cover the only row.
         first = 1 if panes.side_only and composer_top <= 2 else 2
+        side_bound = composer_top if panes.side_only else footer_row
+        side_capacity = max(0, min(side_capacity, side_bound - first))
+        page = side_page(side, side_offset, side_capacity)
         for i, content in enumerate(page):
             _paint_row(put, first + i, x, panes.side_width, content)
         if panel_group is not None and _is_listed(
@@ -383,15 +425,15 @@ def compose_frame(
         put(status_row, left + 2, footer.status.working_label(footer.now, room), room, "muted")
         # Keep the original footer clock running, but display the phase only once.
         footer = replace(footer, status=IDLE)
-    elif recipient and not menu:
+    elif recipient and not menu and status_row >= 2:
         put(status_row, left, recipient, panes.core_width, "muted")
-    elif not shaded and not menu and not workflow:
+    elif not padding and not shaded and not menu and not workflow and status_row >= 1:
         put(status_row, 0, "─" * panes.core_end, panes.core_end, "muted")
     for row, (style, text) in enumerate(menu, menu_top):
         put(row, left, text.ljust(panes.core_width), panes.core_width, style)
     if workflow and band_top >= 2:
         draw_workflow(put, band_top - 1, left, panes.core_width, workflow)
-    for row, line in enumerate(dock, band_top):
+    for row, line in enumerate(visible_dock, band_top):
         x = left
         for segment in line:
             room = panes.core_width - (x - left)
@@ -399,19 +441,18 @@ def compose_frame(
                 break
             put(row, x, segment.text, room, segment.style, curses.A_BOLD if segment.bold else 0)
             x += cell_width(fit_cells(segment.text, room))
-    for row, (style, label) in enumerate(type_ahead, band_top + len(dock)):
+    for row, (style, label) in enumerate(visible_type_ahead, band_top + len(visible_dock)):
         put(row, left, label, panes.core_width, style)
     prompt_style = "" if draft else "muted"
-    if shaded:
-        prompt_style = "user-turn"
-        for row in range(composer_top, tray_top):
-            put(row, inset, " " * band_width, band_width, prompt_style)
-    for row, pixels in enumerate(panes.thumbnail, composer_top + padding):
+    if padding:
+        for row in (composer_top, box_end - 1):
+            put(row, left, "─" * panes.core_width, panes.core_width, "muted")
+    for row, pixels in enumerate(visible_thumbnail, composer_top + padding):
         for col, shade in enumerate(pixels[: panes.core_width]):
             style = f"image-{shade}"
             glyph = " " if style in styles else "█▓▒░ "[shade * 5 // 24]
             put(row, left + col, glyph, 1, style if style in styles else prompt_style)
-    for row, line in enumerate(panes.composer.lines, prompt):
+    for row, line in enumerate(visible_composer, prompt):
         put(row, left, line, panes.core_width, prompt_style)
         before, label, _ = line.partition(IMAGE_LABEL)
         if label and "image-label" in styles:
@@ -424,8 +465,6 @@ def compose_frame(
                 "image-label",
                 curses.A_BOLD,
             )
-    for row, (style, label) in enumerate(tray, tray_top):
-        put(row, left, label, panes.core_width, style)
     if disclosure_lines and disclosure_row is not None:
         d_style, d_text = disclosure_row
         put(footer_row - 1, left, d_text, panes.core_width, d_style)
@@ -434,9 +473,17 @@ def compose_frame(
         active_core_model, summary, footer, subagents, subagents_attention,
     )
     row, column = panes.composer.cursor
-    cursor_pos = (prompt + row, min(width - 2, left + column)) if width > 1 else None
+    # An open picker takes the keys: a cursor in the message box would say that the box does.
+    cursor_pos = (
+        (prompt + row, min(width - 2, left + column))
+        if visible_composer
+        and 0 <= row < len(visible_composer)
+        and width > 1
+        and not (picker or inspecting or panel_focused)
+        else None
+    )
     return PaintFrame(
-        size, ops, cursor_pos, inline_visible, body[:panes.capacity] if not panes.side_only else (),
+        size, ops, cursor_pos, inline_visible, body[:body_limit] if not panes.side_only else (),
         visible_tools or {}, untrimmed - len(body), left, panes.core_width,
     )
 
@@ -528,6 +575,11 @@ def _compose_footer(
         detail_room -= side_cells + footer_gap
     run_detail = footer.fit(detail_room) if footer is not None else ""
     put(height - 1, left, run_detail, width - left - 2, "muted")
+    if not (side_detail or on_model_row or panel_group or status or run_detail.startswith(NEEDS_YOU)):
+        for hint in ("/ commands    Ctrl+O receipts", "Ctrl+O receipts"):
+            if cell_width(run_detail) + len(hint) + 3 <= detail_room:
+                put(height - 1, right_edge - len(hint), hint, len(hint), "muted")
+                break
     if run_detail.startswith(NEEDS_YOU):
         put(height - 1, left, NEEDS_YOU, len(NEEDS_YOU), "needs-you")
     if side_detail and (
@@ -600,9 +652,12 @@ def _paint_rows(screen, ops, cursor, cache, force, size, relink=(), *, flush=Non
             screen.move(y, 0)
             screen.clrtoeol()
         for x, text, attr in rows.get(y, ()):
-            screen.addstr(y, x, text, attr)
+            screen.addstr(y, x, in_screen_cells(text), attr)
     if cursor is not None:
         screen.move(*cursor)
+    if (cursor is None) != (cache is not None and cache.get("cursor", ()) is None):
+        with suppress(curses.error):  # A terminal without a hidden cursor keeps it shown.
+            curses.curs_set(cursor is not None)
     screen.noutrefresh()
     (flush or _synchronized_update)()
     if cache is not None:
@@ -742,9 +797,15 @@ class TranscriptProjector:
     def __init__(self, rewrap_blocks: int | None = REWRAP_BLOCKS_PER_FRAME) -> None:
         self._rewrap_blocks = rewrap_blocks
         self._timeline: list | None = None
+        self._grade_history = None
         self._fed = 0
         self._commands_fed = -1
         self._conversation = None
+        self._manuscript = NO_MACROS
+        self._inline: InlineViews = {}
+        self._results: ResultCards = {}
+        self._queued: frozenset[str] = frozenset()
+        self._automations: tuple[AutomationsView, int] | None = None
         self._summary = None
         self._summary_fed = 0
         self._trace_rows: list[Row] = []
@@ -773,6 +834,37 @@ class TranscriptProjector:
     def invalidate(self) -> None:
         self._timeline = None
 
+    def hold_manuscript(self, scope: Scope) -> None:
+        """The macros of the project's manuscript, for every formula of the transcript."""
+        self._manuscript = scope
+        if self._conversation is not None:
+            self._conversation.hold_manuscript(scope)
+
+    def hold_automations(self, view: AutomationsView, through: int) -> bool:
+        """The list of automations as it was read after the event THROUGH. True when a card in the talk changes."""
+        self._automations = view, through
+        return self._conversation is not None and self._conversation.hold_automations(view, through)
+
+    def hold_queued(self, queued: frozenset[str]) -> bool:
+        """The messages that wait above the message box. True when that changes what the talk shows."""
+        changed, self._queued = queued != self._queued, queued
+        if self._conversation is not None:
+            self._conversation.hold_queued(queued)
+        return changed
+
+    def hold_inline(self, views: InlineViews) -> None:
+        """The live views of the conversation, as the runtime last told them."""
+        self._inline = views
+        if self._conversation is not None:
+            self._conversation.hold_inline(views)
+
+    def hold_results(self, cards: ResultCards | None) -> None:
+        """The cards of connected tools as the runtime last told them; None when only the clocks moved."""
+        ticked = cards is None
+        self._results = self._results if cards is None else cards
+        if self._conversation is not None:
+            self._conversation.hold_results(self._results, ticked=ticked)
+
     def running_words(self, turn: str) -> str:
         return self._conversation.running_words(turn) if self._conversation is not None else ""
 
@@ -788,7 +880,7 @@ class TranscriptProjector:
 
     def project(
         self, timeline, commands, panels, content_width, trace, follow=True,
-        *, live_transcript=None, activity_groups=(), viewport_anchor=None, viewport_rows=None,
+        *, live_transcript=None, grade_history=None, activity_groups=(), viewport_anchor=None, viewport_rows=None,
         carded: frozenset[str] = frozenset(), consolidate_tools: bool = False,
         expanded_auto_groups: frozenset[str] = frozenset(),
     ):
@@ -802,16 +894,24 @@ class TranscriptProjector:
 
         rebuild = (
             self._timeline is not timeline
+            or self._grade_history is not grade_history
             or self._commands_fed != len(commands)
             or len(timeline) < self._fed
         )
         if rebuild:
             self._timeline = timeline
+            self._grade_history = grade_history
             self._commands_fed = len(commands)
             self._conversation = ConversationProjection(
-                core_only=True, prose_width=TRANSCRIPT_WIDTH,
+                core_only=True, prose_width=TRANSCRIPT_WIDTH, grade_history=grade_history,
                 stream_anchors=live_transcript.stream_anchors if live_transcript is not None else None,
             )
+            self._conversation.hold_manuscript(self._manuscript)
+            self._conversation.hold_inline(self._inline)
+            self._conversation.hold_results(self._results)
+            self._conversation.hold_queued(self._queued)
+            if self._automations is not None:
+                self._conversation.hold_automations(*self._automations)
             for event in merge(timeline, commands, key=lambda event: event["seq"]):
                 self._conversation.observe(event)
             self._fed = len(timeline)
@@ -923,6 +1023,25 @@ def detail_rows(overlay, shown, overlay_command, content_width):
     return visible
 
 
+_LEAVE = "Esc close"
+
+
+def page_rows(rows: list[Row], width: int) -> list[Row]:
+    """A page that stands in place of the conversation, with the key that leaves it unless the page names it."""
+    said = [words for _, content in rows if (words := _row_text(content).strip())]
+    if not said or "Esc" in said[-1]:
+        return rows
+    return [*rows, Row("blank", ""), Row("muted", fit_cells(_LEAVE, width))]
+
+
+def page_window(rows: list[Row], offset: int, capacity: int, width: int) -> list[Row]:
+    """The part of a page on the screen. A page that goes on says so on its last row."""
+    body, below = rows[offset : offset + capacity], len(rows) - offset - capacity
+    if below > 0 and capacity >= 3:
+        body[-1] = Row("muted", fit_cells(f"↓ {below + 1} more lines · {_LEAVE}", width))
+    return body
+
+
 def account_rows(lines, width):
     return [
         Row("selection" if line.startswith("› ") else "detail", row.content)
@@ -931,15 +1050,23 @@ def account_rows(lines, width):
     ]
 
 
-def permission_rows(profile, selected, modes):
+def permission_rows(profile, selected, modes, *, auto_allow: bool = False, auto_allow_offered: bool = False):
     current = permission_mode.current(profile)
-    return [Row("brand", "Workspace permissions")] + [
+    rows = [Row("brand", "Workspace permissions")] + [
         Row(
             "selection" if index == selected else "detail",
-            mode.label + (" (current)" if mode is current else ""),
+            mode.label + (" (current)" if (not auto_allow and mode is current) else ""),
         )
         for index, mode in enumerate(modes)
     ]
+    if auto_allow_offered:
+        rows.append(
+            Row(
+                "selection" if selected == len(modes) else "detail",
+                "Auto-allow · Auto-approve all requests (testing)" + (" (current)" if auto_allow else ""),
+            )
+        )
+    return rows
 
 
 _CARD_BODY = frozenset({
@@ -972,6 +1099,9 @@ def _action_row(line: str, said: str, keys: str) -> Row:
     """The card's last row SAID in its frame: the keys that decide stand out, the others are quiet."""
     if not keys or not said.startswith(keys):
         return Row("approval-actions", line)
+    from rich.segment import Segment
+    from rich.style import Style
+
     before, _, after = line.partition(said)
     others = Segment(said[len(keys):], Style(meta={"task_state": "muted"}))
     return Row("approval-actions", (Segment(before), Segment(keys, Style(bold=True)), others, Segment(after)))

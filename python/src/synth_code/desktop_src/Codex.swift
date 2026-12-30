@@ -1,26 +1,5 @@
 import Foundation
 
-/// Never create, resume, or select a different thread. Only the user-selected
-/// loopback app-server is eligible. Missing host access is a visible refusal.
-private final class LoopbackOnly: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-  func urlSession(
-    _ session: URLSession, task: URLSessionTask,
-    willPerformHTTPRedirection response: HTTPURLResponse,
-    newRequest request: URLRequest,
-    completionHandler: @escaping (URLRequest?) -> Void
-  ) {
-    completionHandler(nil)
-  }
-
-  func urlSession(
-    _ session: URLSession, task: URLSessionTask,
-    didReceive challenge: URLAuthenticationChallenge,
-    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-  ) {
-    completionHandler(.cancelAuthenticationChallenge, nil)
-  }
-}
-
 struct ThreadIdentity {
   let id: String
   let session: String

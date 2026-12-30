@@ -2,7 +2,7 @@
 
 Typing ``@`` (at the start of the draft or after whitespace) opens a menu of workspace
 paths. The listing honours the project's ignore files through :mod:`.project_git`; a workspace that is not a git checkout is walked with dot
-directories skipped. Either way it holds at most ``MENTION_PATHS_MAX`` paths and is read
+and generated directories skipped. Files that hold credentials are left out. Either way it holds at most ``MENTION_PATHS_MAX`` paths and is read
 once per session, on the first ``@``. Accepting a choice replaces ``@query`` with
 ``@path `` as plain draft text: no token, no attachment.
 """
@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from .credential_files import credential_file, process_homes
 from .limits import LIMITS
-from .project_git import GitRead, GitRefused, opened
 
 __all__ = [
     "MENTION_LISTING_TIMEOUT_S",
@@ -73,7 +73,15 @@ def _capped(paths, cap: int) -> tuple[tuple[str, ...], bool]:
     return tuple(kept), False
 
 
+def _ordinary(paths, root: Path):
+    """PATHS without the credential files, which the file tools refuse. The homes are found once for all."""
+    homes, base = process_homes(), str(root.resolve())
+    return (path for path in paths if credential_file(f"{base}/{path}", homes) is None)
+
+
 def _git_paths(root: Path) -> PathListing:
+    from .project_git import GitRead, GitRefused, opened
+
     try:
         with opened(root) as repository:
             reply = repository.read(
@@ -85,15 +93,19 @@ def _git_paths(root: Path) -> PathListing:
         return PathListing((), ListingSource.UNAVAILABLE, detail=f"git ls-files exited {reply.status}")
     names = reply.output.decode(errors="replace").split("\0")
     # Every name ends with NUL, so what follows the last one is empty or cut short.
-    paths, truncated = _capped((name for name in names[:-1] if name), MENTION_PATHS_MAX)
+    paths, truncated = _capped(_ordinary((name for name in names[:-1] if name), root), MENTION_PATHS_MAX)
     return PathListing(paths, ListingSource.GIT, truncated or reply.truncated)
+
+
+_GENERATED = frozenset({"node_modules", "target", "build", "dist", "__pycache__", "venv"})
 
 
 def _walk_paths(root: Path):
     for top, dirs, files in os.walk(root):
-        dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+        dirs[:] = sorted(name for name in dirs if not name.startswith(".") and name not in _GENERATED)
+        folder = os.path.relpath(top, root)
         for name in sorted(files):
-            yield os.path.relpath(os.path.join(top, name), root)
+            yield name if folder == os.curdir else os.path.join(folder, name)
 
 
 def list_workspace(root: Path | None) -> PathListing:
@@ -101,8 +113,34 @@ def list_workspace(root: Path | None) -> PathListing:
         return PathListing((), ListingSource.UNAVAILABLE, detail="no workspace")
     if (root / ".git").exists():
         return _git_paths(root)
-    paths, truncated = _capped(_walk_paths(root), MENTION_PATHS_MAX)
+    paths, truncated = _capped(_ordinary(_walk_paths(root), root), MENTION_PATHS_MAX)
     return PathListing(paths, ListingSource.WALK, truncated)
+
+
+def _explicit_files(root: Path, parts: list[str]) -> tuple[str, ...]:
+    """Offer direct children only after the owner types a generated folder followed by /."""
+    if len(parts) > 64 or any(not p or p.startswith(".") or "\0" in p for p in parts):
+        return ()
+    flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(root, flags)
+        try:
+            for part in parts:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            names = []
+            with os.scandir(fd) as entries:
+                for index, entry in enumerate(entries):
+                    if index == MENTION_PATHS_MAX:
+                        break
+                    if entry.is_file(follow_symlinks=False):
+                        names.append("/".join((*parts, entry.name)))
+            return tuple(_ordinary(names, root))
+        finally:
+            os.close(fd)
+    except OSError:
+        return ()
 
 
 class WorkspacePaths:
@@ -111,6 +149,19 @@ class WorkspacePaths:
     def __init__(self, root: Path | None) -> None:
         self._root = root
         self._listing: PathListing | None = None
+        self._folder = ""
+        self._explicit: tuple[str, ...] = ()
+
+    def candidates(self, query: str) -> tuple[str, ...]:
+        listing = self.listing()
+        folder = query.rpartition("/")[0]
+        parts = folder.split("/")
+        if listing.source is not ListingSource.WALK or self._root is None or _GENERATED.isdisjoint(parts):
+            return listing.paths
+        if folder != self._folder:
+            self._explicit = _explicit_files(self._root, parts)
+            self._folder = folder
+        return self._explicit
 
     def listing(self) -> PathListing:
         if self._listing is None:
@@ -138,7 +189,7 @@ def mention_choices(draft: str, paths: WorkspacePaths) -> list[tuple[str, PathCh
     if query is None:
         return []
     needle = query.casefold()
-    hits = [path for path in paths.listing().paths if needle in path.casefold()]
+    hits = [path for path in paths.candidates(query) if needle in path.casefold()]
     hits.sort(key=lambda path: (
         not os.path.basename(path).casefold().startswith(needle),
         not path.casefold().startswith(needle),

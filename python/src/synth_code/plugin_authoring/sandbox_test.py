@@ -14,7 +14,6 @@ from typing import Any, Final
 from synth_code.plugin_sdk import (
     ApprovalTier,
     JsonObject,
-    LocalPluginHost,
     SdkValidationError,
     assert_no_private_sdk_imports,
     compute_plugin_tree_digest,
@@ -354,7 +353,8 @@ def run_isolated_sandbox_tests(
 
     sandbox_root = Path(tempfile.mkdtemp(prefix=f"synth_plugin_sandbox_{plugin_id}_"))
     sandbox_plugin_dir = sandbox_root / ".synth" / "plugins" / plugin_id
-    host = LocalPluginHost()
+    from synth_code.plugin_runtime.confined import ConfinedPluginHost
+    host = ConfinedPluginHost(expected_digest=review_packet.revision_digest)
     cases: list[SandboxCaseResult] = []
     rendered_views: dict[str, str] = {}
 

@@ -246,11 +246,18 @@ pub(crate) fn utf8_text(bytes: &[u8]) -> bool {
         }
 }
 
+/// Duplicate `fd` with `FD_CLOEXEC` preserved atomically so concurrent subprocess spawns
+/// never inherit the directory descriptor.
+fn dup_cloexec(fd: libc::c_int) -> libc::c_int {
+    // SAFETY: `F_DUPFD_CLOEXEC` takes a single `c_int` lower bound (`0`) and returns a new
+    // close-on-exec descriptor (or -1 on error).
+    unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) }
+}
+
 /// The entry names of an open directory, read through the descriptor (never a path a running
 /// script could swap for a symlink).
 fn entry_names(directory: &File) -> Vec<CString> {
-    // SAFETY: dup returns a new descriptor (or -1); fdopendir takes ownership of it on success.
-    let fd = unsafe { libc::dup(directory.as_raw_fd()) };
+    let fd = dup_cloexec(directory.as_raw_fd());
     if fd < 0 {
         return Vec::new();
     }
@@ -468,4 +475,36 @@ pub(crate) fn read(tx: &Transaction<'_>, run: &str, arguments: &str) -> Result<T
         None => reply["run"]["detail"] = json!({"withheld": "redaction_unavailable"}),
     }
     complete(&reply)
+}
+
+#[cfg(test)]
+mod cloexec_tests {
+    use super::*;
+
+    #[test]
+    fn dup_cloexec_preserves_fd_cloexec_and_entry_names_reads_directory() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("script-result-cloexec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("out.txt"), "ok")?;
+
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&dir)?;
+        let dup_fd = dup_cloexec(opened.as_raw_fd());
+        assert!(dup_fd >= 0);
+        // SAFETY: `dup_fd` is a valid open descriptor owned by this test.
+        let flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFD) };
+        // SAFETY: close the test descriptor once.
+        unsafe { libc::close(dup_fd) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set atomically");
+
+        let names = entry_names(&opened);
+        assert_eq!(names, vec![CString::new("out.txt")?]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

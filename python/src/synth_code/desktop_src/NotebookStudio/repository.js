@@ -38,7 +38,9 @@ async function NotebookRepositoryControls(ui) {
         ? status('Newer local export · outside this transfer','warn') : null,
       share.total ? row(h('progress',{max:share.total,value:share.received}),
         text(count(share.received) + ' / ' + count(share.total))) : null,
-      row(changeable ? button('Send privately',()=>act('send',{consent:share.consent}),'primary') : null,
+      changeable && share.card ? h('div',{class:'stack'},h('strong',{},share.card.title),
+        h('pre',{class:'small'},share.card.text)) : null,
+      row(changeable && share.card ? button('Send',()=>act('send',{consent:share.consent,agreed:share.card.shown}),'primary') : null,
         pending ? button('Open browser',()=>act('browser'),sent?'primary':'quiet') : null,
         blocked ? button('Check again',()=>act('retry'),'primary') : null,
         !['pairing','cancelling','another_project'].includes(active)

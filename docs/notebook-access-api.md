@@ -33,9 +33,11 @@ all owner actions from the model's tool registry.
 Each grant applies to explicit exact targets. Targets can be a block ID,
 evidence revision, scratchpad ID, or existing project-relative native file.
 Permissions are read, propose, capture, attach, scratch_write and complete.
-A grant lasts at most one day. Native paths reject hidden components, links
+A grant is for the notebook in one folder. A copy, and a notebook moved outside the app, starts
+without agent access and without what agents asked for in the first folder. A grant lasts at most one day. Native paths reject hidden components, links
 and nonregular files. A folder change requires a new grant. The grant record
-belongs to the owner database and cannot travel inside an exchange package.
+belongs to the owner database and cannot travel inside an exchange package. `task/pause` and
+`task/resume` hold for an agent in all copies of a notebook.
 
 Example owner grant request.
 
@@ -68,7 +70,8 @@ Every call includes agent_id and grant_id from the trusted session.
 | `agent/propose`, `agent/capture`, `agent/attach`, `agent/complete` | target, event_id, revision, text, optional evidence (list of authorized anchors) |
 
 Read access covers current content and the precise project revision at grant
-creation. The agent receives only the block text, ID and revision. Search and
+creation. A block that its owner deleted can no longer be read, at any
+revision; undo brings it back. The agent receives only the block text, ID and revision. Search and
 backlinks filter to granted block IDs before returning results. Page titles,
 adjacent blocks and resolved embedded content require independent authority.
 Evidence requires explicit access to the evidence revision, associated blocks,
@@ -183,8 +186,9 @@ with its latest 32 calls. A call is recorded before its result leaves. A connect
 
 The bundled MCP server `synth-notebook` offers `notebook_scope`, `notebook_search`,
 `notebook_read_revision`, `notebook_backlinks`, `notebook_propose_edit`, the six
-`notebook_view_*` tools, `notebook_widget_read`, `notebook_widget_propose`, `notebook_writeup_draft` and
-`notebook_writeup_check`. The list is the same whether or not the run is connected; each call is
+`notebook_view_*` tools, `notebook_widget_read`, `notebook_widget_propose`, `notebook_writeup_draft`,
+`notebook_writeup_check`, `notebook_lean_try` and `notebook_lean_close`. The last two run Lean, so each call waits
+for the owner's approval on a card (see [the theory API](notebook-theory-api.md#trying-steps)). The list is the same whether or not the run is connected; each call is
 decided from the owner's store. Results say whether a block is `unchanged`, `changed` or
 `deleted` since Connect. `notebook_scope` also says which blocks hold a view or a widget (`holds`), and gives each shared
 file's digest (`file_digests`), which a view or widget must name and a file too large to read does not show. A search hit over 1,000 characters is shortened and has no digest. At

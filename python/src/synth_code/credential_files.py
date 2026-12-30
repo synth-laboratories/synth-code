@@ -1,4 +1,6 @@
-"""Files that hold credentials, which no agent read and no confined command ever opens.
+"""Files that hold credentials, which no confined command opens and no agent reads by itself.
+
+The owner can allow Core one read of one such file (``src/credential_read.rs``).
 
 This is the one list. ``src/credential_files.rs`` holds the same values for ``read_file``, and
 ``tests/test_credential_files.py`` fails when either side refuses a path the other allows. The
@@ -25,6 +27,7 @@ from typing import Final
 
 __all__ = (
     "CREDENTIAL_DIRECTORIES",
+    "CREDENTIAL_WORDS",
     "USUAL_HOMES",
     "CredentialFile",
     "CredentialHomes",
@@ -51,6 +54,15 @@ class CredentialFile(StrEnum):
     SAVED_SIGN_IN = "SavedSignIn"
     HISTORY = "History"
 
+
+# What an approval card calls each kind.
+CREDENTIAL_WORDS: Final[dict[CredentialFile, str]] = {
+    CredentialFile.DOT_ENV: "an environment file with keys",
+    CredentialFile.SSH_KEY: "an SSH private key",
+    CredentialFile.KEY_FILE: "a private key or keystore",
+    CredentialFile.SAVED_SIGN_IN: "a saved sign-in",
+    CredentialFile.HISTORY: "a history of typed commands",
+}
 
 NAMES: Final[dict[str, CredentialFile]] = {
     "id_rsa": CredentialFile.SSH_KEY,
@@ -112,6 +124,9 @@ CREDENTIAL_DIRECTORIES: Final = (
     (".config", "synth-code", "chatgpt"),
     (".config", "synth-code", "profiles"),
     (".synth-code", "mcp", "credentials"),
+    (".synth-code", "provider-secrets"),
+    # A worker has its key in its environment, so its sessions and logs can hold it.
+    (".synth-code", "swarms"),
     (".codex",),
     ("library", "keychains"),
     (".config", "rclone"),
@@ -131,6 +146,8 @@ CREDENTIAL_DIRECTORIES: Final = (
     ("library", "application support", "bravesoftware"),
     ("library", "application support", "arc"),
 )
+# How each one ends. A path with none of these is in no credential directory, which is quick to see.
+_DIRECTORY_ENDS: Final = frozenset(directory[-1] for directory in CREDENTIAL_DIRECTORIES)
 # Files directly inside a credential directory that hold no credential.
 DIRECTORY_EXCEPTIONS: Final[dict[str, tuple[str, ...]]] = {
     ".aws": ("config",),
@@ -227,7 +244,9 @@ def _public_certificate(parents: Sequence[str], name: str) -> bool:
 
 def _named(path: str) -> CredentialFile | None:
     """What the names in PATH say, wherever it is."""
-    parts = [part for part in PurePosixPath(path.lower()).parts if part not in ("/", "..")]
+    import posixpath
+    normalized = posixpath.normpath(path.lower().replace("\\", "/"))
+    parts = [part for part in PurePosixPath(normalized).parts if part not in ("/", ".", "..")]
     if not parts:
         return None
     *parents, name = parts
@@ -240,16 +259,27 @@ def _named(path: str) -> CredentialFile | None:
     stem, dot, extension = name.rpartition(".")
     if stem and dot and extension in KEY_EXTENSIONS and not _public_certificate(parents, name):
         return CredentialFile.KEY_FILE
-    if any(_in_directory(parents, name, directory) for directory in CREDENTIAL_DIRECTORIES):
+    if not _DIRECTORY_ENDS.isdisjoint(parents) and any(
+        _in_directory(parents, name, directory) for directory in CREDENTIAL_DIRECTORIES
+    ):
         return CredentialFile.SAVED_SIGN_IN
     if any(name == known and tuple(parents[-len(directory) :]) == directory for directory, known in DIRECTORY_FILES):
         return CredentialFile.SAVED_SIGN_IN
     return None
 
 
+_DATA_VOLUME_PARTS: Final = ("/", "system", "volumes", "data")
+
+
+def _strip_data_volume(parts: tuple[str, ...]) -> tuple[str, ...]:
+    if parts[: len(_DATA_VOLUME_PARTS)] == _DATA_VOLUME_PARTS and len(parts) >= len(_DATA_VOLUME_PARTS):
+        return ("/", *parts[len(_DATA_VOLUME_PARTS) :])
+    return parts
+
+
 def _below(path: PurePosixPath, place: Path) -> tuple[str, ...] | None:
     """The components of PATH below PLACE, without letter case; None when it is elsewhere."""
-    parts, top = [tuple(part.lower() for part in item.parts) for item in (path, place)]
+    parts, top = [_strip_data_volume(tuple(part.lower() for part in item.parts)) for item in (path, place)]
     return parts[len(top) :] if parts[: len(top)] == top else None
 
 
@@ -261,6 +291,8 @@ def credential_file(path: str, homes: CredentialHomes | None = None) -> Credenti
     if (kind := _named(path)) is not None or not path.startswith("/"):
         return kind
     homes = process_homes() if homes is None else homes
+    if homes == USUAL_HOMES:
+        return None
     whole = PurePosixPath(os.path.normpath(path))
     for place, directory in homes.directories:
         if (rest := _below(whole, place)) is not None and (kind := _named("/".join((*directory, *rest)))) is not None:
@@ -348,7 +380,10 @@ def holds_credentials(path: Path, homes: CredentialHomes = USUAL_HOMES) -> bool:
         credential_directory(path, homes)
         or any(_named(part) is not None for part in parts)
         or any(parts[-len(directory) :] == directory for directory in _parents())
-        or any(place.is_relative_to(path) for place in (*(place for place, _ in homes.directories), *homes.files))
+        or any(
+            _below(PurePosixPath(place), path) is not None
+            for place in (*(place for place, _ in homes.directories), *homes.files)
+        )
         or any(_below(PurePosixPath(path), file) is not None for file in homes.files)
     )
 
@@ -441,6 +476,12 @@ def seatbelt_rename_rules(homes: CredentialHomes = USUAL_HOMES) -> str:
     above = [f"{_at(directory)}$" for directory in _parents()]
     above += [f"^{_pattern(str(place))}$" for item in (*(place for place, _ in homes.directories), *homes.files)
               for place in item.parents if len(place.parts) > 1]
-    rules = [*_directory_matches(homes), *_file_matches(homes), *map(_regex, dict.fromkeys(above))]
+    dir_and_parent_rules = [*_directory_matches(homes), *map(_regex, dict.fromkeys(above))]
+    file_rules = _file_matches(homes)
     packages = _regex(f"/{_any(PACKAGE_FOLDERS)}/")
-    return "(deny file-write-unlink\n  " + "\n  ".join(_except(rule, [packages]) for rule in rules) + ")\n"
+    unlink_rules = [*dir_and_parent_rules, *(_except(rule, [packages]) for rule in file_rules)]
+    link_rules = [*dir_and_parent_rules, *file_rules]
+    return (
+        "(deny file-write-unlink\n  " + "\n  ".join(unlink_rules) + ")\n"
+        "(deny file-link\n  " + "\n  ".join(link_rules) + ")\n"
+    )

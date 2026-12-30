@@ -14,9 +14,11 @@ from ..commands import OpenRun, Overlay, RunOpening
 from ..labels import fit_name
 from .storage import Local, key
 
-__all__ = ["ManagerSession", "command", "started"]
+__all__ = ["MANAGER_PREFIX", "ManagerSession", "command", "started"]
 
-_PREFIX, _TASK_PREFIX = "mgr-", "mgr-task-"
+# What the run of every Manager session begins with, its tasks included.
+MANAGER_PREFIX = "mgr-"
+_TASK_PREFIX = MANAGER_PREFIX + "task-"
 _GOAL_CELLS = 72
 
 
@@ -30,7 +32,7 @@ def started(local: Local, runs: Iterable[str]) -> tuple[ManagerSession, ...]:
     """The confirmed Manager sessions among RUNS, in the order of RUNS (newest first)."""
     found = []
     for run in runs:
-        if not run.startswith(_PREFIX) or run.startswith(_TASK_PREFIX):
+        if not run.startswith(MANAGER_PREFIX) or run.startswith(_TASK_PREFIX):
             continue
         lease, brief = local.get("pair-" + key(run)), local.get("brief-" + key(run))
         goal = brief.get("goal")

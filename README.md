@@ -1,6 +1,6 @@
 # Synth Code
 
-**Build** `0.0.7`
+**Build** `0.0.9`
 
 Synth Code is a terminal coding agent for researchers. The Rust/Temper runtime
 owns turns, tool calls, approvals, monitors, and the durable journal. Inkling
@@ -13,12 +13,12 @@ Learn more at [www.usesynth.ai/synth-code](https://www.usesynth.ai/synth-code).
 
 ## Install and run
 
-Synth Code ships wheels for two platforms (requiring Python 3.11 or later and
+Synth Code 0.0.9 ships wheels for two platforms (requiring Python 3.11 or later and
 [uv](https://docs.astral.sh/uv/)):
 
 - Apple Silicon (`arm64`) on macOS 15 or later.
-- Linux `x86_64` with glibc 2.39 or later (Ubuntu 24.04 or later; older
-  distributions such as Ubuntu 22.04, Debian 12, and RHEL 9 are not supported).
+- Linux `x86_64` with glibc 2.34 or later (Ubuntu 22.04, Debian 12 or later;
+  older distributions such as Ubuntu 20.04 and Debian 11 are not supported).
   Commands also need Bubblewrap; see [Commands on Linux](docs/INSTALL.md#commands-on-linux).
 
 Install with `uv` (installs the `synth-code` CLI and `synth-code-daemon`
@@ -153,4 +153,4 @@ Shoal may retain usage metadata. Synth Code saves run history locally.
 Hosted Synth Index, hosted cloud swarms (`swarm-start`/`swarm-file`/`swarm-result`),
 and MCP approval grants are outside the public edition.
 
-[Install](docs/INSTALL.md) · [Customize](docs/CUSTOMIZE.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Apache 2.0 license](LICENSE)
+[Install](docs/INSTALL.md) · [Customize](docs/CUSTOMIZE.md) · [Stay in control](docs/SECURITY_GUIDE.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Apache 2.0 license](LICENSE)

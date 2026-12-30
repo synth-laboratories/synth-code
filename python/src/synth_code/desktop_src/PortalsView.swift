@@ -210,7 +210,7 @@ private final class PortalGraphCanvasView: NSView {
 @MainActor
 final class PortalsView: NSView {
   override var isFlipped: Bool { true }
-  var onPortalRPC: ((String, Object) async throws -> Object)?
+  var onPortalRPC: (@MainActor (String, Object) async throws -> Object)?
 
   private(set) var portals: [PortalSummary] = []
   private(set) var selectedPortalName: String?

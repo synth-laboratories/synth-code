@@ -3,48 +3,35 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path, PurePosixPath
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from .math_macros import NO_MACROS, manuscript_scope
 from .notebook_evidence import EvidenceError, EvidencePin, EvidenceStatus, EvidenceStore
 from .notebook_links import plain_annotation
+from .notebook_page_blocks import holds_blocks
+from .notebook_page_macros import missing_macros
 from .notebook_paper import (
     PaperError,
     decode,
     digest,
     edit,
     edit_preview,
+    macro_sources,
     read_file,
     relative,
     require_id,
     section_titles,
 )
-from .notebook_paper_evidence import _GRAPHIC_EXTENSIONS, _figure_asset, _scope, _tex
-from .notebook_project import NotebookProject
+from .notebook_paper_blocks import block_tex, figure_lines, tex_words, validate_figure_path
+from .notebook_paper_evidence import _figure_asset, passage_limits
+from .notebook_paper_marks import SourceKind, source_mark
+from .notebook_paper_scope import PassageScope, passage_scope, relation_review
+from .notebook_project import NotebookProject, ProjectSnapshot
+from .notebook_theory_epistemic import claim_block
 
 __all__ = ["insert_apply", "insert_preview", "validate_figure_path"]
-
-_SAFE_GRAPHIC_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,255}")
-
-
-def validate_figure_path(project: NotebookProject, value: str) -> str:
-    """Validate a strictly relative, project-local figure asset free of shell/TeX characters."""
-    if (
-        not isinstance(value, str)
-        or not value.strip()
-        or any(ch in value for ch in "\0\n\r")
-        or value.startswith(("/", "~"))
-        or ".." in value.split("/")
-        or not _SAFE_GRAPHIC_PATH.fullmatch(value)
-    ):
-        raise PaperError("unsafe figure asset path")
-    safe = relative(value)
-    if PurePosixPath(safe).suffix.lower() not in _GRAPHIC_EXTENSIONS:
-        raise PaperError("unsupported figure asset extension")
-    # Confirm the asset is a regular non-symlink file inside project.root.
-    read_file(project, safe)
-    return safe
-
 
 def _insert_into_tex(
     text: str, snippet: str, *, section: str | None = None, line: int | None = None
@@ -52,7 +39,7 @@ def _insert_into_tex(
     crlf = "\r\n" in text and not re.search(r"(^|[^\r])\n", text)
     normalized = text.replace("\r\n", "\n")
     lines = normalized.splitlines()
-    block_lines = snippet.strip().splitlines()
+    block_lines = snippet.strip().split("\n")  # Another separator is a piece of the code it stands in.
     if section is not None and line is not None:
         raise PaperError("specify either section or line, not both")
     if section is not None:
@@ -99,51 +86,129 @@ def _insert_into_tex(
     return (result.replace("\n", "\r\n") if crlf else result), insertion_line
 
 
-def _resolve_target(
-    project: NotebookProject, params: dict[str, Any]
-) -> tuple[Any | None, EvidencePin | None, str | None, str]:
+@dataclass(frozen=True, slots=True)
+class _Pinned:
+    pin: EvidencePin
+    status: EvidenceStatus
+
+
+@dataclass(frozen=True, slots=True)
+class _Target:
+    """The claim to insert. It is the chosen block, or the claim of the chosen evidence."""
+
+    snapshot: ProjectSnapshot
+    claim_id: str
+    text: str
+    # What the request chose. None when it named the evidence alone.
+    block_id: str | None
+    evidence: _Pinned | None
+
+
+def _named(params: dict[str, Any], key: str) -> str | None:
+    value = params.get(key)
+    if value is not None and (not isinstance(value, str) or not value.strip()):
+        raise PaperError(f"invalid {key}")
+    return value
+
+
+def _chosen_pin(pins: tuple[EvidencePin, ...], revision: str | None, evidence_id: str | None) -> EvidencePin | None:
+    """The evidence that the request names, or None when it names none."""
+    if revision is not None:
+        pin = next((pin for pin in pins if pin.revision == revision), None)
+        if pin is None:
+            raise PaperError("unknown evidence revision")
+        return pin
+    if evidence_id is None:
+        return None
+    pin = next((pin for pin in reversed(pins) if pin.evidence_id == evidence_id), None)
+    if pin is None:
+        raise PaperError("unknown evidence identifier")
+    return pin
+
+
+def _resolve_target(project: NotebookProject, params: dict[str, Any]) -> _Target:
     snapshot = project.read()
-    block_id = params.get("block_id")
-    evidence_revision = params.get("evidence_revision")
-    evidence_id = params.get("evidence_id")
-    if not any(isinstance(v, str) and v.strip() for v in (block_id, evidence_revision, evidence_id)):
+    if not any(
+        isinstance(value, str) and value.strip()
+        for value in map(params.get, ("block_id", "evidence_revision", "evidence_id"))
+    ):
         raise PaperError("select a block or evidence item")
-    block = None
-    if block_id is not None:
-        if not isinstance(block_id, str) or not block_id.strip():
-            raise PaperError("invalid block_id")
-        block = next(
-            (b for page in snapshot.pages for b in page.blocks if b.id == block_id),
-            None,
-        )
-        if block is None:
-            raise PaperError("unknown notebook block")
+    block_id = _named(params, "block_id")
+    block = claim_block(snapshot, block_id)
+    if block_id is not None and block is None:
+        raise PaperError("unknown notebook block")
+    revision, evidence_id = _named(params, "evidence_revision"), _named(params, "evidence_id")
     try:
         store = EvidenceStore(project)
         pins = store.pins()
-        pin: EvidencePin | None = None
-        if evidence_revision is not None:
-            if not isinstance(evidence_revision, str) or not evidence_revision.strip():
-                raise PaperError("invalid evidence_revision")
-            pin = next((p for p in pins if p.revision == evidence_revision), None)
-            if pin is None:
-                raise PaperError("unknown evidence revision")
-        elif evidence_id is not None:
-            if not isinstance(evidence_id, str) or not evidence_id.strip():
-                raise PaperError("invalid evidence_id")
-            matching = [p for p in pins if p.evidence_id == evidence_id]
-            if not matching:
-                raise PaperError("unknown evidence identifier")
-            pin = matching[-1]
-        elif block is not None:
-            linked = [p for p in pins if p.block_id == block.id and not p.withdrawn]
-            pin = linked[-1] if linked else None
-        status = store.status(pin).value if pin is not None else None
+        pin = _chosen_pin(pins, revision, evidence_id)
+        if pin is None and block is not None:
+            pin = next((pin for pin in reversed(pins) if pin.block_id == block.id and not pin.withdrawn), None)
+        evidence = _Pinned(pin, store.status(pin)) if pin is not None else None
     except EvidenceError as exc:
         raise PaperError("evidence store unavailable") from exc
-    if status == EvidenceStatus.WITHDRAWN.value:
+    if evidence is not None and evidence.status is EvidenceStatus.WITHDRAWN:
         raise PaperError("withdrawn evidence cannot be inserted")
-    return block, pin, status, snapshot.revision
+    if block is not None:
+        return _Target(snapshot, block.id, block.text, block.id, evidence)
+    if evidence is None:
+        raise PaperError("select a block or evidence item")
+    return _Target(snapshot, evidence.pin.block_id, evidence.pin.claim, None, evidence)
+
+
+def _undefined_macros(project: NotebookProject, target: _Target) -> list[str]:
+    """The macros of its page that the claim needs and the paper does not have."""
+    page = next((page for page in target.snapshot.pages if any(one.id == target.claim_id for one in page.blocks)), None)
+    lines = [block.text for block in page.blocks] if page is not None else []
+    if not (used := missing_macros(target.text, lines, NO_MACROS)):
+        return []
+    try:
+        paper = manuscript_scope(tuple(source["text"] for source in macro_sources(project)))
+    except PaperError as error:
+        return [f"Macros of the paper could not be read, and the text uses {', '.join(used)}: {error}"]
+    missing = missing_macros(target.text, lines, paper)
+    return [f"Macro {name} is not defined in the paper" for name in missing]
+
+
+def _provenance(target: _Target, scope: PassageScope) -> tuple[str, str, list[str]]:
+    """The comment that names the source, the citation, and what a person still has to look at."""
+    if target.evidence is None:
+        project_rev = target.snapshot.revision
+        return source_mark(SourceKind.BLOCK, target.claim_id, project_rev), "", ["No pinned evidence"]
+    pin, status = target.evidence.pin, target.evidence.status
+    reasons: list[str] = []
+    if status is not EvidenceStatus.CURRENT:
+        reasons.append(f"Evidence is {status}")
+    if not scope.evidence[pin.revision].assessed:
+        reasons.append("Scope requires human review")
+    if reason := relation_review(pin):
+        reasons.append(reason)
+    tag = source_mark(SourceKind.EVIDENCE, pin.evidence_id, pin.revision)
+    return tag, r"~\cite{ev:" + require_id(pin.revision) + "}", reasons
+
+
+def _outcome(target: _Target) -> str:
+    """What the evidence found, when it says more than the block."""
+    if target.evidence is None or target.evidence.pin.method == "reviewed static cell figure":
+        return ""
+    outcome = plain_annotation(target.evidence.pin.outcome).strip()
+    return "" if outcome == plain_annotation(target.text).strip() else outcome.rstrip(".")
+
+
+def _passage(project: NotebookProject, target: _Target, cite: str, label: str) -> list[str]:
+    """A block with code, a table or an image, as it is written."""
+    outcome = _outcome(target)
+    lines = block_tex(project, target.text, label=label, cite="" if outcome else cite)
+    return [*lines, tex_words(f"({outcome}).") + cite] if outcome else lines
+
+
+def _sentence(target: _Target, caption: str | None) -> str:
+    if caption is not None and caption.strip():
+        return plain_annotation(caption.strip())
+    said = plain_annotation(target.text).strip()
+    if caption is None and (outcome := _outcome(target)):
+        return f"{said.rstrip('.')} ({outcome})."
+    return said
 
 
 def insert_preview(project: NotebookProject, params: dict[str, Any]) -> dict[str, Any]:
@@ -159,18 +224,16 @@ def insert_preview(project: NotebookProject, params: dict[str, Any]) -> dict[str
         not isinstance(caption, str) or "\0" in caption or len(caption) > 2048
     ):
         raise PaperError("invalid insertion caption")
-    block, pin, status, project_rev = _resolve_target(project, params)
+    target = _resolve_target(project, params)
+    pin = target.evidence.pin if target.evidence is not None else None
+    scope = passage_scope(target.snapshot, target.claim_id, () if pin is None else (pin,))
 
     explicit_fig = params.get("figure_path")
     figure: dict[str, Any] | None = None
     if explicit_fig is not None:
         safe_fig = validate_figure_path(project, explicit_fig)
         raw_fig = read_file(project, safe_fig)
-        default_cap = (
-            caption.strip()
-            if caption is not None and caption.strip()
-            else plain_annotation(block.text if block is not None else pin.claim if pin else safe_fig)
-        )
+        default_cap = caption.strip() if caption is not None and caption.strip() else plain_annotation(target.text)
         figure = {"path": safe_fig, "sha256": digest(raw_fig), "caption": default_cap}
     elif pin is not None:
         asset = _figure_asset(pin)
@@ -179,63 +242,19 @@ def insert_preview(project: NotebookProject, params: dict[str, Any]) -> dict[str
             figure = asset
     if mode == "figure" and figure is None:
         raise PaperError("no figure asset available for insertion")
-    effective_mode = "figure" if (mode == "figure" or (mode == "auto" and figure)) else "citation"
 
-    review_reasons: list[str] = []
-    if pin is not None:
-        provenance_tag = f"% synth-evidence: {require_id(pin.evidence_id)} rev:{pin.revision[:12]}"
-        cite_key = "ev:" + require_id(pin.revision)
-        _, assessed = _scope(pin)
-        if status != EvidenceStatus.CURRENT.value:
-            review_reasons.append(f"Evidence is {status}")
-        if not assessed:
-            review_reasons.append("Scope requires human review")
-        if pin.relation != "supporting":
-            review_reasons.append("Contrary or qualifying evidence")
+    provenance_tag, cite, review_reasons = _provenance(target, scope)
+    review_reasons += _undefined_macros(project, target)
+    shown = None if mode == "citation" else figure
+    label = pin.revision[:12] if pin is not None else require_id(target.claim_id)[:12]
+    if shown is not None:
+        words = (caption if caption is not None else str(shown["caption"])).strip() or target.text
+        body = figure_lines(shown["path"], words, cite, label)
+    elif (caption is None or not caption.strip()) and holds_blocks(target.text):
+        body = _passage(project, target, cite, label)
     else:
-        assert block is not None
-        provenance_tag = f"% synth-block: {require_id(block.id)} rev:{project_rev[:12]}"
-        cite_key = None
-        review_reasons.append("No pinned evidence")
-
-    snippet_lines = [provenance_tag]
-    if effective_mode == "figure":
-        assert figure is not None
-        raw_cap = caption.strip() if caption is not None else str(figure["caption"]).strip()
-        cap_text = _tex(plain_annotation(raw_cap or (block.text if block else figure["path"])))
-        cite_suffix = f"~\\cite{{{cite_key}}}" if cite_key else ""
-        label_id = pin.revision[:12] if pin else require_id(block.id)[:12] if block else "fig"
-        snippet_lines.extend(
-            [
-                r"\begin{figure}[htbp]",
-                r"\centering",
-                r"\includegraphics[width=0.9\linewidth]{" + figure["path"] + "}",
-                r"\caption{" + cap_text + cite_suffix + "}",
-                r"\label{fig:" + label_id + "}",
-                r"\end{figure}",
-            ]
-        )
-    else:
-        base_prose = (
-            plain_annotation(caption.strip())
-            if caption is not None and caption.strip()
-            else plain_annotation(
-                block.text if block is not None else pin.claim if pin else ""
-            ).strip()
-        )
-        if (
-            caption is None
-            and pin is not None
-            and pin.method != "reviewed static cell figure"
-            and (outcome := plain_annotation(pin.outcome).strip())
-            and outcome != base_prose
-        ):
-            prose_line = f"{base_prose.rstrip('.')} ({outcome.rstrip('.')})."
-        else:
-            prose_line = base_prose
-        cite_suffix = f"~\\cite{{{cite_key}}}" if cite_key else ""
-        snippet_lines.append(_tex(prose_line) + cite_suffix)
-    snippet = "\n".join(snippet_lines)
+        body = [tex_words(_sentence(target, caption)) + cite]
+    snippet = "\n".join([provenance_tag, *body, *passage_limits(scope, pin)])
 
     before_text = decode(read_file(project, path))
     after_text, insertion_line = _insert_into_tex(
@@ -251,12 +270,13 @@ def insert_preview(project: NotebookProject, params: dict[str, Any]) -> dict[str
         "insertion_line": insertion_line,
         "provenance_tag": provenance_tag,
         "snippet": snippet,
-        "mode": effective_mode,
-        "block_id": block.id if block is not None else None,
+        "mode": "figure" if shown is not None else "citation",
+        "block_id": target.block_id,
         "evidence_id": pin.evidence_id if pin is not None else None,
         "evidence_revision": pin.revision if pin is not None else None,
-        "evidence_status": status,
+        "evidence_status": target.evidence.status.value if target.evidence is not None else None,
         "figure": figure,
+        "scope": scope.wire(),
         "review_required": bool(review_reasons),
         "review_reasons": review_reasons,
     }

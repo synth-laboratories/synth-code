@@ -14,6 +14,33 @@ policy and evaluator identifiers, budget, run/trial, evaluation slice, elapsed
 time and cost when supplied. The score denominator includes failed or missing
 observations. Mean paired improvement and standard error are available when
 the seed sets and evaluation protocol match with complete observations.
+One matched observation has no standard error. If every observed change
+is identical across two or more pairs, the mean and zero sample standard
+error remain visible. The notebook and transcript both omit the paired t
+interval in that case. The sample cannot establish certainty in new worlds.
+
+### Declaring the evaluation worlds
+
+For a planned comparison, use `synth.craftax-comparison.v2`. It retains all
+version 1 fields and requires a top-level `expected_seeds` array. For example,
+the existing `matched.json` fixture uses worlds 1 and 2. Set its `schema` to
+`synth.craftax-comparison.v2` and add `"expected_seeds": [1, 2]`. Keep one
+score per world per condition after applying the study's draw aggregation.
+
+The list must contain unique integers within the comparison's trial count
+limit. An empty list, an undeclared world or a duplicate field is invalid.
+Omitted observations count as missing even if both conditions omitted the
+same world. An empty condition is allowed. Partial results retain the planned
+denominator, expose the missing rows and have no paired estimate. A keep
+decision needs a complete sample and a positive change.
+
+Record the world list independently before running the experiment. The
+reader checks coverage against the supplied declaration. A saved comparison
+alone cannot establish when that declaration was made or who chose the
+worlds. Check it against the original plan as well. Version 1 files without
+a declaration retain the observed union of the two seed sets.
+
+### Review and selection
 
 The existing `tests/fixtures/glyph-craftax-visual/r1-outcome.json` is a retained
 real Craftax outcome summary. Copy it into the project to open it using the
@@ -214,5 +241,24 @@ sharing a reviewed figure. General interactive kernels remain out of scope.
 | `reactive_run_preview` | `reactive_plan` params plus optional `action_ids`, `timeout_seconds` (1–3600), `output_bytes_max` (1 KiB–256 KiB) | Builds a revision-fenced, approval-digested topological re-run preview for affected downstream cells (fails closed with `reactive_plan_stale` on drift; never auto-executes). |
 | `ipynb_import_preview`, `ipynb_import_apply` | `source_path` / preview approval | Passively inspects and imports `.ipynb` (nbformat 4.5, up to 8 MiB / 512 cells) with zero code execution, retaining only `text/plain`, `text/markdown`, `application/json`, `image/png`, and `image/jpeg` outputs. A note cell over 65,536 characters continues in the next blocks, and `ipynb_export` joins untouched parts again. |
 | `ipynb_export` | page/cell selection and destination | Exports a privacy-checked nbformat 4.5 `.ipynb` file after scrubbing/refusing local machine paths. Run receipts carry the Python version, environment digests and output file digests. |
-| `compare_runs` | `action_ids` (2–16 journal runs) or `source_path`, optional `only_regressions`, `only_improvements`, `only_ties`, `min_abs_delta`, `selected_trial_ids` | Builds a multi-run parameter diff, seed-mismatch check, per-trial delta matrix (up to 2,048 trials), summary statistics, and filterable comparison digest. |
+| `compare_runs` | `action_ids` (2–16 journal runs, the first is the baseline), `source_path`, or `source_paths` (2–15 saved comparisons with one baseline), optional `candidate_action_id`, `only_regressions`, `only_improvements`, `only_ties`, `min_abs_delta`, `selected_trial_ids` | Builds a multi-run parameter diff, seed-mismatch check, per-trial delta matrix (up to 2,048 trials), summary statistics, and filterable comparison digest. |
 | `compare_pin_preview`, `compare_pin` | `compare_runs` params plus `block_id`, `author`, `decision` (`keep`/`reject`/`inconclusive`), `rationale`, optional `artifact_path`, and `approval_digest` (for `compare_pin`) | Two-phase immutable evidence pinning writing a project-root `synth.multi-run-comparison.v1` JSON artifact (refusing machine paths or overwrites) and promoting a digest-bound pin to the evidence ledger. |
+
+### Results side by side
+
+`compare_runs` returns `results`, one for each run or file after the baseline, and
+`disagreements`, the rows where comparable results go different ways. A result
+has the mean paired change, its standard error, the two-sided 95% Student-t
+interval, the number of pairs and its split. Otherwise it has a `refusal` with
+`code` and `detail`, and no number: `baseline_not_finished`, `not_finished`,
+`unmatched_sides`, `no_scores`, `other_metric`, `other_split`, `other_data`,
+`other_worlds`, `other_seed`, `other_baseline` or `missing_scores`.
+
+A cell may print `metric` and `slice` beside `rows`. Without a `metric`, its
+Python files are its metric, so results of other code are refused. Without a
+`slice`, the parameter `slice` or `split` is read; else the split is not
+declared. Inputs that are neither Python nor the parameter file are its data.
+
+`compare_pin` refuses with `comparison_not_current` when code or data of any run
+changed. The parameter file may have changed: each run keeps its own values.
+The pin records code, data and saved files as inputs and goes stale with them.

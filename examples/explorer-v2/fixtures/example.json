@@ -1,0 +1,65 @@
+{
+  "workspace": "lab",
+  "project": "root",
+  "rows": [
+    {
+      "workspace": "lab",
+      "id": "A",
+      "name": "Baseline",
+      "revision": 1,
+      "attempt": "A1",
+      "seed": 7,
+      "status": "completed",
+      "reward": 0.61,
+      "series": [
+        0.1,
+        0.35,
+        0.61
+      ],
+      "cost_usd": 2.1
+    },
+    {
+      "workspace": "lab",
+      "id": "B",
+      "name": "Candidate",
+      "revision": 1,
+      "attempt": "B1",
+      "seed": 7,
+      "status": "completed",
+      "reward": 0.73,
+      "series": [
+        0.12,
+        0.46,
+        0.73
+      ],
+      "cost_usd": 4.4
+    },
+    {
+      "workspace": "lab",
+      "id": "C",
+      "name": "Interrupted",
+      "revision": 1,
+      "attempt": "C1",
+      "seed": 7,
+      "status": "failed",
+      "reason": "Timeout before scoring",
+      "reward": null,
+      "series": [],
+      "cost_usd": null
+    },
+    {
+      "workspace": "lab",
+      "id": "D",
+      "name": "In progress",
+      "revision": 1,
+      "attempt": "D1",
+      "seed": 7,
+      "status": "active",
+      "reward": null,
+      "series": [
+        0.22
+      ],
+      "cost_usd": null
+    }
+  ]
+}

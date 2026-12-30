@@ -3,7 +3,10 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,6 +19,7 @@ use tokio::{
 
 use crate::{
     JOURNAL_RETRY, Journal,
+    accounts::AdapterAccounts,
     advice::jobs::Claim,
     fault::{EngineFault, FaultCode, FaultIds, Stage},
     journal::{Command, Request},
@@ -32,22 +36,72 @@ const ADMISSION_MAILBOX_CAPACITY: usize = 16;
 
 #[derive(Clone)]
 pub struct RunSupervisors {
-    admission: mpsc::Sender<Admission>,
     routes: Routes,
+    resumed: ResumedRoutes,
     advice: Arc<Notify>,
-    _task: Arc<DispatcherTask>,
-    _stalls: Arc<DispatcherTask>,
+    accounts: Arc<AdapterAccounts>,
+    tasks: Arc<Mutex<SupervisorTasks>>,
 }
 
-struct DispatcherTask(JoinHandle<()>);
+struct SupervisorTasks {
+    closed: bool,
+    admission: Option<mpsc::Sender<Admission>>,
+    dispatcher: Option<JoinHandle<()>>,
+    stalls: Option<JoinHandle<()>>,
+    reviews: Option<JoinHandle<()>>,
+}
 
-impl Drop for DispatcherTask {
+impl SupervisorTasks {
+    fn abort_all(&mut self) {
+        self.closed = true;
+        self.admission = None;
+        for handle in [
+            self.dispatcher.take(),
+            self.stalls.take(),
+            self.reviews.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for SupervisorTasks {
     fn drop(&mut self) {
-        self.0.abort();
+        self.abort_all();
     }
 }
 
 type Routes = Arc<Mutex<HashMap<String, RunRoute>>>;
+type ResumedRoutes = Arc<Mutex<HashMap<(String, String), Vec<(u64, watch::Sender<turn_actor::TurnMsg>)>>>>;
+
+static NEXT_RESUMED_ROUTE: AtomicU64 = AtomicU64::new(1);
+
+/// Removes one resumed stepped turn's control route when its resume task finishes or parks.
+pub(crate) struct ResumedRouteGuard {
+    resumed: ResumedRoutes,
+    run: String,
+    id: String,
+    token: u64,
+}
+
+impl Drop for ResumedRouteGuard {
+    fn drop(&mut self) {
+        let mut resumed = self
+            .resumed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (self.run.clone(), self.id.clone());
+        if let Some(entries) = resumed.get_mut(&key) {
+            entries.retain(|(token, _)| *token != self.token);
+            if entries.is_empty() {
+                resumed.remove(&key);
+            }
+        }
+    }
+}
 
 struct RunRoute {
     generation: Arc<()>,
@@ -97,6 +151,7 @@ impl CommitWake {
             Command::Record { .. }
             | Command::SubmitInput(_)
             | Command::WithdrawInput { .. }
+            | Command::GiveInput { .. }
             | Command::Configure { .. }
             | Command::End { cancel: false, .. }
             | Command::Assess { .. }
@@ -124,6 +179,7 @@ impl CommitWake {
             | Command::SourceFact(_)
             | Command::GlyphRegister(_)
             | Command::AutomationControl(_)
+            | Command::WakeFireNow { .. }
             // An approved automation starts when its card is applied, not at the next turn.
             | Command::Execute { .. }
             | Command::HillclimbCampaign(_) => Some(Self::Admission), // lane:adv9: a campaign's first revision registers `native-hillclimb`
@@ -139,26 +195,84 @@ impl RunSupervisors {
     pub fn start(journal: Journal, directory: PathBuf, live: LiveRetries) -> Self {
         let (admission, inbox) = mpsc::channel(ADMISSION_MAILBOX_CAPACITY);
         let routes = Routes::default();
+        let resumed = ResumedRoutes::default();
         let advice = Arc::new(Notify::new());
         let observer: Arc<dyn crate::wakes::ticker::Observe> = Arc::new(crate::wakes::ticker::SystemObserver);
         let stalls = tokio::spawn(crate::worker_stall::watch(journal.clone(), live.clone(), observer.clone()));
+        let reviews = tokio::spawn(crate::auto_approve::watch(journal.clone()));
+        let accounts = Arc::new(AdapterAccounts { directory: directory.clone() });
         let dispatcher = Dispatcher {
             observer,
             journal,
             directory,
             live,
             routes: routes.clone(),
+            resumed: resumed.clone(),
             advice: advice.clone(),
         };
         let task = tokio::spawn(dispatcher.run(inbox));
         advice.notify_one();
         Self {
-            admission,
             routes,
+            resumed,
             advice,
-            _task: Arc::new(DispatcherTask(task)),
-            _stalls: Arc::new(DispatcherTask(stalls)),
+            accounts,
+            tasks: Arc::new(Mutex::new(SupervisorTasks {
+                closed: false,
+                admission: Some(admission),
+                dispatcher: Some(task),
+                stalls: Some(stalls),
+                reviews: Some(reviews),
+            })),
         }
+    }
+
+    /// Close admission, abort supervisor background tasks (`dispatcher`, `stalls`, `reviews`),
+    /// and clear active routes even if `'static` clones (e.g. wakers/nudges) remain alive.
+    pub fn shutdown(&self) {
+        {
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tasks.abort_all();
+        }
+        self.routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.resumed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Subscribe a resumed stepped turn to turn-level and run-level control commits.
+    pub(crate) fn register_resumed(
+        &self,
+        run: &str,
+        id: &str,
+    ) -> (watch::Receiver<turn_actor::TurnMsg>, ResumedRouteGuard) {
+        let (mailbox, controls) = watch::channel(turn_actor::TurnMsg::ControlsCommitted);
+        let token = NEXT_RESUMED_ROUTE.fetch_add(1, Ordering::Relaxed);
+        self.resumed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((run.to_owned(), id.to_owned()))
+            .or_default()
+            .push((token, mailbox));
+        let guard = ResumedRouteGuard {
+            resumed: self.resumed.clone(),
+            run: run.to_owned(),
+            id: id.to_owned(),
+            token,
+        };
+        (controls, guard)
+    }
+
+    /// Refuse a turn that a client starts directly while no account is signed in.
+    pub(crate) async fn require_account(&self, run: &str, turn: &str) -> Result<()> {
+        crate::accounts::require(run, turn, &*self.accounts).await
     }
 
     pub async fn admit(
@@ -167,8 +281,18 @@ impl RunSupervisors {
         id: String,
         work: Box<ProviderDispatch>,
     ) -> Result<oneshot::Receiver<Result<CommandReply>>> {
+        let admission = {
+            let tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tasks.closed {
+                anyhow::bail!("run_supervisor_closed");
+            }
+            tasks.admission.clone().context("run_supervisor_closed")?
+        };
         let (receipt, result) = oneshot::channel();
-        self.admission
+        admission
             .send(Admission {
                 run,
                 id,
@@ -192,11 +316,11 @@ impl RunSupervisors {
     }
 
     pub fn wake_run(&self, run: &str) {
-        wake_routes(&self.routes, run, None);
+        wake_routes(&self.routes, &self.resumed, run, None);
     }
 
     pub fn wake_turn(&self, run: &str, id: &str) {
-        wake_routes(&self.routes, run, Some(id));
+        wake_routes(&self.routes, &self.resumed, run, Some(id));
     }
 
     pub fn wake_advice(&self) {
@@ -204,16 +328,37 @@ impl RunSupervisors {
     }
 }
 
-fn wake_routes(routes: &Routes, run: &str, id: Option<&str>) {
-    let routes = routes
+fn wake_routes(routes: &Routes, resumed: &ResumedRoutes, run: &str, id: Option<&str>) {
+    {
+        let routes = routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(supervisor) = routes.get(run) {
+            let message = id.map_or(RunMsg::RunControlsCommitted, RunMsg::TurnControlsCommitted);
+            supervisor.receive(message);
+        }
+    }
+    let resumed = resumed
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(supervisor) = routes.get(run) else {
-        // The actor's initial read claims durable controls committed before registration.
-        return;
-    };
-    let message = id.map_or(RunMsg::RunControlsCommitted, RunMsg::TurnControlsCommitted);
-    supervisor.receive(message);
+    match id {
+        Some(turn) => {
+            if let Some(entries) = resumed.get(&(run.to_owned(), turn.to_owned())) {
+                for (_, mailbox) in entries {
+                    mailbox.send_replace(turn_actor::TurnMsg::ControlsCommitted);
+                }
+            }
+        }
+        None => {
+            for ((route_run, _), entries) in resumed.iter() {
+                if route_run == run {
+                    for (_, mailbox) in entries {
+                        mailbox.send_replace(turn_actor::TurnMsg::ControlsCommitted);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl RunRoute {
@@ -241,6 +386,7 @@ struct Dispatcher {
     directory: PathBuf,
     live: LiveRetries,
     routes: Routes,
+    resumed: ResumedRoutes,
     advice: Arc<Notify>,
 }
 
@@ -255,7 +401,8 @@ impl Dispatcher {
             if requested && claims.is_empty() {
                 let journal = self.journal.clone();
                 let observed_ms = self.observer.observed_ms();
-                claims.spawn(async move { crate::wakes::ticker::pass(&journal, observed_ms).await });
+                let accounts = AdapterAccounts { directory: self.directory.clone() };
+                claims.spawn(async move { crate::wakes::ticker::pass_with(&journal, observed_ms, &accounts).await });
                 requested = false;
             }
             tokio::select! {
@@ -524,7 +671,7 @@ impl RunSupervisor {
             id: id.clone(),
             controls,
         };
-        let handle = turns.spawn(async move { actor.run(work).await });
+        let handle = turns.spawn(async move { Box::pin(actor.run(work)).await });
         identities.insert(
             handle.id(),
             ActiveTurn {
@@ -567,7 +714,7 @@ impl RunSupervisor {
             eprintln!("turn_actor_unsettled run={run} turn={id} {error:#}");
         }
         self.remove_route(&run, &id);
-        wake_routes(&self.owner.routes, &run, None);
+        wake_routes(&self.owner.routes, &self.owner.resumed, &run, None);
         send_receipt(receipt, result);
     }
 
@@ -719,9 +866,11 @@ mod tests {
     #[test]
     fn control_mailboxes_coalesce_and_preserve_run_and_turn_routing() -> Result<()> {
         let routes = Routes::default();
+        let resumed = ResumedRoutes::default();
         let (first, mut first_mailbox) = watch::channel(turn_actor::TurnMsg::ControlsCommitted);
         let (sibling, sibling_mailbox) = watch::channel(turn_actor::TurnMsg::ControlsCommitted);
         let (other, other_mailbox) = watch::channel(turn_actor::TurnMsg::ControlsCommitted);
+        let (resumed_tx, mut resumed_mailbox) = watch::channel(turn_actor::TurnMsg::ControlsCommitted);
         let (first_admission, _first_inbox) = mpsc::channel(ADMISSION_MAILBOX_CAPACITY);
         let (other_admission, _other_inbox) = mpsc::channel(ADMISSION_MAILBOX_CAPACITY);
         {
@@ -747,20 +896,112 @@ mod tests {
                 },
             );
         }
+        {
+            let mut resumed = resumed
+                .lock()
+                .map_err(|_| anyhow::anyhow!("test resumed routes poisoned"))?;
+            resumed.insert(("run-a".into(), "turn-resumed".into()), vec![(1, resumed_tx)]);
+        }
 
         for _ in 0..1024 {
-            wake_routes(&routes, "run-a", Some("turn-a"));
+            wake_routes(&routes, &resumed, "run-a", Some("turn-a"));
         }
         assert!(first_mailbox.has_changed()?);
         first_mailbox.borrow_and_update();
         assert!(!first_mailbox.has_changed()?);
         assert!(!sibling_mailbox.has_changed()?);
         assert!(!other_mailbox.has_changed()?);
+        assert!(!resumed_mailbox.has_changed()?);
 
-        wake_routes(&routes, "run-a", None);
+        wake_routes(&routes, &resumed, "run-a", Some("turn-resumed"));
+        assert!(resumed_mailbox.has_changed()?);
+        resumed_mailbox.borrow_and_update();
+        assert!(!resumed_mailbox.has_changed()?);
+
+        wake_routes(&routes, &resumed, "run-a", None);
         assert!(first_mailbox.has_changed()?);
         assert!(sibling_mailbox.has_changed()?);
+        assert!(resumed_mailbox.has_changed()?);
         assert!(!other_mailbox.has_changed()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_admission_and_aborts_tasks_with_retained_clones() -> Result<()> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("run-sup-shutdown-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let db = crate::journal::open(&dir)?;
+        let (actor, mut writer_task) = Journal::start(db, &dir, crate::journal_actor::CommitHints::default())?;
+        let runs = RunSupervisors::start(actor.clone(), dir.clone(), LiveRetries::default());
+        // Simulate process-wide `OnceLock` clones that outlive `drop(runs)` in `main.rs`.
+        let pinned = runs.clone();
+        let (_controls, _guard) = runs.register_resumed("run-1", "turn-1");
+
+        {
+            let tasks = runs
+                .tasks
+                .lock()
+                .map_err(|_| anyhow::anyhow!("supervisor tasks poisoned"))?;
+            assert!(!tasks.closed);
+            assert!(tasks.admission.is_some());
+            assert!(tasks.dispatcher.is_some());
+            assert!(tasks.stalls.is_some());
+            assert!(tasks.reviews.is_some());
+        }
+
+        runs.shutdown();
+        drop(runs);
+
+        {
+            let tasks = pinned
+                .tasks
+                .lock()
+                .map_err(|_| anyhow::anyhow!("supervisor tasks poisoned"))?;
+            assert!(tasks.closed);
+            assert!(tasks.admission.is_none());
+            assert!(tasks.dispatcher.is_none());
+            assert!(tasks.stalls.is_none());
+            assert!(tasks.reviews.is_none());
+        }
+        assert!(
+            pinned
+                .resumed
+                .lock()
+                .map_err(|_| anyhow::anyhow!("resumed routes poisoned"))?
+                .is_empty()
+        );
+
+        let dummy_work: Box<ProviderDispatch> = Box::new(serde_json::from_value(serde_json::json!({
+            "activity_updates": true,
+            "active_nodes": {"nodes": [], "truncated": false},
+            "active_sources": [],
+            "agent_tools": false,
+            "workspace_write": false,
+            "delegated_write": false,
+            "provider": "inkling-2-mini",
+            "role": "core",
+            "model": null,
+            "effort": null,
+            "service_tier": null,
+            "thread": null,
+            "provider_thread_binding": null,
+            "context": "test",
+            "identity": "run-1/core/turn/turn-2",
+            "request_identity": "journal/run-1/core/turn/turn-2"
+        }))?);
+        let err = pinned
+            .admit("run-1".to_owned(), "turn-2".to_owned(), dummy_work)
+            .await
+            .err()
+            .context("admit after shutdown must fail")?;
+        assert!(format!("{err:#}").contains("run_supervisor_closed"), "{err:#}");
+
+        actor.shutdown_and_checkpoint(&mut writer_task).await;
+        drop(pinned);
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

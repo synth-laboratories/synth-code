@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 from typing import Final
 
 from .notebook_outline_paste import MAX_DEPTH, leading_indent, push_indent, strip_paste_control_chars
+from .notebook_page_blocks import holds_blocks
 
 __all__ = ("with_html_levels",)
 
@@ -41,7 +42,8 @@ _QUILL_CLASS: Final = re.compile(r"\bql-indent-(\d{1,2})\b")
 
 def with_html_levels(text: str, html: str | None) -> str:
     """TEXT, or the list in HTML when that has more levels. Text that has its levels itself keeps its own marks."""
-    if not html or "<pre" in html.lower():  # Only the plain text has the indentation of code.
+    # Only the plain text has the indentation of code and the lines of a table.
+    if not html or "<pre" in html.lower() or holds_blocks(text):
         return text
     reader = _ListReader()
     try:

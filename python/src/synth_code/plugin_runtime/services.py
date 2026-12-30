@@ -88,6 +88,8 @@ class _PluginEntry:
     instance: object = None
     start_count: int = 0
     resources: list[DisposableResource] = field(default_factory=list)
+    approval_incarnation: tuple[int, int, int] | None = None
+    approval_revoked: bool = False
 
 
 class ServiceRegistry:
@@ -173,20 +175,34 @@ class ServiceRegistry:
             result.append(sub)
         return tuple(result)
 
-    def register(self, spec: ServicePluginSpec, hooks: ServiceHooks | None = None) -> None:
+    def register(
+        self,
+        spec: ServicePluginSpec,
+        hooks: ServiceHooks | None = None,
+        *,
+        approval_incarnation: tuple[int, int, int] | None = None,
+    ) -> None:
         if spec.plugin_id in self._entries:
-            raise ServiceResolutionError(
-                (
-                    ResolutionIssue(
-                        code=ResolutionIssueCode.DUPLICATE_PLUGIN,
-                        consumer_id=spec.plugin_id,
-                        interface_name="*",
-                        scope=None,
-                        detail=f"plugin {spec.plugin_id!r} is already registered",
-                    ),
-                )
-            )
-        self._entries[spec.plugin_id] = _PluginEntry(spec=spec, hooks=hooks or ServiceHooks())
+            raise ServiceResolutionError((ResolutionIssue(
+                ResolutionIssueCode.DUPLICATE_PLUGIN, spec.plugin_id, "*", None,
+                f"plugin {spec.plugin_id!r} is already registered",
+            ),))
+        self._entries[spec.plugin_id] = _PluginEntry(
+            spec=spec, hooks=hooks or ServiceHooks(), approval_incarnation=approval_incarnation,
+        )
+
+    def verify_approval_incarnation(
+        self, plugin_id: str, current_incarnation: tuple[int, int, int] | None,
+    ) -> bool:
+        """A changed or missing approval requires a fresh registration before restart."""
+        entry = self._require_entry(plugin_id)
+        matches = current_incarnation is not None and entry.approval_incarnation == current_incarnation
+        if matches and not entry.approval_revoked:
+            return True
+        entry.approval_revoked = True
+        if entry.state is ServiceLifecycleState.ACTIVE:
+            self.unload_provider(plugin_id)
+        return False
 
     def resolve(
         self,
@@ -307,21 +323,12 @@ class ServiceRegistry:
         """Restore an unloaded provider and its suspended dependents with exactly one subscription each."""
         target = self._require_entry(provider_id)
         if target.state is ServiceLifecycleState.ACTIVE:
-            return RestoreReceipt(
-                target_plugin_id=provider_id,
-                restored_plugins_order=(),
-                active_subscriptions=self.active_subscriptions(provider_id=provider_id),
-            )
+            return RestoreReceipt(provider_id, (), self.active_subscriptions(provider_id=provider_id))
         if target.state not in (
-            ServiceLifecycleState.UNLOADED,
-            ServiceLifecycleState.CRASHED,
-            ServiceLifecycleState.FAILED,
-            ServiceLifecycleState.TIMED_OUT,
-            ServiceLifecycleState.IN_DOUBT,
+            ServiceLifecycleState.UNLOADED, ServiceLifecycleState.CRASHED,
+            ServiceLifecycleState.FAILED, ServiceLifecycleState.TIMED_OUT, ServiceLifecycleState.IN_DOUBT,
         ):
-            raise ServiceLifecycleError(
-                f"cannot restore plugin {provider_id!r} from state {target.state.value!r}"
-            )
+            raise ServiceLifecycleError(f"cannot restore plugin {provider_id!r} from state {target.state.value!r}")
 
         plan = self.resolve()
         if not plan.ok:
@@ -435,21 +442,11 @@ class ServiceRegistry:
         try:
             resolved = reconciler(receipt)
         except Exception as exc:  # noqa: BLE001 - plugin code; the effect stays unresolved with the cause
-            return self._set_effect_outcome(
-                receipt_id,
-                EffectOutcome.UNRESOLVED,
-                detail=f"reconciler_error: {type(exc).__name__}: {exc}",
-            )
-        if not isinstance(resolved, EffectOutcome) or resolved in (
-            EffectOutcome.IN_FLIGHT,
-            EffectOutcome.IN_DOUBT,
-            EffectOutcome.UNRESOLVED,
-        ):
-            return self._set_effect_outcome(
-                receipt_id,
-                EffectOutcome.UNRESOLVED,
-                detail="reconciler could not confirm terminal outcome",
-            )
+            reason = f"reconciler_error: {type(exc).__name__}: {exc}"
+            return self._set_effect_outcome(receipt_id, EffectOutcome.UNRESOLVED, detail=reason)
+        pending = (EffectOutcome.IN_FLIGHT, EffectOutcome.IN_DOUBT, EffectOutcome.UNRESOLVED)
+        if not isinstance(resolved, EffectOutcome) or resolved in pending:
+            return self._set_effect_outcome(receipt_id, EffectOutcome.UNRESOLVED, detail="reconciler could not confirm terminal outcome")
         return self._set_effect_outcome(receipt_id, resolved, detail=f"reconciled:{resolved.value}")
 
     def retry_effect(
@@ -518,6 +515,8 @@ class ServiceRegistry:
         """Stage and validate an upgrade before cutover; retain last valid config on failure."""
         plugin_id = new_spec.plugin_id
         entry = self._require_entry(plugin_id)
+        if entry.approval_incarnation is not None and new_spec.revision != entry.spec.revision:
+            raise ServiceLifecycleError(f"new revision requires fresh approval for {plugin_id!r}")
         unresolved = [r for r in self.unresolved_outcomes() if r.plugin_id == plugin_id]
         if unresolved:
             raise ServiceRecoveryError(
@@ -607,6 +606,8 @@ class ServiceRegistry:
 
     def _start_entry(self, entry: _PluginEntry, plan: ResolutionPlan) -> None:
         plugin_id = entry.spec.plugin_id
+        if entry.approval_revoked:
+            raise ServiceLifecycleError(f"approval changed for {plugin_id!r}")
         consumer_bindings = {
             b.interface_name: b for b in plan.bindings if b.consumer_id == plugin_id
         }

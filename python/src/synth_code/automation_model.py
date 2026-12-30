@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+from .command_network import CommandNetwork
+
 __all__ = [
     "Action",
     "AutomationAction",
@@ -234,7 +236,7 @@ class Job:
     cwd: str
     timeout_seconds: int
     writes: tuple[str, ...]
-    network: bool
+    network: CommandNetwork
 
 
 @dataclass(frozen=True, slots=True)
@@ -460,6 +462,10 @@ class AutomationRow:
     steps: tuple[StepRow, ...]
     history: tuple[HistoryRow, ...]
     controls: tuple[ControlState, ...]
+    # The journal event at which it stands in the conversation; None from a runtime that does not say.
+    created_seq: int | None = None
+    # What the agent said it is for; None where it said nothing.
+    purpose: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -52,6 +52,8 @@ const BASELINE_ADVISOR_TOOLS: &[&str] = &[
     "glyph_summarize",
     "hillclimb_evidence",
     "memory_read",
+    "read_file",
+    "count_bytes",
 ];
 
 /// Golden `records.jsonl` emitted by `synth_code.research_record.ResearchRecordStore`:

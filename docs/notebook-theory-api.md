@@ -49,6 +49,38 @@ The interface is `notebook_theory.handle(project, owner, action, params)`. Each
 result is JSON serializable and errors raise `TheoryError` or a typed input
 or project error.
 
+
+## Trying steps
+
+A connected coding run can try steps at one `sorry` of a shared Lean file. `notebook_lean_try` takes the file
+(`target`), the full name of the `declaration`, up to 32 `steps` and, where the proof has several `sorry`, which one
+(`hole`, from 1; 0 replaces the whole proof). `notebook_lean_close` tries a fixed list of closing tactics and stops at
+the first that leaves no goal; those the file's imports lack are in `not_in_library`.
+
+Lean elaborates the file once, and each step starts from the same goal. The reply has `goals_before` and an `outcome`
+for each step:
+
+| Outcome | Meaning |
+| --- | --- |
+| `no_goal_left_unchecked` | Lean gave no error and no goal remains. The kernel did not replay it |
+| `goals_left`, `goal_unchanged` | `goals_after` lists the goals |
+| `rests_on_sorry` | it uses a placeholder, its own or that of another declaration |
+| `lean_error` | `lean_said` has Lean's words |
+| `refused_before_lean` | the screen of the ordinary check refused the text |
+| `time_limit`, `not_tried` | the call has 45 seconds; steps that ended before keep their outcome |
+
+`axioms` names axioms beyond the three standard ones, and `uses_itself` a step that uses its own theorem.
+A trial keeps no receipt and writes no file, and `standing` always says that it is not a check. Only `check` with its
+kernel replay gives a claim a standing.
+
+- Each call runs a program, so the owner approves it on a card first. An agent without cards, such as a side agent, is
+  refused.
+- The file and every project file that it imports must be shared (`lean_trial_import_not_shared`). Packages of the
+  selected Lean project can be imported; the compiled modules of its own folder cannot.
+- Every step passes the screen by itself and in its place. Lean then runs in the sandbox of the check. For this one
+  call the notebook server has no outer sandbox, because macOS does not allow one inside another.
+- A Lean release that cannot run the program is refused (`lean_trial_lean_unsupported`).
+
 ## Resolve, check and review
 
 The `declarations` action with a project-relative `file` lists all identified
@@ -119,6 +151,23 @@ The status tells three outcomes apart:
 `lean_ended_without_diagnostic`, or `lean_target_missing` when the source holds no
 theorem of the requested name.
 
+### Second kernel
+
+When the Lean installation has `nanoda_bin` and `leanexport` beside `lean`, a proof that
+Lean accepted is exported and judged again by Nanoda, with the same permitted axioms and
+only if the export states what Lean stored. The receipt then carries `second_kernel`:
+
+| `result` | Meaning | Status of the check |
+| --- | --- | --- |
+| `agreed` | Nanoda accepted the same statement | `checked` |
+| `refused` | Nanoda refused it, or the export states something else | `unconfirmed`, refusal `lean_second_kernel_refused` |
+| `not_available` | No second kernel, or it could not judge | `checked` |
+| `stopped` | Time, memory or export size limit | `checked` |
+
+`reason` and `detail` say why it did not agree. `kernel`, `version`, `exporter` and `identity`
+(content digests of both programs) name what was used; the preview pins the same `identity`.
+Receipts from before 0.0.8, and checks that ended without a proof, have no `second_kernel`.
+
 ### Source screen
 
 Source that could run code while it is checked, or skip the kernel, is refused
@@ -150,16 +199,33 @@ compiled modules, not from Lean's messages.
   availability. `source_state` is current, stale or unavailable.
 - `reopen` with `receipt_id` and original `file` returns historical source
   bytes as UTF-8 after verifying the original digest.
+- `reasons` with an empty object returns the owner's reason for each attempt that has one, by
+  receipt ID. `save_reason` takes `receipt_id` and `reason`, one short line. An empty reason
+  takes the earlier one back. Reasons are kept in a file of their own beside the receipt, with every
+  earlier wording. The receipt is not written, and neither `get`, `list` nor an agent's
+  inspection of a receipt returns the reason.
 - `review` records a separate human judgment against the check and retains past reviews.
 - `pin` with `receipt_id` and `author` promotes checked evidence against the
-  unchanged claim revision and source digests. Its run identity references the
-  check receipt. Repeated promotion of the same receipt returns the same pin.
+  unchanged claim and source digests. A change elsewhere in the notebook does not
+  matter. Its run identity references the check receipt. Repeated promotion of the
+  same receipt returns the same pin.
+- The pin's relation follows the declaration's role on the claim: a linked
+  counterexample is `contrary`, every other role is `supporting`. The receipt shows it
+  as `evidence_relation`. After a change of role, `pin` appends a corrected revision.
+- `evidence_review` is the review that a pin records now, or null while no judgment is
+  about the claim. When it differs from the pin's `review`, `pin` appends a revision with
+  it. A withdrawn pin is refused.
+- `claim_changed` says that the claim's words, assumptions, scope, quantifiers or
+  definitions differ from those at the check.
 
 ```json
 {"action":"review","params":{"receipt_id":"returned-receipt-id","author":"Researcher","correspondence":"uncertain","rationale":"Check covers two reports. Need the continuous valuation domain."}}
 ```
 
-Correspondence states are agrees, disagrees and uncertain. Question resolution
+Correspondence states are agrees, disagrees and uncertain. The summary shows `stale`
+when the claim changed after the judgment, and keeps the judgment beside it. A receipt
+from before 0.0.8 records no claim identity: any change of its notebook makes its review
+stale. Question resolution
 is independent. Propose assumption changes through the ordinary reviewed
 source or block edit mechanism.
 
@@ -202,6 +268,21 @@ a block or editing a proof sketch does not change the scope of a claim.
 Pinning after a new correspondence review appends a distinct evidence revision.
 The previous review, source and receipt remain inspectable.
 
+## The label of a claim
+
+`notebook_claim_standing.claim_standings` gives each claim with a declaration link, evidence or an open
+obligation one label, for its line on the page and for the list of open claims. The owner's page and list
+read it. No agent tool does.
+
+- `Checked by Lean` needs a link with the role target, a passed check with allowed axioms, unchanged sources,
+  claim and assumptions, and a review that agrees. Otherwise the label names what is missing:
+  `Checked, restricted case, match not reviewed`.
+- `Check failed`, `Changed since check` and `Not checked` follow the last check of the declaration for that claim.
+- `Computed` is an experiment pin with a run. `Evidence` is any other supporting pin. `Contrary evidence` and
+  `Failed evidence` keep their name after the file changed.
+- A large file that was not read since it changed is `file not compared`: a page never waits for its digest.
+- Failures stand first, then what changed, then what is open. A claim whose first mark is one of these is in the list.
+
 ## Dependency graph, workspace inspection, obligations, and staleness cascade
 
 `notebook_theory.handle(project, owner, action, params)` includes read-only navigation, obligation tracking, and assumption-change impact previews that run without invoking Lean or Lake:
@@ -210,6 +291,7 @@ The previous review, source and receipt remain inspectable.
 | --- | --- | --- |
 | `workspace` | empty object | Read-only inspection of `lean-toolchain`, `lakefile.toml`/`lakefile.lean`, `lake-manifest.json`, targets, and declared dependencies (never executes Lake hooks). |
 | `dependencies` | empty object | Passive project-wide graph (up to 128 `.lean` files / 8 MiB total) of the imports, declarations, uses and `sorry`/`admit` sites. Each declaration has a `proof_state` and the names it comes through in `via`. `digests` holds the SHA-256 of each file read, and `complete` is false when a file could not be read. |
+| `question` | `file`, `name`, optional `expected_source_digest`; or `receipt_id` and `error` | The selection for a question to an agent: the whole declaration and, for an error of a check, Lean's own text of it. |
 | `freshness` | `digests` from `dependencies` | `state` is `current` or `stale`, with the files `changed`, `added` and `removed` since. |
 | `obligations` | optional `block_id` | Open proof obligations, unreviewed correspondence judgments, and `sorry` items; keeps conjecture resolution explicitly manual. |
 | `nav` | optional `block_id` | Combined snapshot returning `workspace`, `graph`, and `obligations` in one read-only call. |
@@ -231,3 +313,16 @@ stays open in `obligations` while the declaration it names is still open in the 
 declaration is listed with a null `declaration`.
 
 `notes` also enriches each linked declaration with `receipt_id` and its 4-state `epistemic_summary` (formal check status, axiom/assumption scope, correspondence review state, and open question status).
+
+## Repairing a proof with an agent
+
+A check returns `errors`: `file`, `line`, `summary`, `goal` (what Lean wrote below the first line) and the
+`declaration` the error stands in. `question` turns a declaration or one of these errors into a selection. The error
+is read again from the stored check each time, and it is refused as `stale_check` once a checked source changed.
+
+An edit of such a selection may replace that one declaration. It is refused when it renames it, adds another
+command or declaration, or touches anything else in the file. It remains a proposal until the researcher accepts it.
+
+`review/three_way` lists `claims` for each edited `.lean` file: `changed` (another statement), `definition_changed`,
+`removed` and `unread` (the statement could not be told from the proof). An empty list says nothing about a changed
+`variable`, `notation` or import, which can change what a statement means.

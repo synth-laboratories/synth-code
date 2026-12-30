@@ -14,12 +14,10 @@ from .client import Client
 from .fault_words import failed_line, link_notice, notice
 from .history_wire import OwnerSteerStatus, owner_steer_record, steering_receipt
 from .live_turns import LiveTurns
-from .model_picker import model_binding
 from .protocol import Event
 from .render_types import PanelState
 from .renderer_events import EventKind, RenderEvent, render_event
 from .research_events import research_event
-from .side_panel import profile_side_agents
 from .turn_status import JournalConnection
 from .view import InputHistory
 from .wire import FrameType, WireRefusal, decode_frame, history_rows
@@ -50,6 +48,7 @@ class TerminalJournal:
         self.heard_at: str | None = None  # the newest event's time
         self.history_at: int | None = None
         self.history_before: int | None = None
+        self.grade_history = None
         self.inspected_event: Event | None = None
         self.earlier_history: Future | None = None
         self._activity_revision = 0
@@ -61,8 +60,12 @@ class TerminalJournal:
         self.profile: dict[str, Any] = {}
         self.profile_revision: str | None = None
         self.paused_providers: set[str] = set()
+        self.resumable: set[str] = set()
+        """The paused providers that `/resume` lets go on. The others wait for a sign-in."""
         self.models: dict[tuple[str, str], dict[str, Any]] = {}
         self.service_tiers: dict[tuple[str, str, str], str] = {}
+        self.in_box = False
+        self.extra_folder: str | None = None  # The path of the run's one folder outside the workspace.
         self.notification_floor: int | None = None
         self.automation_cursor = 0  # The newest event that says that an automation changed.
         # Persistent delivery-gap count for the footer status (`gaps N`).
@@ -200,6 +203,7 @@ class TerminalJournal:
     def _seed(self, history, state, status: str, steering_operation: tuple[str, str] | str | None) -> str:
         self.history_at = history["cursor"]
         self.history_before = history.get("before")
+        self.grade_history = state.get("grade_history")
         seeded = history_rows(history, state)
         for refusal in seeded.refused:
             status = self._refuse(refusal)
@@ -234,7 +238,16 @@ class TerminalJournal:
         self.cursor = history["cursor"]
         if state["profile"] is not None:
             self.profile = state["profile"]
-        self.paused_providers = {pause["provider"] for pause in state.get("provider_pauses") or ()}
+        self.extra_folder = (state.get("extra_folder") or {}).get("path")
+        self.in_box = state.get("agent_box") is not None
+        pauses = state.get("provider_pauses") or ()
+        self.paused_providers = {pause["provider"] for pause in pauses}
+        if pauses:
+            from .agent_incidents import resumable_providers
+
+            self.resumable = set(resumable_providers(pauses))
+        else:
+            self.resumable = set()
         self.panels.restore_snapshot(
             self.profile, state.get("side_activity") or [], nodes=tuple(state.get("nodes") or ()),
             pauses=state.get("provider_pauses"),
@@ -301,9 +314,14 @@ class TerminalJournal:
         self.live.observe(typed)
         self.panels.observe(event)
         if kind is EventKind.PROVIDER_PAUSED:
+            from .agent_incidents import resumable_providers
+
             self.paused_providers.add(payload["provider"])
+            self.resumable.difference_update({payload["provider"]})
+            self.resumable.update(resumable_providers((payload,)))
         elif kind is EventKind.PROVIDER_RESUMED:
             self.paused_providers.discard(payload["provider"])
+            self.resumable.discard(payload["provider"])
         if event["kind"].startswith("automation."):
             self.automation_cursor = self.cursor
         # A turn of Core takes messages while it runs, and only the snapshot says so.
@@ -359,6 +377,12 @@ class TerminalJournal:
         elif kind == EventKind.CORE_SERVICE_TIER_CHANGED:
             binding = payload["role"], payload["provider"], payload["model"]
             self.service_tiers[binding] = payload["service_tier"]
+        elif kind == EventKind.BOX_STARTED:
+            self.in_box = True
+        elif kind == EventKind.FOLDER_GRANTED:
+            self.extra_folder = payload["path"]
+        elif kind == EventKind.FOLDER_REMOVED:
+            self.extra_folder = None
         elif kind == EventKind.CONFIG_CHANGED:
             self._configuration_changed(payload)
         elif event["kind"] in ("settings.queued", "settings.applied"):
@@ -390,6 +414,8 @@ class TerminalJournal:
     def model_bindings(self, capabilities) -> tuple[str, str]:
         if not self.profile:
             return "", ""
+        from .model_picker import model_binding
+
         core, side = self.profile["core"], self.profile.get("side")
         return (
             model_binding("core", core, self.models, self.service_tiers, capabilities),
@@ -401,6 +427,9 @@ class TerminalJournal:
     def side_model_bindings(self) -> dict[str, str]:
         if not self.profile or not (provider := self.profile.get("side")):
             return {}
+        from .model_picker import model_binding
+        from .side_panel import profile_side_agents
+
         roles = {"side": "side"}
         roles.update({key: name for name, key in profile_side_agents(self.profile).items()})
         return {

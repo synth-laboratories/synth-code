@@ -51,6 +51,7 @@ const PUSH_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Serialize)]
 pub(crate) struct Initialized {
     schema: u8,
+    offline: bool,
     edition: crate::edition::Edition,
     limits: InitializeLimits,
     capabilities: &'static [&'static str],
@@ -371,7 +372,21 @@ impl Gateway {
         Ok(Subscribed { after }.into())
     }
 
-    async fn dispatch(&self, mut request: Request) -> Result<CommandReply> {
+    async fn dispatch(&self, request: Request) -> Result<CommandReply> {
+        if matches!(
+            &request.command,
+            Command::ModelList(_) | Command::ModelSelect(_) | Command::ModelInspect(_)
+        ) {
+            let ids = run_ids(&request.run);
+            return self
+                .dispatch_inner(request)
+                .await
+                .map_err(|error| catalog_refusal(error, ids));
+        }
+        self.dispatch_inner(request).await
+    }
+
+    async fn dispatch_inner(&self, mut request: Request) -> Result<CommandReply> {
         match &mut request.command {
             Command::SourceRegister(registration) => {
                 registration.connection_id = Some(self.connection_id);
@@ -419,7 +434,15 @@ impl Gateway {
         }
         if !*self.bootstrap_done.borrow() {
             let mut wait = self.bootstrap_done.clone();
-            let _ = wait.wait_for(|done| *done).await;
+            wait.wait_for(|done| *done)
+                .await
+                .context("default_pack_bootstrap_aborted")?;
+        }
+        if let Some(reply) = crate::agent_box::session::person(&self.actor, &request.run, &request.command).await? {
+            return Ok(reply);
+        }
+        if let Some(reply) = crate::agent_box::agent_run::person(&self.actor, &request.run, &request.command).await? {
+            return Ok(reply);
         }
         if let Command::ModelList(list) = &request.command {
             crate::model_discovery::refresh(&self.actor, &request.run, list).await?;
@@ -451,9 +474,13 @@ impl Gateway {
             _ => None,
         };
         let wake = CommitWake::for_request(&request);
+        let ended = matches!(&request.command, Command::End { .. }).then(|| request.run.clone());
         let retain_custody = turn.is_some()
             || wake.is_some()
             || (!crate::journal::is_read(&request) && crate::surface::is_command(&request.command));
+        if let Some((run, id)) = &turn {
+            self.runs.require_account(run, id).await?;
+        }
         let observed = crate::core_eligibility::checked_denial(&self.actor, &request).await?;
         let reply = match observed {
             Some(denial) => {
@@ -471,6 +498,15 @@ impl Gateway {
         }
         if let Some(wake) = wake {
             self.runs.wake(wake);
+        }
+        if let Some(run) = ended {
+            // The changes were kept after each call, so nothing waits for this.
+            tokio::task::spawn_blocking(move || {
+                crate::agent_box::agent_run::end(&run);
+                if let Err(refusal) = crate::agent_box::session::end(&run) {
+                    eprintln!("agent_box_not_ended: {refusal}");
+                }
+            });
         }
         if let Some((run, id)) = turn {
             return match reply {
@@ -632,10 +668,12 @@ fn initialize(client_version: &str, capabilities: &[String], scoped: bool) -> Re
             "side_angel_manager_v1",
             "side_angel_team_v1",
             "job_launch_custody",
+            "input_sender",
         ]
     };
     Ok(Initialized {
         schema: 2,
+        offline: crate::core_eligibility::is_offline(),
         edition: crate::edition::EDITION,
         limits: InitializeLimits {
             frame_bytes: wire::FRAME_BYTES_MAX,
@@ -650,13 +688,161 @@ fn initialize(client_version: &str, capabilities: &[String], scoped: bool) -> Re
     .into())
 }
 
+const COMMAND_NAMES: &[&str] = &[
+    "start",
+    "trace",
+    "read",
+    "read_blob",
+    "put_input_blob",
+    "get_input",
+    "get_input_result",
+    "submit_input",
+    "withdraw_input",
+    "give_input",
+    "wake.fire_now",
+    "propose",
+    "approve",
+    "clear_grants",
+    "deny",
+    "defer",
+    "execute",
+    "record",
+    "describe",
+    "configure",
+    "set_model",
+    "set_settings_apply",
+    "set_service_tier",
+    "turn",
+    "assess",
+    "spawn",
+    "close",
+    "documents",
+    "revise",
+    "snapshot",
+    "cancel",
+    "steer",
+    "edit_request",
+    "preview",
+    "end",
+    "resume_provider",
+    "resolve_provider_approval",
+    "turn_live",
+    "resume",
+    "checkpoint",
+    "events",
+    "composition",
+    "acknowledge",
+    "watch",
+    "viewer",
+    "hillclimb.campaign.revise",
+    "hillclimb.candidate.freeze",
+    "hillclimb.grade.record",
+    "core.intent.submit",
+    "review.decision.open",
+    "initialize",
+    "subscribe",
+    "ui_manage",
+    "source.register",
+    "glyph.register",
+    "hillclimb.evidence.bind",
+    "memory.read.record",
+    "source.fact",
+    "source.frame",
+    "source.health",
+    "source.snapshot",
+    "source.events",
+    "source.subscribe",
+    "source.viewer",
+    "nodes.active",
+    "hillclimb.results",
+    "rex_open_view",
+    "rex_lookup_view",
+    "rex_close_view",
+    "owner_view",
+    "approvals.list",
+    "panels.standing",
+    "auto_approve.report",
+    "inline.views",
+    "mcp.results",
+    "mcp.follow",
+    "build_wake_authority",
+    "monitor.control",
+    "monitor.control_status",
+    "monitor.control_identity",
+    "automation.list",
+    "automation.control",
+    "automation.link",
+    "job.launch.bind",
+    "job.launch.settle",
+    "job.stop.refused",
+    "memory.record",
+    "plugin.access.revoked",
+    "glyph.view_intent.record",
+    "glyph.view_intent.resolve",
+    "mcp.event.record",
+    "side_angel",
+    "portal",
+    "agent_ui_owner",
+    "playbook",
+    "plan",
+    "set_goal",
+    "workflow.replay",
+    "workflow.bind",
+    "workflow.preview_trigger",
+    "command_log",
+    "model/list",
+    "model/inspect",
+    "model/select",
+    "fork",
+    "project_history",
+    "project_continue",
+    "folder_add",
+    "folder_remove",
+    "extra_folder",
+    "box_plan",
+    "box_start",
+    "box_changes",
+    "box_change",
+    "box_check",
+    "box_copy_back",
+    "box_agent",
+    "mac_panel_host",
+];
+
+#[cfg(test)]
+#[test]
+fn described_commands_match_both_wire_enums() -> Result<()> {
+    // Serde lists the complete expected variant set for an unknown tag.
+    let unknown = r#"{"op":"not_a_command"}"#;
+    let mut names = std::collections::BTreeSet::new();
+    for message in [
+        serde_json::from_str::<Command>(unknown)
+            .err()
+            .context("unknown command accepted")?
+            .to_string(),
+        serde_json::from_str::<GatewayCommand>(unknown)
+            .err()
+            .context("unknown gateway command accepted")?
+            .to_string(),
+    ] {
+        let variants = message
+            .split_once("expected one of ")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        names.extend(variants.split('`').skip(1).step_by(2).map(str::to_owned));
+    }
+    assert_eq!(names.len(), COMMAND_NAMES.len());
+    assert!(COMMAND_NAMES.iter().all(|name| names.contains(*name)));
+    Ok(())
+}
+
 fn describe(lifecycle: Option<crate::runtime_idle::Lifecycle>) -> Result<CommandReply> {
     Ok(Described {
         lifecycle,
         versions: [1, 2],
         retention: "local_until_removed",
         target: std::env::current_dir()?,
-        commands: &["start","trace","read","read_blob","put_input_blob","get_input","get_input_result","submit_input","withdraw_input","propose","approve","clear_grants","deny","defer","execute","record","describe","configure","set_model","set_settings_apply","set_service_tier","turn","assess","spawn","close","documents","revise","snapshot","cancel","steer","edit_request","preview","end","resume_provider","resolve_provider_approval","turn_live","resume","checkpoint","events","composition","acknowledge","watch","viewer","hillclimb.campaign.revise","hillclimb.candidate.freeze","hillclimb.grade.record","core.intent.submit","review.decision.open","initialize","subscribe","ui_manage","source.register","glyph.register","hillclimb.evidence.bind","memory.read.record","source.fact","source.frame","source.health","source.snapshot","source.events","source.subscribe","source.viewer","agent.tool","nodes.active","hillclimb.results","rex_open_view","rex_lookup_view","rex_close_view","owner_view","approvals.list","panels.standing","build_wake_authority","monitor.control","monitor.control_status","monitor.control_identity","automation.list","automation.control","automation.link","job.launch.bind","job.launch.settle","job.stop.refused","memory.record","plugin.access.revoked"],
+        commands: COMMAND_NAMES,
         plugins: &["research","memory","skills","swarms","hillclimb"],
         manifests: [hillclimb::manifest()],
         capabilities: composition::installed_capabilities(),
@@ -686,6 +872,21 @@ fn scope_refusal(run: &str) -> Refusal {
         actual: CheckValue::Flag(false),
         ids: run_ids(run),
     }
+}
+
+fn catalog_refusal(error: anyhow::Error, ids: FaultIds) -> anyhow::Error {
+    use crate::model_catalog::{CatalogContractError, CatalogContractErrorCode as Code};
+    let Some(contract) = error.downcast_ref::<CatalogContractError>() else {
+        return error;
+    };
+    let check = match contract.code {
+        Code::InvalidValue => "catalog_value_valid",
+        Code::InvalidCursor => "catalog_cursor_valid",
+        Code::RevisionMismatch => "catalog_revision_matches",
+        Code::SchemaVersionIncompatible => "catalog_schema_supported",
+        _ => return error,
+    };
+    invalid_request(check, ids).into()
 }
 
 fn invalid_request(check: &'static str, ids: FaultIds) -> Refusal {
@@ -732,11 +933,15 @@ fn response(result: Result<CommandReply>) -> Value {
                 json!({"ok":false,"error":error.to_string(),"code":fault.detail.code,"fault":fault})
             } else if let Some(refusal) = error.downcast_ref::<Refusal>() {
                 json!({"ok":false,"error":error.to_string(),"code":refusal.code,"refusal":refusal})
+            } else if let Some(refusal) = error.downcast_ref::<crate::mcp_bridge::host::HostRefusal>() {
+                json!({"ok":false,"error":error.to_string(),"code":refusal.code,"refusal":refusal})
             } else if let Some(refused) = error.downcast_ref::<crate::effect_refusal::ResearchRefused>() {
                 json!(crate::effect_refusal::RefusedAnswer::of(refused)) // lane:followups
             } else if let Some(missing) = error.downcast_ref::<composition::Unavailable>() {
                 json!({"ok":false,"error":error.to_string(),"code":missing.refusal.code,"detail":missing.requirement,"refusal":missing.refusal})
             } else {
+                // The client gets the plain code. The cause belongs in the private daemon log.
+                eprintln!("gateway_command_failed: {error:#}");
                 let fault = EngineFault::new(
                     "daemon",
                     Stage::Request,
@@ -832,4 +1037,39 @@ mod tests {
         assert_eq!(reply["result"]["runtimeSha256"], expected.as_str());
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_validation_preserves_request_and_run() -> Result<()> {
+    use crate::model_catalog::{CatalogContractError, CatalogContractErrorCode as Code};
+    for (code, check) in [
+        (Code::InvalidValue, "catalog_value_valid"),
+        (Code::InvalidCursor, "catalog_cursor_valid"),
+        (Code::RevisionMismatch, "catalog_revision_matches"),
+        (Code::SchemaVersionIncompatible, "catalog_schema_supported"),
+    ] {
+        let error = CatalogContractError::new(code, "field", "invalid");
+        let refusal = catalog_refusal(error.into(), run_ids("catalog-run"));
+        let typed = refusal.downcast_ref::<Refusal>().context("typed catalog refusal")?;
+        assert_eq!(typed.ids.run.as_deref(), Some("catalog-run"));
+        assert_eq!(typed.failed_check, check);
+        assert_eq!(typed.code, RefusalCode::InvalidRequest);
+        assert!(matches!(typed.stage, Stage::Request));
+        assert!(!typed.retryable);
+        let reply = command_reply(Some(41), Err(refusal));
+        assert_eq!(reply["id"], 41);
+        assert_eq!(reply["refusal"]["ids"]["run"], "catalog-run");
+        assert_eq!(reply["refusal"]["failed_check"], check);
+    }
+    for code in [
+        Code::PluginAuthorizationForbidden,
+        Code::AuthorizationInvariantViolated,
+        Code::DuplicateModelIdentity,
+    ] {
+        let error = CatalogContractError::new(code, "field", "invalid");
+        let preserved = catalog_refusal(error.into(), run_ids("catalog-run"));
+        assert_eq!(preserved.downcast_ref::<CatalogContractError>().map(|e| e.code), Some(code));
+    }
+    Ok(())
 }

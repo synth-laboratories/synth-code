@@ -9,17 +9,21 @@ sequences, variation selectors, emoji modifiers, tags and regional-indicator pai
 from __future__ import annotations
 
 import ctypes
+import locale
 import re
 from collections.abc import Iterable, Iterator, Sequence
+from functools import lru_cache
 from unicodedata import category
 
 __all__ = [
     "cell_width",
+    "clean_line",
     "clip_words",
     "fit_cells",
     "fit_cells_at",
     "fold_cells",
     "graphemes",
+    "in_screen_cells",
     "render_char",
     "sanitize_text",
     "wrap_cells",
@@ -46,7 +50,17 @@ _VISIBLE_FORMAT = frozenset("­؀؁؂؃؄؅۝܏࣢")
 _VS16_NARROW_BASES = frozenset("#*0123456789©®")
 
 
+# Common single-cell UI punctuation and box-drawing glyphs verified against
+# render_char() at import time so locale-dependent wcwidth stays authoritative.
+_SINGLE_CELL_UI_CANDIDATES = "·•│─…›—–‘’“”✓✗┌┐└┘├┤┬┴┼╭╮╰╯●○◆◇▸▾▪▫"
+
+
 def sanitize_text(text: str, *, expand_tabs: bool = True) -> str:
+    if text.isprintable():
+        return text
+    if text.isascii() and "\x1b" not in text:
+        cleaned = text.replace("\r\n", "\n").replace("\r", "\n") if "\r" in text else text
+        return cleaned.replace("\t", "  ") if (expand_tabs and "\t" in cleaned) else cleaned
     # Strip to a fixed point: removing one sequence can join an ESC to the bytes
     # after it and form a new one (``"\x1b\x1b[m[m"``).
     cleaned = text
@@ -75,8 +89,27 @@ def _is_modifier(code: int) -> bool:
     return 0x1F3FB <= code <= 0x1F3FF
 
 
-def render_char(ch: str) -> tuple[str, int]:
-    """Paint one code point on its own; zero-width format characters stay zero."""
+def _is_zwj_pictograph(ch: str) -> bool:
+    code = ord(ch)
+    if code >= 0x1F000:
+        return code <= 0x1FAFF
+    if 0x2600 <= code <= 0x27BF:
+        return True
+    if 0x2194 <= code <= 0x21AA or 0x2300 <= code <= 0x23FF or 0x2B00 <= code <= 0x2BFF:
+        return True
+    return code in (
+        0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x24C2, 0x25AA, 0x25AB,
+        0x25B6, 0x25C0, 0x25FB, 0x25FC, 0x25FD, 0x25FE, 0x2934, 0x2935, 0x3030, 0x303D, 0x3297, 0x3299,
+    )
+
+
+def _current_ctype() -> str:
+    return locale.setlocale(locale.LC_CTYPE)
+
+
+@lru_cache(maxsize=1024)
+def _render_non_ascii_for_locale(ctype: str, ch: str) -> tuple[str, int]:
+    del ctype
     code = ord(ch)
     if _is_bidi_control(code):
         return " ", 1
@@ -90,46 +123,140 @@ def render_char(ch: str) -> tuple[str, int]:
     return ch, width
 
 
+def _render_non_ascii(ch: str) -> tuple[str, int]:
+    return _render_non_ascii_for_locale(_current_ctype(), ch)
+
+
+def render_char(ch: str) -> tuple[str, int]:
+    """Paint one code point on its own; zero-width format characters stay zero."""
+    code = ord(ch)
+    if 32 <= code <= 126:
+        return ch, 1
+    if code < 128:
+        return " ", 1
+    return _render_non_ascii(ch)
+
+
+@lru_cache(maxsize=8)
+def _plain_ui_fullmatch_for_locale(ctype: str):
+    safe = "".join(
+        ch
+        for ch in _SINGLE_CELL_UI_CANDIDATES
+        if ch.isprintable()
+        and ch not in (_ZWJ, _VS16)
+        and not _is_regional(ord(ch))
+        and not _is_modifier(ord(ch))
+        and _render_non_ascii_for_locale(ctype, ch) == (ch, 1)
+    )
+    if not safe:
+        return None
+    return re.compile(rf"[\x20-\x7e{re.escape(safe)}]*").fullmatch
+
+
+def _plain_ui_fullmatch():
+    return _plain_ui_fullmatch_for_locale(_current_ctype())
+
+
+def _is_plain_cells(text: str) -> bool:
+    """True when every code point is already sanitized and paints as its own 1-cell cluster."""
+    if text.isascii():
+        return text.isprintable()
+    matcher = _plain_ui_fullmatch()
+    return matcher is not None and matcher(text) is not None
+
+
+def clean_line(text: str) -> str:
+    """TEXT as one line without anything a terminal obeys or a reader cannot see: for a display that draws it as it is."""
+    if _is_plain_cells(text):
+        return text
+    return "".join(render_char(char)[0] for char in sanitize_text(text))
+
+
 def graphemes(text: Iterable[str]) -> Iterator[tuple[str, int]]:
     """Yield ``(rendered, cells)`` per grapheme cluster of already-sanitized text.
 
     A cluster with no base (zero-width text at the very start) yields width 0.
     """
+    if isinstance(text, str):
+        if text.isascii():
+            if text.isprintable():
+                for ch in text:
+                    yield ch, 1
+                return
+            for ch in text:
+                yield (ch, 1) if 32 <= ord(ch) <= 126 else (" ", 1)
+            return
+        matcher = _plain_ui_fullmatch()
+        if matcher is not None and matcher(text) is not None:
+            for ch in text:
+                yield ch, 1
+            return
     rendered: list[str] = []
     width = 0
     base = ""
+    base_pictographic = False
     regionals = 0
     joined = False
     for ch in text:
         code = ord(ch)
         painted, cells = render_char(ch)
         extends = bool(rendered) and (
-            joined
+            (joined and _is_zwj_pictograph(ch))
             or (cells == 0 and painted == ch)
-            or (_is_modifier(code) and width == 2)
+            or (_is_modifier(code) and base_pictographic)
             or (_is_regional(code) and regionals == 1)
         )
         if extends:
             rendered.append(painted)
-            joined = ch == _ZWJ
+            joined = ch == _ZWJ and base_pictographic
             if _is_regional(code):
                 regionals += 1
                 width = 2
-            elif ch == _VS16 and (ord(base) >= 0x2000 or base in _VS16_NARROW_BASES):
+            elif _is_modifier(code) or (ch == _VS16 and (ord(base) >= 0x2000 or base in _VS16_NARROW_BASES)):
                 width = 2
             continue
         if rendered:
             yield "".join(rendered), width
         rendered, width, base = [painted], cells, painted
+        base_pictographic = width > 0 and _is_zwj_pictograph(ch) and not _is_modifier(code) and not _is_regional(code)
         regionals = 1 if _is_regional(code) else 0
-        joined = ch == _ZWJ
+        joined = False
         if regionals:
             width = 2
     if rendered:
         yield "".join(rendered), width
 
 
+def in_screen_cells(text: str) -> str:
+    """TEXT for curses, which keeps a cell for each part of a joined emoji: the parts past its width go.
+
+    Curses would give the four people of a family eight cells, and the next words would be drawn over the ones after it.
+    """
+    if text.isascii() and text.isprintable():
+        return text
+    if not text.isascii():
+        matcher = _plain_ui_fullmatch()
+        if matcher is not None and matcher(text) is not None:
+            return text
+    kept: list[str] = []
+    for cluster, width in graphemes(text):
+        if len(cluster) == 1:
+            kept.append(cluster)
+            continue
+        used = 0
+        for at, sign in enumerate(cluster):
+            used += render_char(sign)[1]
+            if used > width:
+                cluster = cluster[:at].rstrip(_ZWJ)
+                break
+        kept.append(cluster)
+    return "".join(kept)
+
+
 def fit_cells(text: str, limit: int) -> str:
+    # Only plain single-cell text is already sanitized and one cell per code point.
+    if _is_plain_cells(text):
+        return text[:max(0, limit)]
     return _fit(graphemes(sanitize_text(text)), limit)
 
 
@@ -138,6 +265,15 @@ def fit_cells_at(text: str, start: int, limit: int) -> str:
 
     TEXT is already sanitized. Wrapping a long line row by row stays linear this way.
     """
+    if limit <= 0:
+        return ""
+    if start >= 0:
+        if text.isascii():
+            row = text[start:start + limit]
+            if row.isprintable():
+                return row
+        elif (matcher := _plain_ui_fullmatch()) is not None and matcher(text) is not None:
+            return text[start:start + limit]
     return _fit(graphemes(text[index] for index in range(start, len(text))), limit)
 
 
@@ -164,6 +300,12 @@ def wrap_cells(line: str, limit: int) -> list[str]:
     """
     if limit <= 0:
         return []
+    if _is_plain_cells(line):
+        if not line:
+            return []
+        if len(line) <= limit:
+            return [line]
+        return [line[index:index + limit] for index in range(0, len(line), limit)]
     cleaned = sanitize_text(line)
     pieces: list[str] = []
     current: list[str] = []
@@ -190,6 +332,21 @@ def fold_cells(line: str, limit: int) -> list[str]:
     """
     if limit <= 0:
         return []
+    if _is_plain_cells(line):
+        if not line:
+            return []
+        length = len(line)
+        if length <= limit:
+            return [line]
+        rows: list[str] = []
+        start = 0
+        while start < length:
+            end = min(start + limit, length)
+            if end < length:
+                end = _fold_plain_at(line, start, end, limit)
+            rows.append(line[start:end])
+            start = end
+        return rows
     cells = [(cluster, width) if width <= limit else (_REPLACEMENT, 1) for cluster, width in graphemes(sanitize_text(line))]
     if cells and cells[0][1] == 0:
         del cells[0]  # nothing to attach to
@@ -205,6 +362,22 @@ def fold_cells(line: str, limit: int) -> list[str]:
         rows.append("".join(cluster for cluster, _ in cells[start:end]))
         start = end
     return rows
+
+
+def _fold_plain_at(line: str, start: int, end: int, limit: int) -> int:
+    """Where the row from START ends for plain 1-cell text when END is the first cell that does not fit."""
+    if line[end - 1] == " " or line[end] == " ":
+        return end
+    space = line.rfind(" ", start, end)
+    word = space + 1 if space >= 0 else start
+    stop = min(word + limit + 1, len(line))
+    after = line.find(" ", end, stop)
+    if after < 0:
+        after = stop
+    if after - word <= limit and line[start:word].strip(" "):
+        return word
+    slash = line.rfind("/", word + 1, end)
+    return slash + 1 if slash >= 0 else end
 
 
 def _fold_at(cells: Sequence[tuple[str, int]], start: int, end: int, limit: int) -> int:
@@ -223,12 +396,17 @@ def _fold_at(cells: Sequence[tuple[str, int]], start: int, end: int, limit: int)
 
 def cell_width(text: str) -> int:
     """Measure text already prepared for terminal painting."""
+    if text.isascii():
+        return len(text)
+    matcher = _plain_ui_fullmatch()
+    if matcher is not None and matcher(text) is not None:
+        return len(text)
     return sum(width for _, width in graphemes(text))
 
 
 def clip_words(text: str, width: int) -> str:
     """One line of TEXT, cut after a whole word with an ellipsis."""
-    line = " ".join(text.split())
+    line = " ".join(clean_line(text).split())
     if cell_width(line) <= width or width <= 1:
         return fit_cells(line, max(0, width))
     words = line.split(" ")

@@ -16,7 +16,7 @@ enum NotebookSavedSessions {
     var title: String {
       let folder = URL(fileURLWithPath:target.workspace).lastPathComponent
       let place = folder == target.run ? "" : folder + "  ·  "
-      return (pinned ? "★  " : "") + place + target.run
+      return (pinned ? "•  " : "") + place + target.run
     }
   }
 
@@ -51,9 +51,14 @@ enum NotebookSavedSessions {
   }
 
   private static func current() throws -> [Entry] {
+    #if SYNTH_DEVELOPMENT_CONTROL
+    // The previous desktop's profiles are never part of a UI inspection.
+    return []
+    #else
     let defaults = UserDefaults.standard
     guard !defaults.bool(forKey:"noHistory"), Setup.historyEditable else { return [] }
     return try decode(defaults.persistentDomain(forName:domain) ?? [:])
+    #endif
   }
 
   private static func resolve(_ identity: String) throws -> Destination {

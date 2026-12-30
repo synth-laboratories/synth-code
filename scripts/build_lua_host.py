@@ -18,13 +18,22 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[1:1] = [str(ROOT / "python"), str(ROOT / "python/src")]  # a checkout, an exported tree
-from synth_code.lua_host import LuaHostRefused, verified, write_record  # noqa: E402
+from synth_code.lua_host import LuaHostRefused, verified, write_record
 
 CRATE = ROOT / "crates" / "lua-host"
 OUTPUT = ROOT / "target" / "lua-host" / "synth-lua"
 # The app and the platform wheel run on macOS 15, whatever macOS builds them.
 _TARGET = ("-mmacosx-version-min=15.0",) if sys.platform == "darwin" else ()
-FLAGS = ("-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-DSYNTH_LUA_STANDALONE", *_TARGET)
+FLAGS = (
+    "-std=gnu11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-DSYNTH_LUA_STANDALONE",
+    f"-ffile-prefix-map={ROOT}=/src",
+    *_TARGET,
+)
 
 
 class LuaSourceChanged(ValueError):

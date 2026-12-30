@@ -32,6 +32,7 @@ use crate::{
     step_settle::{AwaitingApprovalReceipt, AwaitingApprovalStatus, StepPark, park_step_turn, settle_cancelled, settle_steps},
     step_transport::{AdapterStepTransport, StepCancel, StepEvent, StepSink},
     tool_registry::ToolRegistry,
+    turn_context::with_background,
     turn_actor::{JobPhase, Steering, Turn, TurnMsg},
 };
 
@@ -135,18 +136,20 @@ pub(crate) fn rebuild_step_turn(db: &Connection, run: &str, turn: &str) -> Resul
     let provider = crate::roles::DispatchProvider::from_assignment(&provider_raw)?;
     let (model, effort) = crate::effort_policy::reserved(db, run, reservation)?;
     let role = run_step_role(db, run, &actor)?;
-    let body: Vec<u8> = db
+    let (body, ask_at): (Vec<u8>, Option<usize>) = db
         .query_row(
-            "SELECT b.body FROM events e JOIN blobs b ON b.sha256=json_extract(e.payload,'$.context_ref.sha256')
+            "SELECT b.body,json_extract(e.payload,'$.ask_at') FROM events e
+             JOIN blobs b ON b.sha256=json_extract(e.payload,'$.context_ref.sha256')
              WHERE e.run=? AND e.seq=?",
             params![run, reservation],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .with_context(|| format!("step_turn_rebuild_missing_context: {run}/{turn}"))?;
     let context = String::from_utf8(body).context("step_turn_rebuild_context_utf8")?;
     let instructions = crate::turn_context::docs::instructions(db, run, turn, role)?;
     // lane:manager — a side turn re-reads the digest section it recorded at start.
-    let context = with_digest(&context, crate::side_digest::recorded_context(db, run, turn)?);
+    let digest = crate::side_digest::recorded_context(db, run, turn)?;
+    let context = with_background(&context, ask_at, digest.as_deref())?;
     step_turn_with(
         run,
         turn,
@@ -174,7 +177,8 @@ pub(crate) fn adapter_transport<S: StepSink>(
         .ok_or_else(|| turn.fault(FaultCode::AdapterStart, "provider_interpreter_required"))?;
     let transport = AdapterStepTransport::new(program, custody.to_path_buf(), format!("{}-{}", turn.run, turn.id), sink)
         .with_provider(turn.provider)
-        .with_dispatch_journal(turn.journal.clone(), turn.run.to_owned());
+        .with_dispatch_journal(turn.journal.clone(), turn.run.to_owned())
+        .with_ready_adapter();
     let cancel = transport.cancel_handle();
     Ok((transport, cancel))
 }
@@ -198,7 +202,7 @@ pub(crate) async fn run_steps<T: StepTransport>(
         return crate::turn_actor::settle(turn.journal, turn.run, turn.id, turn.cancelled()).await;
     }
     // lane:manager — a side agent's digest gate: skip an unchanged cadence review
-    // (no model call) or append the digest it reviews (`side_digest`, SYN-6426).
+    // (no model call) or add the digest it reviews (`side_digest`, SYN-6426).
     let section = match side_gate(turn, dispatch, role).await? {
         crate::side_digest::Gate::Skip { hash } => {
             let receipt = crate::side_digest::gate::skipped_receipt(turn.provider, &hash)?;
@@ -207,7 +211,7 @@ pub(crate) async fn run_steps<T: StepTransport>(
         crate::side_digest::Gate::Review { section } => Some(section),
         crate::side_digest::Gate::NoDigest => None,
     };
-    let context = with_digest(dispatch.context(), section);
+    let context = with_background(dispatch.context(), dispatch.ask_at(), section.as_deref())?;
     let after = u64::try_from(started.reservation).context("step_turn_negative_reservation")?;
     turn.live.begin(turn.run, turn.id, after)?;
     let (run, id, reservation) = (turn.run.to_owned(), turn.id.to_owned(), started.reservation);
@@ -297,14 +301,6 @@ async fn side_gate(turn: &Turn<'_>, dispatch: &ProviderDispatch, role: StepRole)
     turn.journal.transact(move |db| crate::side_digest::gate(db, &run, &id, &actor)).await
 }
 
-/// The dispatched context, with the recorded digest section appended when there is one.
-fn with_digest(context: &str, section: Option<String>) -> String {
-    match section {
-        Some(section) => format!("{context}\n\n{section}"),
-        None => context.to_owned(),
-    }
-}
-
 /// A step turn has no live steering channel: refuse every steer claimed during
 /// the step (and any still pending) so the owner's message is kept as input for
 /// the next turn. Runs after each step, before settle, park or cancel.
@@ -349,8 +345,10 @@ impl StepSurface {
     /// transport reports as `Surface`.
     pub(crate) async fn forward(mut self, turn: &Turn<'_>) -> Result<AdapterStream> {
         while let Some(event) = self.events.recv().await {
+            if let StepEvent::StepStarted { purpose } = event {
+                self.stream.begin_step(turn, purpose)?;
+            }
             let Some(frame) = frame(event) else {
-                self.stream.begin_step();
                 continue;
             };
             match self.stream.apply(turn, frame).await? {
@@ -376,8 +374,8 @@ impl StepSurface {
     }
 }
 
-/// The adapter frame a step event applies, or `None` for the step boundary, which
-/// moves the stream's per-step message numbering instead.
+/// The adapter frame a step event applies, or `None` for the step boundary, which moves the
+/// stream's per-step message numbering instead (`AdapterStream::begin_step`).
 fn frame(event: StepEvent) -> Option<AdapterFrame> {
     Some(match event {
         StepEvent::MessageDelta { message_id, phase, offset, text } => {
@@ -390,6 +388,6 @@ fn frame(event: StepEvent) -> Option<AdapterFrame> {
         StepEvent::ReasoningSummary { item, text } => AdapterFrame::ReasoningSummary { item, text },
         StepEvent::Progress { label } => AdapterFrame::Progress { label },
         StepEvent::Retrying { fault, progress } => AdapterFrame::Retrying { fault, progress },
-        StepEvent::StepStarted => return None,
+        StepEvent::StepStarted { .. } => return None,
     })
 }

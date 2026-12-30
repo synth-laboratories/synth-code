@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -31,13 +32,13 @@ from ..notebook_connection import (
     RunIdentity,
     Share,
 )
-from ..notebook_project import NotebookProject
+from ..notebook_project import NotebookProject, ProjectError, ProjectErrorCode
 from ..notebook_run_locator import RunLocator
 from ..notebook_workspace import source_project
 from ..terminal_mcp import WorkspaceGrants
 from .storage import digest, exclusive
 
-__all__ = ("ConnectError", "ConnectRefusal", "Setup", "Workspace", "open_project")
+__all__ = ("ConnectError", "ConnectRefusal", "ConnectStage", "Setup", "Workspace", "open_project")
 
 
 class ConnectRefusal(StrEnum):
@@ -47,13 +48,44 @@ class ConnectRefusal(StrEnum):
     ENDED_UNREAD = "notebook_ended_run_file_unread"
     # Nothing here says which notebook the run had.
     UNKNOWN_UNREAD = "notebook_unknown_run_file_unread"
+    # The access is over. Whether another run still uses the server is not known, so the server stays.
+    OTHER_UNREAD = "notebook_other_run_unread"
+
+
+class ConnectStage(StrEnum):
+    SETUP = "setup"
+    RUN_FILE = "run_file"
+    OTHER_NOTEBOOK = "other_notebook"
+    OTHER_ACCESS = "other_access"
 
 
 class ConnectError(ValueError):
-    def __init__(self, code: ConnectRefusal, detail: str) -> None:
+    def __init__(self, code: ConnectRefusal, stage: ConnectStage, detail: str) -> None:
         self.code = code
+        self.stage = stage
         self.detail = detail
         super().__init__(f"{code}: {detail}")
+
+
+# The run's access is over, or was never here. Any other refusal says nothing about it.
+_OVER = frozenset({
+    connections.Refusal.NOT_CONNECTED, connections.Refusal.REVOKED, connections.Refusal.EXPIRED,
+    connections.Refusal.REPLACED, connections.Refusal.DISCONNECTED, connections.Refusal.OTHER_FOLDER,
+})
+# What `source_project` answers when the notebook or its coding folder is not the one that was shared.
+_MOVED = frozenset({"code_notebook_changed", "code_folder_changed", "code_folder_overlap"})
+
+
+def _is_gone(error: OSError | ValueError) -> bool:
+    """Whether ERROR says that the notebook, or its coding folder, is not where it was."""
+    if isinstance(error, ProjectError):
+        return error.code is ProjectErrorCode.MISSING or isinstance(error.__cause__, FileNotFoundError)
+    return isinstance(error, FileNotFoundError) or str(error) in _MOVED
+
+
+def _other_unread(locator: RunLocator, stage: ConnectStage, error: Exception) -> ConnectError:
+    cause = str(error) if isinstance(error, ValueError) else f"{type(error).__name__}: {error}"
+    return ConnectError(ConnectRefusal.OTHER_UNREAD, stage, f"{stage} of {locator.run} not readable ({cause})")
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +160,8 @@ class Workspace:
         identity = RunIdentity(str(self.directory), run)
         with self._alone():
             if self.setup() != shown:
-                raise ConnectError(ConnectRefusal.SETUP_CHANGED, "the workspace settings changed since they were shown")
+                raise ConnectError(
+                    ConnectRefusal.SETUP_CHANGED, ConnectStage.SETUP, "the workspace settings changed since they were shown")
             connection = connections.connect(
                 project, owner, identity, share, run_access,
                 files=files, revision=revision, duration_seconds=duration_seconds,
@@ -139,9 +172,10 @@ class Workspace:
                     connection_id=connection.id,
                 ))
                 self._install(shown)
-            except BaseException:
+            except BaseException as error:
                 connections.end(project, owner, connection.id, EndReason.DISCONNECTED)
-                self._leave(identity)
+                if (unread := self._leave(identity)) is not None:
+                    error.add_note(str(unread))
                 raise
         return connection
 
@@ -149,7 +183,8 @@ class Workspace:
         """End this run's connection. The last one out restores the workspace.
 
         The record of the run says where its notebook is. When it is damaged, OWNER's store says what the run
-        holds, so the access ends all the same, and then the refusal names what could not be read.
+        holds, so the access ends all the same, and then the refusal names what could not be read. So it does when
+        another run's notebook cannot be read: that run may still use the server, which then stays.
         """
         identity = RunIdentity(str(self.directory), run)
         with self._alone():
@@ -157,13 +192,18 @@ class Workspace:
             ended = damage is not None and connections.disconnect_run(owner, notes_root, identity)
             if damage is not None and damage.code is connections.Refusal.NOT_CONNECTED and not ended:
                 raise damage
-            self._leave(identity)
+            unread = self._leave(identity)
         if damage is None:
+            if unread is not None:
+                raise ConnectError(
+                    unread.code, unread.stage, f"the notebook is disconnected; the server stays: {unread.detail}"
+                ) from unread
             return
         if ended:
-            raise ConnectError(ConnectRefusal.ENDED_UNREAD, f"the notebook is disconnected; {damage.detail}")
+            raise ConnectError(
+                ConnectRefusal.ENDED_UNREAD, ConnectStage.RUN_FILE, f"the notebook is disconnected; {damage.detail}")
         raise ConnectError(
-            ConnectRefusal.UNKNOWN_UNREAD,
+            ConnectRefusal.UNKNOWN_UNREAD, ConnectStage.RUN_FILE,
             f"{damage.detail}, and this owner's store has nothing open for the run; the run can no longer reach a notebook",
         )
 
@@ -180,24 +220,45 @@ class Workspace:
             connections.Refusal.IDENTITY_INVALID, "the run locator names a connection that its store does not have"
         )
 
-    def _leave(self, identity: RunIdentity) -> None:
+    def _leave(self, identity: RunIdentity) -> ConnectError | None:
+        """Take the run out, and the server with the last one. Returned: why the server stays though no run is known to use it."""
         locators.remove(self.state, identity)
-        if not any(self._live(other) for other in locators.scan(self.state)):
+        unread: ConnectError | None = None
+        for other in locators.scan(self.state):
+            try:
+                if self._live(other):
+                    return None
+            except ConnectError as error:
+                unread = unread or error
+        if unread is None:
             self._uninstall()
+        return unread
 
     def _live(self, locator: RunLocator) -> bool:
-        """Whether another run here can still use the server. One whose notebook is gone cannot."""
+        """Whether another run here can still use the server. One whose notebook is gone cannot.
+
+        A notebook that is there and cannot be read, or an owner's store that does not answer, is refused with its
+        stage and cause: it may be read again later, and its run would then miss the server.
+        """
         if locator.workspace != str(self.directory):
             return False
         owner = Path(locator.owner)
         try:
             project = open_project(owner, Path(locator.notes_root))
-        except (OSError, ValueError):  # Its folder, or the coding folder it belongs to, is not where it was.
+        except (OSError, ValueError) as error:
+            if _is_gone(error):
+                return False
+            raise _other_unread(locator, ConnectStage.OTHER_NOTEBOOK, error) from error
+        if not owner.is_dir():
             return False
         try:
             connections.active(project, owner, locator.identity, locator.connection_id)
-        except ConnectionRefused:
-            return False
+        except ConnectionRefused as error:
+            if error.code in _OVER:
+                return False
+            raise _other_unread(locator, ConnectStage.OTHER_ACCESS, error) from error
+        except (OSError, ValueError, sqlite3.Error) as error:
+            raise _other_unread(locator, ConnectStage.OTHER_ACCESS, error) from error
         return True
 
     def _install(self, shown: Setup) -> None:
@@ -232,7 +293,8 @@ class Workspace:
         except FileNotFoundError:
             return None
         if not isinstance(raw, dict) or set(raw) != set(_Installed.__slots__) or raw["workspace"] != str(self.directory):
-            raise ConnectError(ConnectRefusal.RECORD_INVALID, f"{self._record} is not this workspace's record")
+            raise ConnectError(
+                ConnectRefusal.RECORD_INVALID, ConnectStage.SETUP, f"{self._record} is not this workspace's record")
         return _Installed(**raw)
 
     def _save(self, installed: _Installed) -> None:

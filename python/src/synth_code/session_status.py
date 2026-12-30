@@ -8,8 +8,9 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
+from . import agent_box, extra_folder
+from .home_paths import home_relative
 from .labels import code_label
-from .model_capability_matrix import documented_capability
 from .permission_mode import PermissionMode
 
 __all__ = ["ContextFill", "SessionFacts", "SessionStatus", "context_window", "fill_of", "gather", "home_relative"]
@@ -36,6 +37,8 @@ class ContextFill:
 
     tokens: int | None
     window: int | None
+    # How the answer after this reading ended, when nobody reported what it used.
+    unreported: str | None = None
 
     @property
     def over(self) -> bool:
@@ -43,6 +46,15 @@ class ContextFill:
 
     @property
     def label(self) -> str:
+        if self.unreported is None:
+            return self._reading
+        answer = "last answer" if self.unreported == "completed" else "cut answer"
+        if self.tokens is None:
+            return f"–  Not reported for the {answer}"
+        return f"{self._reading} · before the {answer}, which has no count"
+
+    @property
+    def _reading(self) -> str:
         if self.tokens is None:
             return "–  Not measured yet"
         if self.window is None:
@@ -54,25 +66,25 @@ class ContextFill:
 
 
 def context_window(model: str | None) -> int | None:
-    documented = documented_capability(model) if model else None
+    if not model:
+        return None
+    from .model_capability_matrix import documented_capability
+
+    documented = documented_capability(model)
     return documented.context_tokens if documented is not None else None
 
 
 def fill_of(view: Mapping, model: str | None) -> ContextFill:
-    report = (view.get("context_usage") or {}).get("last_report") or {}
-    tokens = report.get("input_tokens")
-    return ContextFill(tokens if type(tokens) is int and tokens >= 0 else None, context_window(model))
+    usage = view.get("context_usage") or {}
+    tokens = (usage.get("last_report") or {}).get("input_tokens")
+    uncounted = usage.get("unreported")
+    return ContextFill(
+        tokens if type(tokens) is int and tokens >= 0 else None, context_window(model),
+        None if uncounted is None else uncounted["outcome"] or "completed")
 
 
 def _count(number: int, one: str, many: str = "") -> str:
     return f"{number} {one if number == 1 else many or one + 's'}"
-
-
-def home_relative(path: Path) -> str:
-    try:
-        return f"~/{path.relative_to(Path.home())}"
-    except ValueError:
-        return str(path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,8 +99,14 @@ class SessionStatus:
     @property
     def model(self) -> str | None:
         """The model in use. The Synth route has one model and its name is the provider's."""
+        if self.facts.model:
+            return self.facts.model
         core = (self.view.get("profile") or {}).get("core")
-        return self.facts.model or (core if documented_capability(core or "") else None)
+        if not core:
+            return None
+        from .model_capability_matrix import documented_capability
+
+        return core if documented_capability(core) else None
 
     @property
     def cost(self) -> str | None:
@@ -118,6 +136,11 @@ class SessionStatus:
             return None
         return PermissionMode.parse(profile.get("permissions", PermissionMode.MANUAL.value)).title
 
+    @property
+    def extra_folder(self) -> str | None:
+        found = extra_folder.shown(self.view)
+        return None if found is None else " · ".join(filter(None, (home_relative(Path(found["path"])), found["fault"])))
+
     def rows(self) -> Sequence[tuple[str, str]]:
         """What is known. A value nobody reported has no row; `--json` names it."""
         fill = fill_of(self.view, self.model)
@@ -129,6 +152,8 @@ class SessionStatus:
             ("Running", self.running),
             ("Needs you", self.waiting),
             ("Workspace", home_relative(self.workspace) if self.workspace else None),
+            ("Box", agent_box.status_line(self.view)),
+            ("Extra folder", self.extra_folder),
             ("Permissions", self.permission),
             ("Version", self.version),
         )
@@ -152,6 +177,8 @@ class SessionStatus:
             "nodes": view["nodes"],
             "pending_effects": len(view.get("pending_effects") or ()),
             "workspace": str(self.workspace) if self.workspace else None,
+            "extra_folder": view.get("extra_folder"),
+            "agent_box": view.get("agent_box"),
             "permissions": (view.get("profile") or {}).get("permissions", PermissionMode.MANUAL.value),
             "version": self.version,
         }, indent=2, sort_keys=True, ensure_ascii=False)

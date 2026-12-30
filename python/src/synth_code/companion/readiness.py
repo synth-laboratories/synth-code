@@ -212,7 +212,7 @@ def project(
         reason = "pending_settlement"
     elif budget.get("remaining_steps") == 0 or budget.get("remaining_micros") == 0:
         reason = "cap_exhausted"
-    elif provider == "chatgpt-subscription":
+    elif provider in {"chatgpt-subscription", "morph-subscription", "reflection-subscription", "on-device"}:
         reason = "subscription_unverified"
     elif usage in {"signed_out", "denied_scope", "rate_limited", "partial"}:
         reason = usage

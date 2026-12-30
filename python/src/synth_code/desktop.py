@@ -10,12 +10,16 @@ import platform
 import plistlib
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 import tomllib
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distributions, version
 from pathlib import Path
@@ -31,7 +35,9 @@ from .desktop_notebook import plan as plan_notebook
 from .desktop_notebook import render_studio_html as render_notebook_studio_html
 from .desktop_notebook import stage as stage_notebook
 from .edition import BUILD_EDITION, Edition
+from .known_notebooks import installed_owner
 from .limits import LIMITS
+from .process_group import signal_group
 
 __all__ = [
     "BUNDLE_ID",
@@ -59,64 +65,31 @@ ATTACH_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 # Reviewed public v0.0.6 Swift source set compiled into Synth Code.app.
 SWIFT_SOURCES: tuple[str, ...] = (
-    "App.swift",
-    "AuthSession.swift",
-    "AutomationDrawer.swift",
-    "BlockAnswerFetch.swift",
-    "BlockContract.swift",
-    "BlockPanel.swift",
-    "BlockPanelModel.swift",
-    "EvidenceDocument.swift",
-    "EvidencePanel.swift",
+    "App.swift", "AuthSession.swift", "AutomationCard.swift", "AutomationDrawer.swift",
+    "AutomationGraph.swift", "StandingStack.swift", "BlockAnswerFetch.swift", "BlockContract.swift",
+    "BlockPanel.swift", "BlockPanelModel.swift", "EvidenceDocument.swift", "EvidencePanel.swift",
     "LocalJob.swift",
-    "SessionStream.swift",
-    "PluginModels.swift",
-    "PanelChips.swift",
-    "AgentIncident.swift",
-    "AgentMessages.swift",
-    "AgentRoster.swift",
-    "RoleAccess.swift",
-    "StatusMenu.swift",
-    "ApprovalCard.swift",
-    "ApprovalReview.swift",
-    "ConversationTable.swift",
-    "PillManager.swift",
-    "CodexTurns.swift",
-    "SearchResult.swift",
-    "FormulaPictures.swift",
-    "FormulaReader.swift",
-    "PluginConfirmation.swift",
-    "UsageReader.swift",
-    "UsageCard.swift",
-    "UsageDocument.swift",
-    "KeptDrafts.swift",
-    "SpokenDraft.swift",
-    "PanelHeader.swift",
-    "BlockStanding.swift",
-    "StateMark.swift",
-    "BridgePushCoordinator.swift",
-    "BridgeStream.swift",
-    "CliBootstrap.swift",
-    "CodePane.swift",
-    "CodeScreen.swift",
-    "Codex.swift",
-    "Desktop.swift",
-    "Input.swift",
-    "LocalModel.swift",
-    "Manager.swift",
-    "ModelPickerPopover.swift",
-    "PanelLayout.swift",
-    "Pill.swift",
-    "PluginsView.swift",
-    "PortalsView.swift",
-    "Presence.swift",
-    "ResearchLiteViews.swift",
-    "ResearchRecords.swift",
-    "Runtime.swift",
-    "Settings.swift",
-    "Setup.swift",
-    "VisualPanel.swift",
-    "Windows.swift",
+    "McpAppsWebViewBridge.swift",  # release:mcp
+    "SessionStream.swift", "PluginModels.swift", "PanelChips.swift", "PanelOpeners.swift",
+    "PanelPill.swift", "InlinePlace.swift", "InlineViewCard.swift", "InlineViewHost.swift",
+    "ResultCard.swift", "ResultCardView.swift", "RunPlan.swift",
+    "LocalModelStatus.swift", "ResearchComparison.swift", "ThreadFrameDecoder.swift",
+    "PanelPillActions.swift", "PanelPillRow.swift", "PanelPillWindow.swift", "AgentIncident.swift",
+    "AgentMessages.swift", "AgentRoster.swift", "RoleAccess.swift", "StatusMenu.swift",
+    "ToolCallRow.swift", "ThreadStates.swift", "RecordedThreads.swift", "ComposerMenu.swift",
+    "ComposerCommands.swift", "ChangeQueue.swift", "SessionCopy.swift", "SwarmDetail.swift",
+    "BoxWorkflowDetail.swift", "ThreadLinkPopover.swift", "ChautauquaInspector.swift",
+    "ChautauquaPrism.swift", "ApprovalCard.swift", "ApprovalReview.swift", "ConversationTable.swift",
+    "PillManager.swift", "CodexTurns.swift", "SearchResult.swift", "FormulaPictures.swift",
+    "FormulaReader.swift", "PluginConfirmation.swift", "UsageReader.swift", "UsageCard.swift",
+    "UsageDocument.swift", "KeptDrafts.swift", "Notifier.swift", "SpokenDraft.swift",
+    "PanelHeader.swift", "BlockStanding.swift", "StateMark.swift", "BridgePushCoordinator.swift",
+    "BridgeStream.swift", "CliBootstrap.swift", "CodePane.swift", "CodeScreen.swift", "Codex.swift",
+    "Desktop.swift", "Input.swift", "LocalModel.swift", "Manager.swift", "ModelPickerPopover.swift",
+    "PanelLayout.swift", "Pill.swift", "PluginsView.swift", "PortalsView.swift", "Presence.swift",
+    "ResearchLiteViews.swift", "ResearchRecords.swift", "Runtime.swift", "Settings.swift",
+    "SignInPlace.swift", "ExtraFolder.swift", "SecurityDialogs.swift", "Setup.swift",
+    "VisualPanel.swift", "Windows.swift",
 )
 RESOURCES: tuple[str, ...] = ("SynthCode.icns", "Models.json", "ModelRunner.py")
 REQUIRED_ASSETS: tuple[str, ...] = ("Info.plist", "SideAngel.entitlements", *RESOURCES)
@@ -133,6 +106,12 @@ def parsers(parser: Any) -> None:
     commands = parser.add_subparsers(dest="desktop_action", required=True)
     for name in ("install", "update", "doctor", "open", "uninstall"):
         command = commands.add_parser(name)
+        if name != "uninstall" and BUILD_EDITION is Edition.BETA:
+            selector = command.add_mutually_exclusive_group()
+            selector.add_argument("--ui-v2", dest="ui_v2", action="store_true", default=None,
+                                  help="Select the pinned local v2 desktop")
+            selector.add_argument("--no-ui-v2", dest="ui_v2", action="store_false",
+                                  help="Select the original desktop")
         command.add_argument(
             "--applications-dir",
             type=Path,
@@ -145,6 +124,11 @@ def parsers(parser: Any) -> None:
                 action="store_true",
                 help="Attach the selected CLI run on launch",
             )
+            if BUILD_EDITION is Edition.BETA:
+                command.add_argument(
+                    "--include-run", action="append", metavar="RUN",
+                    help="Also list this recorded v2 workspace run. Repeat for up to 99 additional runs.",
+                )
             command.add_argument(
                 "--also-attach",
                 type=Path,
@@ -208,11 +192,101 @@ def _client_executable() -> Path:
     raise ValueError("Could not locate the synth-code CLI executable.")
 
 
-def _toolchain() -> tuple[str, str]:
-    compiler_probe = subprocess.run([XCRUN, "--find", "swiftc"], capture_output=True, text=True, check=False)
-    sdk_probe = subprocess.run(
-        [XCRUN, "--sdk", "macosx", "--show-sdk-path"], capture_output=True, text=True, check=False
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Stop PROC's process group cleanly: SIGTERM -> grace -> SIGKILL."""
+    # communicate() may time out on a pipe inherited by a grandchild even
+    # after the leader exits. Only the disappearance of the group proves exit.
+    grace = LIMITS.rex_lua_listener_stop_grace_seconds
+    for stop in (signal.SIGTERM, signal.SIGKILL):
+        if not signal_group(proc.pid, stop):
+            break
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            proc.poll()
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.02)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=LIMITS.transport_child_exit_seconds)
+
+
+def _run_bounded(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    capture_output: bool = False,
+    stdout: int | None = None,
+    text: bool = False,
+    check: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    """Run ARGV in a dedicated session with bounded timeout and process-group teardown."""
+    cmd = list(argv)
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        kwargs: dict[str, Any] = {
+            "timeout": timeout,
+            "start_new_session": True,
+        }
+        if capture_output:
+            kwargs["capture_output"] = True
+        elif stdout is not None:
+            kwargs["stdout"] = stdout
+        if text:
+            kwargs["text"] = True
+        if env is not None:
+            kwargs["env"] = dict(env)
+        return subprocess.run(cmd, check=check, **kwargs)
+
+    stdout_pipe = subprocess.PIPE if capture_output else stdout
+    stderr_pipe = subprocess.PIPE if capture_output else None
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=stdout_pipe,
+        stderr=stderr_pipe,
+        text=text,
+        env=dict(env) if env is not None else None,
+        start_new_session=True,
     )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc)
+        with suppress(OSError, subprocess.SubprocessError):
+            proc.communicate(timeout=LIMITS.transport_child_exit_seconds)
+        raise
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+    result: subprocess.CompletedProcess[Any] = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=out, stderr=err)
+    return result
+
+
+def _toolchain() -> tuple[str, str]:
+    try:
+        compiler_probe = _run_bounded(
+            [XCRUN, "--find", "swiftc"],
+            timeout=LIMITS.account_http_timeout_seconds,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        sdk_probe = _run_bounded(
+            [XCRUN, "--sdk", "macosx", "--show-sdk-path"],
+            timeout=LIMITS.account_http_timeout_seconds,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Timed out probing Apple Command Line Tools.") from exc
     compiler = compiler_probe.stdout.strip()
     sdk = sdk_probe.stdout.strip()
     if compiler_probe.returncode or not compiler or sdk_probe.returncode or not sdk or not Path(sdk).is_dir():
@@ -242,8 +316,58 @@ def _owned(app: Path) -> dict[str, Any] | None:
     return info
 
 
+def _running_app_pids(app: Path) -> list[int]:
+    """Return PIDs of processes whose executable resides inside `app/Contents/MacOS/`."""
+    macos_dir = app.resolve() / "Contents" / "MacOS"
+    if not macos_dir.is_dir():
+        return []
+    prefix = str(macos_dir) + os.sep
+    try:
+        probe = _run_bounded(
+            ["/bin/ps", "-axo", "pid=,comm="],
+            timeout=LIMITS.client_hello_timeout_seconds,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if probe.returncode != 0:
+        return []
+    pids: list[int] = []
+    self_pid = os.getpid()
+    for line in probe.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid == self_pid:
+            continue
+        if parts[1].strip().startswith(prefix):
+            pids.append(pid)
+    return sorted(pids)
+
+
+def _require_not_running(app: Path, action: str) -> None:
+    """Refuse to replace or remove an app bundle while processes rooted inside it are running (W26E-02)."""
+    pids = _running_app_pids(app)
+    if pids:
+        pid_list = ", ".join(str(pid) for pid in pids)
+        raise ValueError(
+            f"Refusing to {action} {app} while it is running (PID {pid_list}). "
+            f"Quit {NAME} first and retry."
+        )
+
+
 def _verify(app: Path) -> None:
-    subprocess.run([SIGN, "--verify", "--deep", "--strict", str(app)], check=True)
+    _run_bounded(
+        [SIGN, "--verify", "--deep", "--strict", str(app)],
+        timeout=LIMITS.oauth_http_timeout_seconds,
+        check=True,
+    )
 
 
 def _publish(staged: Path, app: Path, replacing: bool) -> None:
@@ -254,6 +378,53 @@ def _publish(staged: Path, app: Path, replacing: bool) -> None:
     swap, exclusive = 2, 4
     if rename(os.fsencode(staged), os.fsencode(app), swap if replacing else exclusive):
         raise OSError(ctypes.get_errno(), "Could not install desktop", str(app))
+
+
+@contextmanager
+def _install_stage(
+    app: Path, previous: dict | None, prefix: str, validate: Callable[[Path], None],
+) -> Iterator[Path]:
+    """Keep the previous app until the actual destination, including its signature, passes."""
+    app.parent.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(dir=app.parent, prefix=prefix))
+    staged = scratch / app.name
+    keep = False
+    try:
+        original = app.lstat() if previous is not None else None
+        yield staged
+        validate(staged)
+        if _owned(app) != previous or (original and not os.path.samestat(original, app.lstat())):
+            raise ValueError("Application changed during staging.")
+        if previous is not None:
+            _require_not_running(app, "replace")
+        incoming = staged.lstat()
+        _publish(staged, app, previous is not None)
+        keep = True
+        try:
+            if original and not os.path.samestat(original, staged.lstat()):
+                raise ValueError("Application changed during exchange.")
+            validate(app)
+            if not os.path.samestat(incoming, app.lstat()):
+                raise ValueError("Application changed after exchange.")
+        except BaseException:
+            # Do not exchange a concurrent install. Preserve both locations on failed recovery.
+            try:
+                if not os.path.samestat(incoming, app.lstat()):
+                    raise ValueError("Another install changed the desktop.")
+                if original is None:
+                    _publish(app, staged, False)
+                else:
+                    _publish(staged, app, True)
+                    if not os.path.samestat(original, app.lstat()) or _owned(app) != previous:
+                        raise ValueError("The previous desktop changed during recovery.")
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Desktop recovery incomplete. Staging folder retained at {scratch}") from exc
+            keep = False
+            raise
+        keep = False
+    finally:
+        if not keep:
+            shutil.rmtree(scratch)
 
 
 def _require_regular_file(path: Path, label: str) -> Path:
@@ -279,10 +450,8 @@ def _detect_notebook_assets(source_dir: Path) -> _NotebookAssets | None:
 
 
 def _notebook_local_config(app: Path) -> dict[str, str]:
-    data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")).expanduser().resolve()
-    notebook_home = data_home / "synth-code" / "notebook"
-    state_dir = notebook_home / "state"
-    library_dir = notebook_home / "library"
+    state_dir = installed_owner(Path.home(), os.environ).resolve()
+    library_dir = state_dir.with_name("library")
     resolved_app = app.resolve(strict=False)
     for directory in (state_dir, library_dir):
         if directory.is_relative_to(resolved_app):
@@ -336,14 +505,22 @@ def _build(
     sdk: str,
 ) -> None:
     notebook = _detect_notebook_assets(source_dir)
-    app.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=app.parent, prefix=".synth-build-") as scratch:
-        scratch_dir = Path(scratch)
+    client = Path(metadata["SynthCodeClientPath"])
+
+    def validate(target: Path) -> None:
+        _verify(target)
+        info = _owned(target)
+        if info is None or any(info.get(key) != value for key, value in metadata.items()):
+            raise ValueError("The desktop bundle changed during installation.")
+        if _metadata(client, source_dir) != metadata:
+            raise ValueError("Desktop inputs changed during build. Retry the install.")
+
+    with _install_stage(app, previous, ".synth-build-", validate) as staged:
+        scratch_dir = staged.parent
         module_cache = scratch_dir / "module-cache"
         build_tmp = scratch_dir / "tmp"
         module_cache.mkdir()
         build_tmp.mkdir()
-        staged = scratch_dir / app.name
         contents = staged / "Contents"
         resources = contents / "Resources"
         macos_dir = contents / "MacOS"
@@ -361,11 +538,13 @@ def _build(
         print(f"Building {NAME} {info['CFBundleShortVersionString']} locally…", flush=True)
         swift_files = [str(source_dir / name) for name in SWIFT_SOURCES]
         extra_flags: list[str] = []
+        if str(source_dir / "McpAppsWebViewBridge.swift") in swift_files:  # release:mcp
+            extra_flags.extend(("-D", "SYNTH_MCP_APPS"))  # release:mcp
         if notebook is not None:
             swift_files.extend(str(path) for path in notebook.swift_files)
             extra_flags.extend(("-D", "SYNTH_NOTEBOOK"))
         build_env = {**os.environ, "CLANG_MODULE_CACHE_PATH": str(module_cache), "TMPDIR": str(build_tmp)}
-        subprocess.run(
+        _run_bounded(
             [
                 compiler,
                 "-sdk",
@@ -386,10 +565,11 @@ def _build(
                 "-o",
                 str(macos_dir / NAME),
             ],
+            timeout=LIMITS.policy_build_timeout_seconds,
             check=True,
             env=build_env,
         )
-        subprocess.run(
+        _run_bounded(
             [
                 SIGN,
                 "--force",
@@ -400,12 +580,9 @@ def _build(
                 str(source_dir / "SideAngel.entitlements"),
                 str(staged),
             ],
+            timeout=LIMITS.oauth_http_timeout_seconds,
             check=True,
         )
-        _verify(staged)
-        if _owned(app) != previous:
-            raise ValueError("Application changed during build. Retry the install.")
-        _publish(staged, app, previous is not None)
 
 
 def _check_platform() -> None:
@@ -516,10 +693,15 @@ def _open_app(app: Path, args: dict[str, Any], client: Path, metadata: dict[str,
             secondary = _secondary_connection(also_attach, connection)
             _verify_secondary_server(secondary)
             connections.append(secondary)
-        serve = [str(client), "--offline", "--workspace", connection["workspace"], "--run", connection["run"]]
+        serve = [str(client), "--local-client", "--workspace", connection["workspace"], "--run", connection["run"]]
         if "state" in connection:
             serve.extend(["--state", connection["state"]])
-        receipt = subprocess.run([*serve, "serve"], stdout=subprocess.PIPE, check=True)
+        receipt = _run_bounded(
+            [*serve, "serve"],
+            timeout=LIMITS.daemon_startup_timeout_seconds,
+            stdout=subprocess.PIPE,
+            check=True,
+        )
         if json.loads(receipt.stdout).get("ready") is not True:
             raise ValueError("Workspace server unavailable.")
         # Read usage for the attached CLI account. Desktop login and logout
@@ -528,7 +710,7 @@ def _open_app(app: Path, args: dict[str, Any], client: Path, metadata: dict[str,
         command[1:1] = ["--env", f"SYNTH_ATTACHED_USAGE_HOME={Path(home).expanduser().resolve()}"]
         data = json.dumps(connections).encode("utf-8").hex()
         command.extend(["-noHistory", "YES", "-connections", f"<{data}>"])
-    subprocess.run(command, check=True)
+    _run_bounded(command, timeout=LIMITS.oauth_http_timeout_seconds, check=True)
 
 
 def _manage(args: dict[str, Any]) -> None:
@@ -539,12 +721,35 @@ def _manage(args: dict[str, Any]) -> None:
     previous = _owned(app)
     if action == "uninstall":
         if previous is not None:
+            _require_not_running(app, "uninstall")
             shutil.rmtree(app)
             print(f"Removed {app}. Session data retained.")
         return
 
+    if BUILD_EDITION is Edition.BETA:
+        from . import desktop_canary
+
+        if desktop_canary.selected(args, previous):
+            client = _client_executable().resolve(strict=True)
+            version = _distribution_version()
+            if action in ("install", "update"):
+                if previous is not None:
+                    _require_not_running(app, action)
+                desktop_canary.install(app, previous, client, version)
+                print(f"Installed {app} · v2")
+            elif action == "open":
+                desktop_canary.open_app(app, args, client, version)
+            else:
+                desktop_canary.verify(app, client, version)
+                print(f"Verified {NAME} {version} · v2 package and CLI match")
+            return
+    elif args.get("ui_v2") is not None or args.get("include_run"):
+        raise ValueError("The v2 desktop is unavailable in this edition.")
+
+    if args.get("include_run"):
+        raise ValueError("--include-run requires a v2 desktop.")
     source_dir = _source_dir()
-    client = _client_executable()
+    client = _client_executable().resolve(strict=True)
     metadata = _metadata(client, source_dir)
     current = previous is not None and all(previous.get(key) == value for key, value in metadata.items())
 
@@ -553,6 +758,8 @@ def _manage(args: dict[str, Any]) -> None:
         if action == "doctor":
             print(f"Swift compiler  {compiler}\nmacOS SDK       {sdk}\nCLI             {client}\nApplication     {app}")
         elif action == "update" or not current:
+            if previous is not None:
+                _require_not_running(app, action)
             _build(app, metadata, previous, source_dir, compiler, sdk)
             print(f"Installed {app}")
             return
@@ -570,6 +777,9 @@ def run(args: dict[str, Any], parser: Any) -> int:
     """Execute the parsed `synth-code desktop` command."""
     try:
         _manage(args)
+    except subprocess.TimeoutExpired as exc:
+        executable = exc.cmd[0] if isinstance(exc.cmd, (list, tuple)) and exc.cmd else str(exc.cmd)
+        parser.error(f"{executable} timed out after {exc.timeout}s")
     except subprocess.CalledProcessError as exc:
         executable = exc.cmd[0] if isinstance(exc.cmd, (list, tuple)) and exc.cmd else str(exc.cmd)
         parser.error(f"{executable} failed with exit code {exc.returncode}")

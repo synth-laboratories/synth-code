@@ -135,7 +135,7 @@ const NotebookInlineDiscussion = (() => {
 
     const head = h("div", { class: "row outline-disc-head" },
       toggleBtn,
-      h("span", { class: "outline-disc-title" }, String(summary.title || "Discussion")),
+      h("span", { class: "outline-disc-title" }, NotebookMath.brief(h, summary.title || "Discussion")),
       h("span", {
         class: "pill outline-disc-badge" + (meta.tone ? " " + meta.tone : ""),
         "data-disc-status": String(summary.status || "idle"),
@@ -149,7 +149,7 @@ const NotebookInlineDiscussion = (() => {
     const excerptNode = excerpt
       ? h("div", { class: "outline-disc-excerpt" },
         h("span", { class: "outline-disc-speaker" }, "Agent"),
-        h("span", { class: "outline-disc-text" }, excerpt))
+        h("span", { class: "outline-disc-text" }, NotebookMath.brief(h, excerpt)))
       : null;
 
     const refCount = Number(summary.reference_count || 0);

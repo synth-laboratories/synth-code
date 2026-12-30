@@ -10,9 +10,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from types import MappingProxyType
 
+from .agent_accounts import key_accounts
+
 _BY_MEANING: Mapping[str, str] = MappingProxyType({
     # What was asked
     "request not valid": """
+        invalid desk_request_invalid desk_unexpected_params
         request_refused invalid_action invalid_command invalid_params invalid_method invalid_options
         invalid_request_id invalid_protocols object_required duplicate_field nonfinite_number
         invalid_attachment invalid_audience invalid_cursor invalid_deferral invalid_desktop_action
@@ -27,7 +30,31 @@ _BY_MEANING: Mapping[str, str] = MappingProxyType({
         invalid_preference_action invalid_notebook_arguments invalid_outline
         invalid_interaction invalid_layer invalid_reason invalid_flag invalid_key invalid_project_id
         preference_object_required epoch_required frame_required missing_page
+        alias_required path_required invalid_attachment_frame invalid_chatgpt_default
+        invalid_decision_all_choice invalid_decision_selection thread_invalid_input
         """,
+    # A new thread from an old one
+    "open a project first": "fork_project_required",
+    "the copy is not the thread that was asked for": "fork_identity_changed",
+    "choose another project folder": "move_project_required",
+    "a folder that you closed is in this project": "move_project_closed",
+    "the thread changed meanwhile · try again": "move_history_changed",
+    "the copy did not finish · the thread is still here": "move_upload_failed",
+    "the copy could not be checked · the thread is still here": "move_receipt_changed",
+    # What a thread holds
+    "the attachment did not arrive whole · attach it again": "attachment_changed attachment_incomplete",
+    "attachment is not text": "invalid_attachment_text",
+    "earlier messages not readable": "desktop_history_unreadable",
+    "the output of this command is not there": "command_unavailable",
+    "this reply is not there": "reply_unavailable",
+    "the chosen sample is no longer the current one": "selected_sample_unavailable",
+    "text moved in its file · search again": "source_moved",
+    "only the owner of this thread can do that": "thread_owner_required",
+    "too many saved thread settings": "thread_prefs_limit",
+    "workflow not found": "box_workflow_not_found",
+    "file not changed by this workflow": "box_workflow_change_not_found",
+    "changes of this workflow are gone": "box_workflow_changes_unavailable",
+    "workflow did not stop": "box_workflow_stop_refused",
     "not valid JSON": "invalid_json",
     "arguments not valid": "invalid_arguments",
     "this action does not exist": """
@@ -171,6 +198,9 @@ _BY_MEANING: Mapping[str, str] = MappingProxyType({
     "message belongs to another agent": "message_not_yours",
     "delivery not confirmed": "delivery_unconfirmed submission_requires_reconciliation",
     "nothing to resume": "nothing_to_resume",
+    "session not readable now": "desktop_export_unreadable",
+    "no longer waiting for that time": "wake_not_pending",
+    "swarm not found here": "swarm_not_found",
     "nothing to undo": "nothing_to_undo",
     "provider not paused": "provider_not_paused",
     "paused": "paused",
@@ -179,6 +209,37 @@ _BY_MEANING: Mapping[str, str] = MappingProxyType({
     "job changed since it was shown": "source_grant_changed job_identity_mismatch",
     "job cannot be stopped from here": "job_stop_read_only",
     "action not available": "action_unavailable",
+    "approval preview incomplete": "approval_preview_incomplete",
+    "standing permissions could not be cleared": "standing_grants_not_cleared",
+    "citation unavailable": "citation",
+    "model not valid": "model_invalid",
+    "provider not valid": "provider_invalid",
+    "Cockpit context changed": "cockpit_context_changed",
+    "Cockpit data incomplete": "cockpit_incomplete",
+    "Cockpit selection changed": "cockpit_scope_changed",
+    "Cockpit snapshot expired": "cockpit_snapshot_expired",
+    "Cockpit snapshot does not match": "cockpit_snapshot_mismatch",
+    "Cockpit snapshot removed": "cockpit_snapshot_removed",
+    "Cockpit thread changed": "cockpit_thread_changed",
+    "Cockpit thread not valid": "cockpit_thread_invalid",
+    "too many turns to show in Cockpit": "cockpit_turn_limit",
+    "Cockpit storage is unsafe": "unsafe_cockpit_store",
+    "session folder is unsafe": "unsafe_sessions_directory",
+    "Studio action refused": "desk_action_refused",
+    "block too large for Studio": "desk_block_oversize",
+    "Studio frame not valid": "desk_frame_invalid",
+    "Studio identity not valid": "desk_identity_invalid",
+    "Studio page not valid": "desk_page_invalid",
+    "Studio page not found": "desk_page_missing",
+    "private content cannot be transferred": "desk_private_transfer",
+    "Studio project changed": "desk_project_changed",
+    "Studio reply too large": "desk_reply_limit",
+    "Studio review changed": "desk_review_changed",
+    "Studio review not valid": "desk_review_invalid",
+    "Studio review not confirmed": "desk_review_unconfirmed",
+    "Studio revision changed": "desk_revision_changed",
+    "Studio folder not valid": "desk_root_invalid",
+    "Studio threads changed": "desk_threads_changed",
     "approval changed since it was shown": "approval_changed",
     "playbook changed": "playbook_revision_changed playbook_agent_changed",
     "automation not found": "automation_not_found",
@@ -197,6 +258,10 @@ _BY_MEANING: Mapping[str, str] = MappingProxyType({
     "settings changed elsewhere": "desktop_settings_changed preference_changed",
     "too many settings": "settings_limit",
     "ChatGPT sign-in needed": "chatgpt_sign_in_required",
+    "account not connected": "agent_key_missing agent_key_no_key agent_key_off agent_key_disabled",
+    "key is for another address": "agent_key_other_address agent_key_unknown_address",
+    "key file not readable": "agent_key_unreadable",
+    "account refused the key": "agent_key_refused",
     "ChatGPT plan needed": "subscription_quota_required",
     "provider not available": "provider_unavailable",
     "tool not available": "tool_unavailable",
@@ -322,6 +387,7 @@ _BY_MEANING: Mapping[str, str] = MappingProxyType({
     "notebook connection not readable": "notebook_setup_record_invalid",
     "disconnected · connection file not readable": "notebook_ended_run_file_unread",
     "connection file not readable": "notebook_unknown_run_file_unread",
+    "disconnected · notebook of another session not readable": "notebook_other_run_unread",
 })
 
 
@@ -335,4 +401,6 @@ def _invert(by_meaning: Mapping[str, str]) -> dict[str, str]:
     return words
 
 
-SIDE_ANGEL_WORDS: Mapping[str, str] = MappingProxyType(_invert(_BY_MEANING))
+SIDE_ANGEL_WORDS: Mapping[str, str] = MappingProxyType(_invert({
+    **_BY_MEANING, **{f"{account.label} not connected": account.sign_in_required for account in key_accounts()},
+}))

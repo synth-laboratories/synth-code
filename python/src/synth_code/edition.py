@@ -46,6 +46,7 @@ __all__ = [
     "edition_from_initialize",
     "feature_available",
     "offered",
+    "provider_environment",
     "qualification_shoal_origin",
     "require_feature",
     "require_skill_action",
@@ -70,7 +71,9 @@ BUILD_EDITION = Edition.PUBLIC
 # twin below: loopback 127.0.0.1 only, and only with the harness's explicit marker.
 BETA_ENV_SWITCHES = frozenset(
     {
+        "MORPH_BASE_URL",
         "SYNTH_CODE_FIXTURE",
+        "SYNTH_CODE_RELEASES",
         "SYNTH_CODE_SHOAL_ORIGIN",
         "SYNTH_CODE_INFERENCE_SESSION",
         "SYNTH_CODE_INFERENCE_GRANT_FILE",
@@ -87,6 +90,24 @@ BETA_ENV_SWITCHES = frozenset(
         "SYNTH_OAUTH_BASE_URL",
         "SYNTH_AUTH_FILE",
     }
+)
+
+
+def provider_environment(env: Mapping[str, str]) -> Mapping[str, str]:
+    """Filter inherited notebook credentials before probing or spawning a provider."""
+    if BUILD_EDITION is Edition.BETA:
+        return env
+    return {key: env[key] for key in env if key not in BETA_ENV_SWITCHES}
+
+# Notebook account lookup and bundled MCP commands use this same build-time selection.
+# A public parent must not pass a beta account override, even to an older installed command.
+_BETA_ACCOUNT_OVERRIDES = (
+    "SYNTH_API_BASE_URL", "SYNTH_AUTH_FILE", "SYNTH_CODE_ORG", "SYNTH_OAUTH_BASE_URL",
+)
+ACCOUNT_ENVIRONMENT = (
+    *(_BETA_ACCOUNT_OVERRIDES if BUILD_EDITION is Edition.BETA else ()),
+    "XDG_CONFIG_HOME",
+    "SSL_CERT_DIR", "SSL_CERT_FILE", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
 )
 
 
@@ -172,6 +193,7 @@ class Feature(StrEnum):
     HOSTED_SERVICES = "hosted_services"
     HOSTED_ARTIFACTS = "hosted_artifacts"
     INDEX = "index"
+    INDEX_TOOLS = "index_tools"  # Synth Index for agents: the pack and its bundled server
     MULTI_AGENT = "multi_agent"
     PLUGINS = "plugins"
     MEMORY = "memory"
@@ -192,6 +214,7 @@ FEATURE_MODULES: dict[Feature, str] = {
     Feature.HOSTED_SERVICES: f"{__package__}.services",
     Feature.HOSTED_ARTIFACTS: f"{__package__}.artifacts",
     Feature.INDEX: f"{__package__}.index",
+    Feature.INDEX_TOOLS: "synth_code_plugins.synth_index",
     # Delegated and side agents: the subagents pack is their surface (spawn, close, the
     # subagent-delegation guide, the side-agent panels). Public from v0.0.3 (SYN-6299), where
     # the runtime still admits them only for a run whose profile sets "subagents": "on".
@@ -251,7 +274,10 @@ def feature_available(feature: Feature) -> bool:
     """
     if BUILD_EDITION is not Edition.BETA and feature not in PUBLIC_FEATURES:
         return False
-    return find_spec(FEATURE_MODULES[feature]) is not None
+    try:
+        return find_spec(FEATURE_MODULES[feature]) is not None
+    except ModuleNotFoundError:
+        return False  # The package around it is not installed here either.
 
 
 def require_feature(feature: Feature) -> ModuleType:
@@ -273,6 +299,9 @@ PUBLIC_HIDDEN_COMMANDS = frozenset(
         "sideagents",
         "manager",
         "yolo",
+        "auto-allow",
+        "throttle",
+        "thread",
         "sidebar",
         "agents",
         "grade",
@@ -285,6 +314,7 @@ PUBLIC_HIDDEN_COMMANDS = frozenset(
         "trial",
         "panel",
         "notebook",
+        "graph",
     }
 )
 
@@ -316,6 +346,7 @@ FEATURE_COMMANDS: dict[str, Feature] = {
     "tanha": Feature.MEMORY,
     "mcp": Feature.MCP,  # lane:mcphost
     "mcp-events": Feature.MCP,  # lane:mcphost
+    "chq": Feature.MCP,  # lane:mcphost
     "desktop": Feature.SIDE_AGENTS_MCP,
     "side-angel": Feature.SIDE_AGENTS_MCP,
     "serve-mcp": Feature.SIDE_AGENTS_MCP,

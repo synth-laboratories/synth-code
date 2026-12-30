@@ -28,9 +28,11 @@ from .approval_choices import (
 from .approval_errors import ApprovalFailed, DeliveryState
 from .approval_marks import visible
 from .approvals import (
-    _HILLCLIMB_LAUNCH,
+    _EXPAND_CAPACITY,
     LATER_VERDICT,
     OWNER,
+    PAID_ACTIONS,
+    PERSONS_ACTIONS,
     ApprovalCard,
     ApprovalScope,
     ApprovalStale,
@@ -38,13 +40,14 @@ from .approvals import (
     decided_message,
     deny,
     effect_target_label,
+    expand_capacity_preview,
     put_off,
 )
 from .command_card import COMMAND_RUN, command_run_preview
 from .edition import Edition, auto_approve_available
 from .fault_words import failed_line
 from .labels import code_label, plain_sentence
-from .standing_approvals import Standing
+from .standing_approvals import UNAVAILABLE_CHARGE, Standing, covered, index_charge
 
 __all__ = [
     "DEFAULT_PAGE_LINES",
@@ -72,7 +75,6 @@ DEFAULT_PAGE_LINES = 40
 MAX_PREVIEW_LINES = 4000
 MAX_SETTLED_CACHE = 1024
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_SPEND_CAP_UNAVAILABLE = "Max charge unavailable"
 
 
 def is_valid_sha256(value: object) -> bool:
@@ -212,7 +214,9 @@ def _prove_complete_review(
         return False
     if set(reviewed_pages) != set(range(1, total_pages + 1)):
         return False
-    return not (decision_kind is DecisionKind.PAID_PROPOSAL and (not spend_cap or spend_cap == _SPEND_CAP_UNAVAILABLE))
+    if decision_kind is DecisionKind.PAID_PROPOSAL:
+        return bool(spend_cap) and spend_cap != UNAVAILABLE_CHARGE and all(page.lines for page in diff_pages)
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +245,10 @@ class ApprovalPreview:
     question_choices: tuple[str, ...] = ()
     standing: Standing = Standing.UNREPORTED
     offers_later: bool = False
+    # Whom a standing approval on it covers, in words; "" when the runtime did not say.
+    standing_covers: str = ""
+    # Only the person answers it, in the terminal or the app: no MCP client and no ACP host.
+    persons_own: bool = False
 
     def page(self, page_number: int) -> DiffPage:
         if type(page_number) is not int or page_number < 1 or page_number > len(self.diff_pages):
@@ -258,7 +266,7 @@ class ApprovalPreview:
         allowed = compute_allowed_choices(
             decision_kind=self.decision_kind, audience=self.audience, edition=self.edition,
             complete_review_proved=proved, phase=self.phase, question_choices=self.question_choices,
-            standing=self.standing, offers_later=self.offers_later,
+            standing=self.standing, offers_later=self.offers_later, persons_own=self.persons_own,
         )
         return replace(self, reviewed_pages=merged, complete_review_proved=proved, allowed_choices=allowed)
 
@@ -315,6 +323,10 @@ class ApprovalPreview:
                 payload[key] = value
         if self.question_choices:
             payload["question_choices"] = list(self.question_choices)
+        if self.standing_covers:
+            payload["standing_covers"] = self.standing_covers
+        if self.persons_own:
+            payload["persons_own"] = True
         return payload
 
     def to_desktop_dict(self) -> dict[str, Any]:
@@ -335,14 +347,20 @@ class ApprovalPreview:
             "target_path", "action_summary", "diff_pages", "total_pages", "reviewed_pages",
             "complete_review_proved", "allowed_choices",
         }
-        optional = {"phase", "source_tool", "source_turn", "fault", "spend_cap", "question_choices", "standing", "offers_later"}
+        optional = {"phase", "source_tool", "source_turn", "fault", "spend_cap", "question_choices", "standing", "offers_later",
+                    "standing_covers", "persons_own"}
         if not isinstance(data, Mapping) or not required.issubset(data) or not set(data).issubset(required | optional):
             raise ApprovalContractError("approval_invalid_preview", "unexpected or missing preview fields")
         if not isinstance(data["complete_review_proved"], bool):
             raise ApprovalContractError("approval_invalid_preview", "complete_review_proved must be bool")
         if not isinstance(offers_later := data.get("offers_later", False), bool):
             raise ApprovalContractError("approval_invalid_preview", "offers_later must be bool")
+        if not isinstance(standing_covers := data.get("standing_covers", ""), str):
+            raise ApprovalContractError("approval_invalid_preview", "standing_covers must be str")
 
+        persons_own = data.get("persons_own", False)
+        if type(persons_own) is not bool:
+            raise ApprovalContractError("approval_invalid_preview", "persons_own must be bool")
         decision_kind = _parse_enum(DecisionKind, data["decision_kind"], "decision_kind")
         audience = _parse_enum(ApprovalAudience, data["audience"], "audience")
         edition = _parse_enum(Edition, data["edition"], "edition")
@@ -377,7 +395,7 @@ class ApprovalPreview:
         allowed = compute_allowed_choices(
             decision_kind=decision_kind, audience=audience, edition=edition,
             complete_review_proved=proved, phase=phase, question_choices=question_choices, standing=standing,
-            offers_later=offers_later,
+            offers_later=offers_later, persons_own=persons_own,
         )
         return cls(
             decision_kind=decision_kind, run_id=run_id, effect_id=effect_id, digest_sha256=digest_sha256,
@@ -387,7 +405,7 @@ class ApprovalPreview:
             source_tool=data.get("source_tool") if isinstance(data.get("source_tool"), str) else None,
             source_turn=data.get("source_turn") if isinstance(data.get("source_turn"), str) else None,
             phase=phase, fault=fault, spend_cap=spend_cap, question_choices=question_choices, standing=standing,
-            offers_later=offers_later,
+            offers_later=offers_later, standing_covers=standing_covers, persons_own=persons_own,
         )
 
 
@@ -497,11 +515,15 @@ def build_structured_preview(
     question_choices: tuple[str, ...] = (),
     standing: Standing = Standing.UNREPORTED,
     offers_later: bool = False,
+    standing_covers: str = "",
+    persons_own: bool = False,
 ) -> ApprovalPreview:
     """Construct a typed `ApprovalPreview` with deterministic pagination and fail-closed proof."""
     diff_pages, _ = paginate_lines(lines, page_lines=page_lines, max_lines=max_lines)
     total_pages = len(diff_pages)
-    normalized_reviewed = (1,) if reviewed_pages is None else _normalize_reviewed_pages(reviewed_pages, total_pages)
+    # A paid headline never proves the owner saw the terms, even for a single page.
+    initial = () if decision_kind is DecisionKind.PAID_PROPOSAL else (1,)
+    normalized_reviewed = initial if reviewed_pages is None else _normalize_reviewed_pages(reviewed_pages, total_pages)
     proved = _prove_complete_review(
         decision_kind=decision_kind, run_id=run_id, effect_id=effect_id, digest_sha256=digest_sha256,
         diff_pages=diff_pages, total_pages=total_pages, reviewed_pages=normalized_reviewed,
@@ -510,7 +532,7 @@ def build_structured_preview(
     allowed = compute_allowed_choices(
         decision_kind=decision_kind, audience=audience, edition=edition,
         complete_review_proved=proved, phase=phase, question_choices=question_choices, standing=standing,
-        offers_later=offers_later,
+        offers_later=offers_later, persons_own=persons_own,
     )
     return ApprovalPreview(
         decision_kind=decision_kind, run_id=run_id, effect_id=effect_id, digest_sha256=digest_sha256,
@@ -518,7 +540,7 @@ def build_structured_preview(
         diff_pages=diff_pages, total_pages=total_pages, reviewed_pages=normalized_reviewed,
         complete_review_proved=proved, allowed_choices=allowed, source_tool=source_tool, source_turn=source_turn,
         phase=phase, fault=fault, spend_cap=spend_cap, question_choices=question_choices, standing=standing,
-        offers_later=offers_later,
+        offers_later=offers_later, standing_covers=standing_covers, persons_own=persons_own,
     )
 
 
@@ -533,16 +555,24 @@ def build_effect_preview(
     max_lines: int = MAX_PREVIEW_LINES,
 ) -> ApprovalPreview:
     """An `ApprovalCard` as a structured `ApprovalPreview`. A command reads as on the terminal's card, in words."""
-    kind = DecisionKind.PAID_PROPOSAL if card.source_action == _HILLCLIMB_LAUNCH else DecisionKind.EFFECT
+    purchase = index_charge(card) is not None
+    kind = DecisionKind.PAID_PROPOSAL if purchase or card.source_action in PAID_ACTIONS else DecisionKind.EFFECT
     target = effect_target_label(card.path) or card.path
     command = command_run_preview(card.content) if card.source_action == COMMAND_RUN and card.fault is None else None
+    capacity = (
+        expand_capacity_preview(card.content)
+        if card.source_action == _EXPAND_CAPACITY and card.fault is None
+        else None
+    )
     return build_structured_preview(
         decision_kind=kind, run_id=run_id, effect_id=card.effect, digest_sha256=card.digest,
-        target_path=visible(target), action_summary=visible(card.summary), lines=command or card.body(),
+        target_path=visible(target), action_summary=visible(card.summary),
+        lines=card.preview_body() if purchase else command or card.swarm_lines or capacity or card.body(),
         edition=edition, audience=audience, scope=ApprovalScope.ONCE, reviewed_pages=reviewed_pages,
         page_lines=page_lines, max_lines=max_lines, source_tool=card.tool, source_turn=card.source_turn,
         phase=card.phase, fault=card.fault.value if card.fault is not None else None, spend_cap=card.spend_cap,
-        standing=card.standing, offers_later=card.offers_later,
+        standing=card.standing, offers_later=card.offers_later, standing_covers=covered(card.asker),
+        persons_own=card.persons_alone or purchase or card.source_action in PERSONS_ACTIONS,
     )
 
 
@@ -627,9 +657,9 @@ class ApprovalCoordinator:
             raise ApprovalContractError(
                 "approval_grant_unavailable", "auto-approve is not available in the public edition"
             )
-        if decision.scope is not ApprovalScope.ONCE and preview.decision_kind is not DecisionKind.EFFECT:
+        if decision.scope is not ApprovalScope.ONCE and (preview.persons_own or preview.decision_kind is not DecisionKind.EFFECT):
             raise ApprovalContractError(
-                "standing_grant_forbidden", "a paid proposal or question is decided one at a time"
+                "standing_grant_forbidden", "individual approval required"
             )
 
         effective = preview.with_reviewed_pages(decision.reviewed_pages) if decision.reviewed_pages else preview

@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import MappingProxyType
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from urllib.parse import urlencode
 
 import httpx
@@ -22,6 +22,10 @@ from pydantic import ValidationError
 
 from .limits import LIMITS
 from .sign_in_page import send_sign_in_page
+from .synth_authority import credential_file_lock, new_sign_in
+
+if TYPE_CHECKING:
+    from synth_ai._auth_models import CredentialRecord
 
 SYNTH_CODE_CLIENT_ID = "synth-code-cli"
 
@@ -137,6 +141,14 @@ def browser_available() -> bool:
     return True
 
 
+def _save_sign_in(sdk, base: str, record: CredentialRecord) -> None:
+    """Save a new sign-in under the credential lock, so that no renewal of the old one writes over it."""
+    with credential_file_lock(sdk.token_path()):
+        records = sdk.read_tokens()
+        records[base] = new_sign_in(record)
+        sdk.save_tokens(records)
+
+
 def login_pkce(
     sdk,
     base_url: str | None = None,
@@ -181,7 +193,7 @@ def login_pkce(
 
     with (
         HTTPServer(("127.0.0.1", 0), Callback) as server,
-        httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False) as client,
+        httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False, trust_env=False) as client,
     ):
         redirect = f"http://127.0.0.1:{server.server_port}/callback"
         metadata = sdk.discover(client, oauth)
@@ -234,14 +246,12 @@ def login_pkce(
             parsed = OAuthToken.model_validate_json(tok_resp.content)
         except ValidationError as error:
             raise SynthError("OAuth token response invalid") from error
-        records = sdk.read_tokens()
-        records[base] = CredentialRecord(
+        _save_sign_in(sdk, base, CredentialRecord(
             access_token=parsed.access_token,
             refresh_token=parsed.refresh_token,
             client_id=client_id,
             expires_at=time.time() + parsed.expires_in,
-        )
-        sdk.save_tokens(records)
+        ))
 
 
 def login_device(
@@ -259,7 +269,7 @@ def login_device(
 
     base = sdk.status(base_url).base_url
     oauth = sdk.oauth_base(base)
-    with httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False) as client:
+    with httpx.Client(timeout=LIMITS.oauth_http_timeout_seconds, follow_redirects=False, trust_env=False) as client:
         metadata = sdk.discover(client, oauth)
         if metadata.device_authorization_endpoint is None:
             raise SynthError("This server does not offer device sign-in; use synth-code login")
@@ -321,11 +331,9 @@ def login_device(
             parsed = OAuthToken.model_validate_json(response.content)
         except ValidationError as error:
             raise SynthError("Device token response invalid") from error
-        records = sdk.read_tokens()
-        records[base] = CredentialRecord(
+        _save_sign_in(sdk, base, CredentialRecord(
             access_token=parsed.access_token,
             refresh_token=parsed.refresh_token,
             client_id=SYNTH_CODE_CLIENT_ID,
             expires_at=time.time() + parsed.expires_in,
-        )
-        sdk.save_tokens(records)
+        ))

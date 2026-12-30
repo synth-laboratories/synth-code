@@ -9,14 +9,19 @@ from collections.abc import Sequence
 from hashlib import sha256
 from typing import Final
 
+from . import box_kinds
 from .approval_marks import visible
 from .automation_times import span_text
+from .command_network import CommandNetwork
+from .key_services import GrantInvalid, grants_of
+from .key_services import words as key_words
 from .limits import LIMITS
 from .panel_card import PanelCard, PanelCardRefused, is_panel_card, panel_card
 from .redact import redact
 
 __all__ = (
     "COMMAND_RUN",
+    "boxed_command",
     "command_card",
     "command_run_listing",
     "command_run_preview",
@@ -24,13 +29,14 @@ __all__ = (
     "command_words",
     "exact",
     "limit_words",
-    "network_words",
+    "off_limits_words",
     "read_only_command",
     "shown_command",
     "write_words",
 )
 
 COMMAND_RUN: Final = "command_run"  # SYN-6712: a flat card (src/command_run.rs CommandCard), not research arguments
+NEW_LINE: Final = "\u240a"  # What `visible` shows for the end of a line.
 # Text that already looks like one of `visible`'s marks.
 _MARK_LIKE: Final = re.compile("[\u2400-\u2421]|⟨(?=U\\+)")
 
@@ -62,7 +68,7 @@ def command_card(content: str) -> dict | None:
     if (
         not isinstance(command, dict) or not isinstance(cwd, str) or type(seconds) is not int
         or not isinstance(writes, list) or not all(isinstance(path, str) for path in writes)
-        or network not in ("on", "off")
+        or network not in tuple(CommandNetwork)
     ):
         return None
     if command.get("kind") == "argv" and isinstance(command.get("argv"), list):
@@ -71,17 +77,55 @@ def command_card(content: str) -> dict | None:
         text = command["command"]
     else:
         return None
-    return {"command": text, "shell": command.get("kind") == "shell", "cwd": cwd, "timeout_seconds": seconds,
-            "writes": writes, "network": network == "on"}
+    opened, sent_to = body.get("off_limits_reads", []), body.get("sent_to")
+    if opened and not (isinstance(opened, list) and all(isinstance(path, str) for path in opened) and _model(sent_to)):
+        return None
+    try:
+        keys = tuple(map(exact, key_words(grants_of(body.get("keys", [])))))
+    except (GrantInvalid, TypeError, AttributeError):
+        return None
+    install = None
+    if "install" in body:
+        from .install_card import InstallCard, InstallCardInvalid
+
+        try:
+            install = InstallCard.of(body["install"])
+        except InstallCardInvalid:
+            return None
+    unchecked = body.get("unchecked_install")
+    if unchecked is not None and not isinstance(unchecked, str):
+        return None
+    return {"install": install, "unchecked_install": unchecked, "keys": keys, "off_limits_reads": opened, "sent_to": _model(sent_to), "command": text, "shell": command.get("kind") == "shell", "cwd": cwd, "timeout_seconds": seconds,
+            "writes": writes, "network": CommandNetwork(network)}
+
+
+def boxed_command(content: str) -> bool:
+    """A command that keeps the network off, gets no keys and reads nothing off limits."""
+    body = _body(content)
+    return (body is not None and body.get("tool") == COMMAND_RUN and body.get("network") == "off"
+            and not body.get("off_limits_reads") and not body.get("keys"))
 
 
 def read_only_command(content: str) -> bool:
     """Mirror command_run::is_read_only. Either missing permission keeps the card."""
     body = _body(content)
-    return (
-        body is not None and body.get("tool") == COMMAND_RUN
-        and body.get("writes") == [] and body.get("network") == "off"
-    )
+    return body is not None and body.get("writes") == [] and boxed_command(content)
+
+
+def _model(sent_to: object) -> str | None:
+    """`openai gpt-6-luna`: who gets what the command prints."""
+    match sent_to:
+        case {"provider": str(provider), "model": str(model)} if provider and model:
+            return f"{provider} {model}"
+    return None
+
+
+def off_limits_words(card: dict) -> str:
+    """`Off limits: reads /data/client · goes to openai gpt-6-luna`, or nothing for a usual command."""
+    if not card["off_limits_reads"]:
+        return ""
+    paths = ", ".join(exact(shlex.quote(path)) for path in card["off_limits_reads"])
+    return f"Off limits: reads {paths} · goes to {exact(card['sent_to'])}"
 
 
 def command_words(command: str, *, shell: bool) -> str:
@@ -95,18 +139,23 @@ def write_words(writes: Sequence[str]) -> str:
         ", ".join("'nothing'" if path == "nothing" else exact(shlex.quote(path)) for path in writes) or "nothing")
 
 
-def network_words(network: bool) -> str:
-    return "Network on" if network else "Network off"
-
-
-def limit_words(cwd: str, timeout_seconds: int, writes: Sequence[str], *, network: bool) -> str:
+def limit_words(cwd: str, timeout_seconds: int, writes: Sequence[str], *, network: CommandNetwork) -> str:
     """`In this folder · Up to 30 s · Writes out · Network off`: everything a command may touch, on every card."""
     where = "this folder" if cwd == "." else exact(shlex.quote(cwd))
     return " · ".join((
-        f"In {where}", f"Up to {span_text(timeout_seconds * 1000)}", write_words(writes), network_words(network)))
+        f"In {where}", f"Up to {span_text(timeout_seconds * 1000)}", write_words(writes), network.words))
 
 
 def _limits(card: dict) -> str:
+    return " · ".join((*_opened(card), _touches(card)))
+
+
+def _opened(card: dict) -> list[str]:
+    """What this command gets beyond a usual one, one row for each on its card."""
+    return [*card["keys"], *filter(None, (off_limits_words(card),))]
+
+
+def _touches(card: dict) -> str:
     return limit_words(card["cwd"], card["timeout_seconds"], card["writes"], network=card["network"])
 
 
@@ -133,11 +182,17 @@ def command_run_summary(content: str) -> str:
 def command_run_preview(content: str) -> list[str] | None:
     """Every field the owner approves: the command, then on a row of its own what it may touch."""
     if (panel := _panel(content)) is not None:
-        return panel.rows()
+        return [*panel.rows(), box_kinds.card_line(box_kinds.of_commands())]
     card = command_card(content)
     if card is None:
         return None
-    return [command_words(card["command"], shell=card["shell"]), _limits(card)]
+    first, *rest = command_words(card["command"], shell=card["shell"]).split(NEW_LINE)
+    # A line of the command stands two columns in, so none of them can pass for the row of limits under it.
+    lines = [first, *(f"  {line}" for line in rest)]
+    install = [] if card["install"] is None else [exact(row) for row in card["install"].words()]
+    if card["unchecked_install"] is not None:
+        install = [f"Installs packages with {exact(card['unchecked_install'])} · Synth Code did not check them"]
+    return [*install, *(f"{line}{NEW_LINE}" for line in lines[:-1]), lines[-1], *_opened(card), _touches(card), box_kinds.card_line(box_kinds.of_commands())]
 
 
 def command_run_listing(card: dict) -> str:

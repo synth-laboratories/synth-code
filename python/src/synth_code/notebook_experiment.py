@@ -12,10 +12,9 @@ import sqlite3
 import stat
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from statistics import mean, stdev
 from typing import Any
 from uuid import uuid4
 
@@ -28,12 +27,13 @@ from . import notebook_ipynb as ipynb_mod
 from . import notebook_project as nb_project
 from . import notebook_review as review
 from .limits import LIMITS
+from .notebook_authorship import PERSON, Authoring
 from .notebook_cell_outputs import OUTPUT_BOUNDS
-from .notebook_evidence import EvidenceStore
+from .notebook_evidence import EvidenceStore, decision_relation
 from .notebook_limited import cut_text
 from .notebook_outline import OutlineEditor, block_metadata, today_title
-from .notebook_paired import paired_delta
-from .notebook_policy import ExecutionRequest, OwnerGrant, Permission, Tool, pin_input
+from .notebook_paired import paired_change, paired_delta
+from .notebook_policy import ExecutionRequest, OwnerGrant, Permission, Tool, changed_inputs, pin_input
 from .notebook_policy_run import DispatchJournal, RunOutcome, RunState
 from .notebook_project import NotebookProject, _open_root
 from .notebook_python_env import (
@@ -74,7 +74,7 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
         if params.get("source_digest", comparison["source_digest"]) != comparison["source_digest"]:
             raise ExperimentError("saved comparison changed")
         pair = selected_pair(comparison, params.get("pair"))
-        if params["decision"] not in {"keep", "reject", "inconclusive"}:
+        if params["decision"] not in {"keep", "reject", "inconclusive", "failed_attempt"}:
             raise ExperimentError("unknown research decision")
         if params["decision"] == "keep" and (
             comparison["comparison_status"] != "paired" or comparison["mean_delta"] <= 0
@@ -89,6 +89,7 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             "source_digest": comparison["source_digest"],
             "block_id": params["block_id"],
             "decision": params["decision"],
+            "relation": decision_relation(params["decision"]),
             "rationale": rationale,
             "author": author,
         }
@@ -106,7 +107,7 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             method="saved Craftax paired comparison",
             outcome=rationale,
             kind="experiment",
-            relation="supporting" if params["decision"] == "keep" else "contrary",
+            relation=basis["relation"],
             run_id=comparison["run_id"],
             trial_id=(
                 (pair.get("candidate") or {}).get("trial_id", comparison["trial_id"])
@@ -128,7 +129,24 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             "comparison": None if retained is None else _parse_comparison(retained),
         }
     journal = DispatchJournal(owner, project_root=project.root)
-    with closing(_connect(owner)) as connection:
+    with _experiment_store(owner, action) as connection:
+        if action == "cell_progress":
+            if set(params) != {"action_id", "approval_digest"}:
+                raise ExperimentError("invalid run observation")
+            action_id = _action(params["action_id"])
+            row = connection.execute(
+                "SELECT approval_digest, metadata FROM runs WHERE project=? AND action=?",
+                (store.project_id, action_id),
+            ).fetchone()
+            if row is None:
+                raise ExperimentError("unknown cell action")
+            _approved(params, row["approval_digest"])
+            observation = journal.progress(store.project_id, action_id)
+            if observation is None:
+                raise ExperimentError("cell reservation pending")
+            if observation["execution_digest"] != json.loads(row["metadata"])["execution_digest"]:
+                raise ExperimentError("run identity changed")
+            return {"action_id": action_id, "reviewed_digest": row["approval_digest"], **observation}
         if action == "cell_history":
             rows = connection.execute(
                 "SELECT action FROM runs WHERE project=? ORDER BY rowid DESC LIMIT 100", (store.project_id,)
@@ -151,7 +169,7 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
                     },
                 }
             _approved(params, digest)
-            with connection:
+            with _write_tx(connection):
                 connection.execute(
                     "INSERT OR IGNORE INTO runs VALUES (?, ?, ?, ?, NULL)",
                     (request.project_id, request.action_id, digest, _json(metadata)),
@@ -161,6 +179,7 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
                 raise ExperimentError("action already reviewed with another revision")
             prior = journal.inspect(request.project_id, request.action_id)
             start = time.monotonic()
+            dispatched_ms = time.time_ns() // 1_000_000
             grant = OwnerGrant(
                 request.digest, project.root, frozenset({Permission.READ, Permission.EXECUTE})
             )
@@ -171,13 +190,22 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
                 current_revision=current.revision,
             )
             if prior is None:
-                with connection:
+                received_ms = time.time_ns() // 1_000_000
+                with _write_tx(connection):
+                    if outcome.state != RunState.IN_DOUBT:
+                        connection.execute(
+                            "INSERT OR IGNORE INTO run_observations VALUES (?, ?, ?, ?, ?)",
+                            (request.project_id, request.action_id, request.digest, dispatched_ms, received_ms),
+                        )
                     connection.execute(
                         "UPDATE runs SET elapsed=? WHERE project=? AND action=? AND elapsed IS NULL",
                         (time.monotonic() - start, request.project_id, request.action_id),
                     )
             return _report(project, connection, outcome)
         if action in {"cell_status", "cell_cancel"}:
+            if action == "cell_cancel" and "approval_digest" in params:
+                held = _saved(connection, store.project_id, _action(params["action_id"]))
+                _approved(params, held["approval_digest"])
             outcome = (journal.cancel if action == "cell_cancel" else journal.inspect)(
                 store.project_id, _action(params["action_id"])
             )
@@ -289,17 +317,38 @@ def is_comparison(data: bytes) -> bool:
     return True
 
 
+def _distinct_fields(fields: list[tuple[str, Any]]) -> dict:
+    # Two declarations of the same population or score must never resolve by file order.
+    result = dict(fields)
+    if len(result) != len(fields):
+        raise ExperimentError("duplicate saved comparison field")
+    return result
+
+
+def _expected_seeds(raw: dict) -> set[int] | None:
+    if raw["schema"] == "synth.craftax-comparison.v1":
+        if "expected_seeds" in raw:
+            raise ExperimentError("declared seeds require a version 2 comparison")
+        return None
+    if raw["schema"] != "synth.craftax-comparison.v2":
+        raise ExperimentError("unsupported saved comparison")
+    seeds = raw.get("expected_seeds")
+    if (not isinstance(seeds, list) or not 0 < len(seeds) <= LIMITS.notebook_experiment_compare_max_trials
+            or any(type(seed) is not int for seed in seeds) or len(set(seeds)) != len(seeds)):
+        raise ExperimentError("invalid expected seeds")
+    return set(seeds)
+
+
 def _parse_comparison(data: bytes) -> dict:
     try:
-        raw = json.loads(data)
+        raw = json.loads(data, object_pairs_hook=_distinct_fields)
         if isinstance(raw, dict) and raw.get("schema") == "synth.craftax-retained-pairs.v1":
             from .notebook_craftax import compare_retained
 
             return {**compare_retained(raw, data.decode()), "source_digest": _hash(data)}
         if isinstance(raw, dict) and "schema" not in raw and "held_out" in raw:
             return _retained_summary(data, raw)
-        if raw["schema"] != "synth.craftax-comparison.v1":
-            raise ExperimentError("unsupported saved comparison")
+        expected = _expected_seeds(raw)
         for key in (
             "run_id",
             "trial_id",
@@ -309,8 +358,10 @@ def _parse_comparison(data: bytes) -> dict:
             "protocol",
         ):
             _text(raw[key])
+        if "baseline_policy_revision" in raw:
+            _text(raw["baseline_policy_revision"])
         baseline, candidate = raw["baseline"], raw["candidate"]
-        left, right = _observations(baseline), _observations(candidate)
+        left, right = _observations(baseline, expected), _observations(candidate, expected)
         compatible = (
             baseline["slice"] == candidate["slice"]
             and baseline["protocol"] == candidate["protocol"] == raw["protocol"]
@@ -337,12 +388,14 @@ def _parse_comparison(data: bytes) -> dict:
             if delta is not None:
                 differences.append(delta)
         complete = compatible and len(differences) == len(seeds) and bool(seeds)
+        change = paired_change(differences) if complete else None
         return {
             "source_digest": _hash(data),
             "run_id": raw["run_id"],
             "trial_id": raw["trial_id"],
             "objective": raw["objective"],
             "policy_revision": raw["policy_revision"],
+            "baseline_policy_revision": raw.get("baseline_policy_revision"),
             "evaluator_revision": raw["evaluator_revision"],
             "protocol": raw["protocol"],
             "slice": baseline["slice"] if compatible else None,
@@ -350,10 +403,9 @@ def _parse_comparison(data: bytes) -> dict:
             "elapsed_seconds": _recorded_elapsed(raw.get("elapsed_seconds")),
             "cost": raw.get("cost"),
             "comparison_status": "paired" if complete else "inconclusive",
-            "mean_delta": mean(differences) if complete else None,
-            "standard_error": stdev(differences) / math.sqrt(len(differences))
-            if complete and len(differences) > 1
-            else None,
+            "mean_delta": change.mean if change else None,
+            "standard_error": change.standard_error if change else None,
+            "paired_interval": change.interval() if change else None,
             "denominator": len(seeds),
             "complete_pairs": len(differences) if compatible else 0,
             "rows": rows,
@@ -409,21 +461,28 @@ def _retained_summary(data: bytes, raw: dict) -> dict:
     }
 
 
-def _observations(arm: dict) -> dict:
+def _observations(arm: dict, expected: set[int] | None) -> dict:
     _text(arm["slice"])
     observations = arm["observations"]
-    if not isinstance(observations, list) or not 0 < len(observations) <= _MAX_ROWS:
+    if (not isinstance(observations, list) or len(observations) > LIMITS.notebook_experiment_compare_max_trials
+            or (not observations and expected is None)):
         raise ExperimentError("invalid comparison rows")
     result = {}
     for row in observations:
         seed, score, status = row["seed"], row["score"], row["status"]
         if type(seed) is not int or seed in result:
             raise ExperimentError("duplicate or invalid seed")
+        if expected is not None and seed not in expected:
+            raise ExperimentError("unexpected world in saved comparison")
         if score is not None and not _number(score):
             raise ExperimentError("invalid score")
         if (status == "ok") != (score is not None) or status not in {"ok", "failed", "missing"}:
             raise ExperimentError("invalid observation outcome")
         result[seed] = {"score": score, "status": status}
+    if expected is not None:
+        # Preserve a missing world even when neither condition returned a row.
+        for seed in expected - result.keys():
+            result[seed] = {"score": None, "status": "missing"}
     return result
 
 
@@ -474,18 +533,84 @@ def _request(
     return request, meta, _hash(_json(meta))
 
 
+@contextmanager
+def _write_tx(connection: sqlite3.Connection):
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield connection
+        connection.commit()
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
+
+
+def _checkpoint(database: Path) -> os.stat_result:
+    info = database.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        raise ExperimentError("unsafe experiment journal")
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            os.lstat(str(database) + suffix)
+        except FileNotFoundError:
+            continue
+        raise ExperimentError("experiment journal is active")
+    return info
+
+
+@contextmanager
+def _experiment_store(owner: Path, action: str):
+    try:
+        connection = _connect(owner)
+    except sqlite3.OperationalError as error:
+        # A sandboxed view may read the checkpoint but cannot create WAL
+        # sidecars. Never ignore an active WAL or grant the view write access.
+        if action != "cell_status" or error.sqlite_errorcode & 0xff != sqlite3.SQLITE_CANTOPEN:
+            raise
+        database = owner / "experiments.sqlite"
+        before = _checkpoint(database)
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as snapshot:
+            snapshot.row_factory = sqlite3.Row
+            yield snapshot
+        after = _checkpoint(database)
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns or before.st_size != after.st_size:
+            raise ExperimentError("experiment journal changed")
+    else:
+        with closing(connection):
+            yield connection
+
+
 def _connect(owner: Path) -> sqlite3.Connection:
     database = owner / "experiments.sqlite"
     if database.exists() or database.is_symlink():
         m = database.lstat()
         if not stat.S_ISREG(m.st_mode) or m.st_nlink != 1 or m.st_uid != os.getuid():
             raise ExperimentError("unsafe experiment journal")
-    connection = sqlite3.connect(database, timeout=LIMITS.notebook_database_wait_seconds)
-    connection.row_factory = sqlite3.Row
-    with connection:
-        connection.execute("""CREATE TABLE IF NOT EXISTS runs (
-            project TEXT NOT NULL, action TEXT NOT NULL, approval_digest TEXT NOT NULL,
-            metadata BLOB NOT NULL, elapsed REAL, PRIMARY KEY(project,action))""")
+    connection = sqlite3.connect(
+        database, timeout=LIMITS.notebook_database_wait_seconds, isolation_level=None
+    )
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=5000")
+        if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=FULL")
+        connection.execute("PRAGMA foreign_keys=ON")
+        if connection.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('runs','run_observations')"
+        ).fetchone()[0] != 2:
+            with _write_tx(connection):
+                connection.execute("""CREATE TABLE IF NOT EXISTS runs (
+                    project TEXT NOT NULL, action TEXT NOT NULL, approval_digest TEXT NOT NULL,
+                    metadata BLOB NOT NULL, elapsed REAL, PRIMARY KEY(project,action))""")
+                # Keep the original five-column runs layout and its digests intact.
+                connection.execute("""CREATE TABLE IF NOT EXISTS run_observations (
+                    project TEXT NOT NULL, action TEXT NOT NULL, execution_digest TEXT NOT NULL,
+                    dispatched_ms INTEGER NOT NULL, received_ms INTEGER NOT NULL,
+                    PRIMARY KEY(project,action))""")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -503,15 +628,11 @@ def _report(project: NotebookProject, connection, outcome: RunOutcome) -> dict:
     request = json.loads(row["metadata"])
     project_changed = project.read().revision != request["revision"]
     # A subsequent note, decision or link does not change a closed set of pinned inputs.
-    stale = False
-    for pin in request["inputs"]:
-        try:
-            stale |= pin_input(project.root, pin["relative_path"]).sha256 != pin["sha256"]
-        except ValueError:
-            stale = True
+    stale = bool(changed_inputs(project.root, request["inputs"]))
     stdout = outcome.output.decode("utf-8", errors="replace")
     return {
         "action_id": outcome.action_id, "status": str(outcome.state),
+        "cancel_requested": outcome.cancel_requested, "reviewed_digest": row["approval_digest"],
         "return_code": outcome.return_code, "diagnostics": outcome.detail,
         "failure": None if outcome.failure is None else asdict(outcome.failure),
         "stdout": stdout, "output_digest": _hash(outcome.output),
@@ -568,7 +689,7 @@ def _selection(report: dict, params: dict) -> dict:
 
 
 def _plot_question(project: NotebookProject, action: str, params: dict, selection: dict) -> dict:
-    editor, text, title = OutlineEditor(project), _text(params["question"]), today_title()
+    editor, text, title = OutlineEditor(project, authoring=Authoring(PERSON)), _text(params["question"]), today_title()
     link = {
         "action_id": selection["action_id"], "output_digest": selection["output_digest"],
         "row_ids": [p["id"] for p in selection["rows"]],

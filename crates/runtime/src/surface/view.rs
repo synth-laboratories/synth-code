@@ -353,16 +353,17 @@ pub(crate) fn review_mount(
     if let Some(existing) = state.layout.mounts.iter().find(|item| item.id == mount.id) {
         return Ok((existing != mount).then_some("review_mount_conflict"));
     }
-    tx.execute_batch("SAVEPOINT workflow_mount")?;
+    tx.execute("SAVEPOINT workflow_mount", [])?;
     let result = project_side_panel(tx, run, engine_core::view_state::Change::Mount { mount: mount.clone() });
     if let Err(error) = result {
-        tx.execute_batch("ROLLBACK TO workflow_mount; RELEASE workflow_mount")?;
+        tx.execute("ROLLBACK TO workflow_mount", [])?;
+        tx.execute("RELEASE workflow_mount", [])?;
         if error.downcast_ref::<Refusal>().is_some() {
             return Ok(Some("review_layout_refused"));
         }
         return Err(error);
     }
-    tx.execute_batch("RELEASE workflow_mount")?;
+    tx.execute("RELEASE workflow_mount", [])?;
     Ok(None)
 }
 

@@ -19,7 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from . import downloaded_packs, downloaded_skills, project_file, skills
+from . import project_file, skills
+from .agent_accounts import by_provider
 from .edition import EditionUnavailable, Feature, feature_available
 from .extension_downloads import DownloadRefused
 from .labels import code_label
@@ -141,7 +142,7 @@ class ResearchRecordStatusView:
     withdrawn_entries: int = 0
     used_bytes: int = 0
     budget_bytes: int = 0
-    estimated_tokens: int = 0
+    estimated_tokens: int | None = None
     log_sha256: str | None = None
     error: str | None = None
 
@@ -417,10 +418,8 @@ def _read_workspace_profile(workspace: Path | None) -> tuple[dict[str, Any] | No
 
 
 def _provider_label(provider: str) -> str:
-    return {
-        "inkling-2-mini": "Synth",
-        "chatgpt-subscription": "Codex",
-    }.get(provider, provider)
+    account = by_provider(provider)
+    return provider if account is None else account.terminal_label
 
 
 def _format_binding(raw: object) -> str:
@@ -458,10 +457,8 @@ def _format_binding(raw: object) -> str:
     text = str(raw).strip()
     if not text:
         return "unconfigured"
-    if text == "inkling-2-mini":
-        return "Synth / inkling-2-mini"
-    if text == "chatgpt-subscription":
-        return "Codex / gpt-6.2-sol"
+    if (account := by_provider(text)) is not None:
+        return f"{account.terminal_label} / {account.models.default_model}"
     return redact_text(text)
 
 
@@ -557,6 +554,8 @@ def discover_skill_sources(
     operator_bundled: Sequence[str],
 ) -> tuple[SkillSourceView, ...]:
     """Discover effective skills with scope (`workspace` > `user` > `bundled`) and SHA-256 digest."""
+    from . import downloaded_packs, downloaded_skills
+
     pinned_set = frozenset(pinned)
     operator_set = frozenset(operator_bundled)
     read_guides = frozenset(
@@ -810,7 +809,7 @@ def gather_memory_transparency(
                     withdrawn_entries=result.withdrawn_count,
                     used_bytes=result.bytes_used,
                     budget_bytes=DEFAULT_QUERY_BYTES,
-                    estimated_tokens=_estimate_tokens(result.bytes_used) or 0,
+                    estimated_tokens=_estimate_tokens(result.bytes_used),
                     log_sha256=result.log_sha256,
                 )
             except (ResearchRecordError, OSError) as exc:
@@ -946,18 +945,13 @@ def _role_label(role: str) -> str:
 
 
 def _load_user_side_bindings() -> dict[str, Any]:
-    try:
-        from .side_model_bindings import (
-            SideAgentsPreferenceError,
-            load_side_model_bindings,
-        )
+    from .side_model_bindings import load_side_model_bindings
 
-        return {
-            binding.scope.storage_key: binding
-            for binding in load_side_model_bindings(_synth_code_home())
-        }
-    except (SideAgentsPreferenceError, OSError):
+    try:
+        bindings = load_side_model_bindings(_synth_code_home())
+    except FileNotFoundError:
         return {}
+    return {binding.scope.storage_key: binding for binding in bindings}
 
 
 def gather_roles_summary(
