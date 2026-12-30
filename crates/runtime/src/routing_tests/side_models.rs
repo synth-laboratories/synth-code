@@ -91,6 +91,7 @@ fn reexec_with_provider_python(exact_test: &str, program: &str) -> Result<bool> 
         return Ok(false);
     }
     let status = std::process::Command::new(std::env::current_exe()?)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["--exact", exact_test])
         .env("SYNTH_CODE_PROVIDER_PYTHON", program)
         .status()?;

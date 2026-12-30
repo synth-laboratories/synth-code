@@ -125,6 +125,7 @@ fn a_probe_reads_the_project_and_no_notebook() {
         let tw = TempWorkspace::new("notebook");
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test])
+            .current_dir(&tw.workspace)
             .env("HOME", &tw.workspace)
             .env("PROBE_NOTEBOOK_CHILD", &tw.root)
             .status()

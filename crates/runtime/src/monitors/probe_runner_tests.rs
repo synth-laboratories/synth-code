@@ -288,6 +288,7 @@ fn secret_env_vars_are_stripped_inside_probe_process() {
         "monitors::probe_runner::tests::secret_env_vars_are_stripped_inside_probe_process";
     if std::env::var_os("SYNTH_PROBE_SECRET_CANARY").is_none() {
         let output = Command::new(std::env::current_exe().unwrap())
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args(["--exact", TEST])
             .env("SYNTH_PROBE_SECRET_CANARY", "super-secret-canary-value")
             .env("LINEAR_API_KEY", "lin_secret_test")

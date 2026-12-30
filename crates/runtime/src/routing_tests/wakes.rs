@@ -392,6 +392,7 @@ fn fired_deadline_wake_starts_exactly_one_side_turn_across_restart() -> Result<(
     // child whose provider interpreter is this binary.
     if std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").is_none() {
         let status = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args(["--exact", TEST])
             .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
             .status()?;

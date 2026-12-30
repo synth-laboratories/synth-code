@@ -126,6 +126,7 @@ fn rerun_with_interpreter(test: &str) -> Result<bool> {
         .lock()
         .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
     let status = std::process::Command::new(std::env::current_exe()?)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["--exact", &format!("journal::routing_tests::step_steer::{test}")])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
         .status()?;

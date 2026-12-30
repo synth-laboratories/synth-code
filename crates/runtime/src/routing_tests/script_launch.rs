@@ -135,6 +135,7 @@ fn script_launch_settles_started_and_wakes_core_on_finished_and_failed() -> Resu
     // A claim reserves a provider turn; run in a child whose provider interpreter is this binary.
     if std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").is_none() {
         let output = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args(["--exact", TEST])
             .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
             .output()?;

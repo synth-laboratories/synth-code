@@ -101,6 +101,7 @@ fn journal_monitor_fires_once_and_one_claim_takes_its_wake() -> Result<()> {
     // A claim reserves a provider turn; run in a child whose provider interpreter is this binary.
     if std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").is_none() {
         let output = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args(["--exact", TEST])
             .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
             .output()?;
@@ -235,6 +236,7 @@ fn core_creates_hillclimb_monitor_and_wakes_when_glyph_source_settles_with_subag
     const TEST: &str = "journal::routing_tests::monitors::core_creates_hillclimb_monitor_and_wakes_when_glyph_source_settles_with_subagents_off";
     if std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").is_none() {
         let output = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args(["--exact", TEST])
             .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
             .output()?;
@@ -425,6 +427,7 @@ fn queued_ci_revision_restart_and_identical_update_claim_once_with_latest_eviden
     const TEST: &str = "journal::routing_tests::monitors::queued_ci_revision_restart_and_identical_update_claim_once_with_latest_evidence";
     if std::env::var_os("SYNTH_CODE_PROVIDER_PYTHON").is_none() {
         let output = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args(["--exact", TEST])
             .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
             .output()?;

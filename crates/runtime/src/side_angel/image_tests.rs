@@ -68,7 +68,7 @@ fn pinned(
 ) -> Result<String> {
     let mut pins: Vec<evidence::Pin> = Vec::new();
     for (name, bytes) in files {
-        std::fs::write(journal.0.join("scope").join(name), bytes)?;
+        std::fs::write(journal.path.join("scope").join(name), bytes)?;
         pins.push(serde_json::from_value(
             json!({"root":0,"path":name,"sha256":digest(bytes)}),
         )?);
@@ -146,7 +146,7 @@ fn an_image_model_is_sent_the_pinned_png_and_a_rebuild_repeats_it() -> Result<()
     assert_eq!(sent[0][1]["type"], "input_image");
     assert!(sent[1].is_string(), "text reads stay text: {}", sent[1]);
 
-    std::fs::write(journal.0.join("scope/render.png"), "replaced")?;
+    std::fs::write(journal.path.join("scope/render.png"), "replaced")?;
     assert_eq!(next_request(&tx, &turn)?, sent);
     Ok(())
 }
@@ -205,7 +205,7 @@ fn binding_reports_a_listed_tool_the_step_cannot_offer() -> Result<()> {
     let policy = crate::agent_tools::policy_with_side_grant(
         r#""notify_user", "advisor_list", "advisor_count""#,
     )?;
-    std::fs::write(journal.0.join("synth-code.toml"), policy)?;
+    std::fs::write(journal.path.join("synth-code.toml"), policy)?;
     let tx = db.transaction()?;
     let turn = pinned(&tx, &journal, &b, &[("brief", b"dated brief")])?;
     let receipt = bind(&tx, RUN, &b)?;

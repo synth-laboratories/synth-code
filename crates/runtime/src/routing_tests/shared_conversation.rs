@@ -24,6 +24,7 @@ fn in_child(name: &str) -> Result<bool> {
     }
     let test = format!("journal::routing_tests::shared_conversation::{name}");
     let status = std::process::Command::new(std::env::current_exe()?)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["--exact", &test])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
         .status()?;
