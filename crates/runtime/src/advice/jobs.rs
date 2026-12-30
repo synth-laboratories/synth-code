@@ -240,7 +240,7 @@ pub(crate) enum Cancellation {
     RunEnded,
     ProfileChanged,
     NewerGrade,
-    /// A Ready delegation wake whose results an open turn's step already delivered (lane:wakefix).
+    /// A pending delegation wake whose results an open turn's step already delivered.
     DeliveredAtStep,
     /// A Ready delegation wake whose results another turn of the parent already began with.
     DeliveredToTurn,

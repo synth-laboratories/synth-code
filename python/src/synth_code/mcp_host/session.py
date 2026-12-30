@@ -19,9 +19,12 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
 
 from ..limits import LIMITS
-from . import policy
-from .auth import Mode, SynthOAuthProvider, has_tokens, provider
+from ..program_env import named_env
+from . import bundled, policy
+from .auth import Mode, SynthOAuthProvider, environment_headers, has_tokens, provider
 from .events import EventCollector
+from .live_20260728 import ModernHttpSession, probe_server_card
+from .modern_client import MCP_PROTOCOL_VERSION_20260728, DiscoverResult, ServerCard
 from .refusal import Code, McpRefusal, Stage
 from .registry import Home, ServerDef
 from .stdio_sandbox import build_env, wrap_command
@@ -29,10 +32,14 @@ from .stdio_sandbox import build_env, wrap_command
 
 @dataclass(slots=True)
 class Connected:
-    session: ClientSession
+    session: ClientSession | None
     instructions: str
     auth: SynthOAuthProvider | None
     events: EventCollector
+    protocol_version: str = "2025-11-25"
+    server_card: ServerCard | None = None
+    modern: ModernHttpSession | None = None
+    discover_result: DiscoverResult | None = None
 
 
 def _leaves(error: BaseException) -> list[BaseException]:
@@ -103,6 +110,13 @@ def read_timeout_seconds(server: ServerDef, mode: Mode) -> int:
     return server.call_timeout_seconds or LIMITS.mcp_call_timeout_seconds
 
 
+def server_environment(home: Home, server: ServerDef) -> dict[str, str]:
+    """Only the package's exact Index command inherits the terminal's proxy and certificate settings."""
+    if server.bundled and server.id == bundled.INDEX and server == bundled.definition(home, bundled.INDEX):
+        return named_env(server.env_map)
+    return build_env(server.env_map)
+
+
 @asynccontextmanager
 async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: object) -> AsyncIterator[Connected]:
     policy.check(home, server)
@@ -114,7 +128,7 @@ async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: obj
         try:
             with _open_devnull() as devnull, _own_folder(server) as (folders, own):
                 command, args = wrap_command(server.argv, home=home, sandbox=server.sandbox, writes=folders, files=server.files)
-                params = StdioServerParameters(command=command, args=args, env=build_env(server.env_map) | own)
+                params = StdioServerParameters(command=command, args=args, env=server_environment(home, server) | own)
                 async with (
                     stdio_client(params, errlog=devnull) as (read, write),
                     ClientSession(
@@ -141,7 +155,11 @@ async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: obj
     raw_account = auth_options.pop("account_label", None)
     account_label = server.account if raw_account is None else str(raw_account)
     auth: SynthOAuthProvider | None
-    if server.auth == "none":
+    headers = None
+    if server.auth == "bearer_env":
+        headers = environment_headers(server, account_label)
+        auth = None
+    elif server.auth == "none":
         auth = None
     else:
         if mode is Mode.HEADLESS and not has_tokens(home, server, account_label=account_label):
@@ -153,9 +171,31 @@ async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: obj
             )
         auth = provider(home, server, mode, account_label=account_label, **auth_options)  # type: ignore[arg-type]
     timeout = httpx.Timeout(LIMITS.mcp_call_timeout_seconds, connect=LIMITS.mcp_connect_timeout_seconds)
+
+    def http_client() -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            auth=auth, headers=headers, timeout=timeout, follow_redirects=False, trust_env=False
+        )
+
     try:
+        server_card = await probe_server_card(server, timeout_seconds=init_timeout)
+        if server_card is not None and server_card.protocol_version == MCP_PROTOCOL_VERSION_20260728:
+            async with http_client() as client:
+                modern = ModernHttpSession(server, client, server_card, auth, collector)
+                discover_result = await modern.discover(timeout=init_timeout)
+                yield Connected(
+                    None,
+                    discover_result.instructions,
+                    auth,
+                    collector,
+                    protocol_version=discover_result.protocol_version,
+                    server_card=server_card,
+                    modern=modern,
+                    discover_result=discover_result,
+                )
+            return
         async with (
-            httpx.AsyncClient(auth=auth, timeout=timeout, follow_redirects=False) as client,
+            http_client() as client,
             streamable_http_client(server.url, http_client=client) as (read, write, _),
             ClientSession(
                 read,
@@ -166,7 +206,15 @@ async def connect(home: Home, server: ServerDef, mode: Mode, **auth_options: obj
         ):
             with anyio.fail_after(init_timeout):
                 init = await session.initialize()
-            yield Connected(session, init.instructions or "", auth, collector)
+            proto = getattr(init, "protocolVersion", None) or "2025-11-25"
+            yield Connected(
+                session,
+                init.instructions or "",
+                auth,
+                collector,
+                protocol_version=str(proto),
+                server_card=server_card,
+            )
     except McpRefusal:
         raise
     except BaseException as error:

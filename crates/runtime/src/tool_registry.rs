@@ -13,7 +13,7 @@ use crate::fault::{CheckValue, Refusal, RefusalCode};
 use crate::files::{Action, ByteRange, READ_BYTES_MAX, RANGE_LIMIT_MIN};
 use crate::journal::ProposalInput;
 use anyhow::{Context, Result};
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
@@ -77,12 +77,22 @@ pub(crate) enum ToolRefusalCode {
     MonitorProbeRefused,
     /// An approved memory adoption's body is not a memory intent (`memory_effect::deliver`).
     MemoryAdoptRefused,
+    /// An approved capacity expansion card could not be applied (`capacity::deliver`).
+    CapacityExpandRefused,
     /// `memory_read` names a source whose pack is not enabled in this run.
     MemoryPackDisabled,
     /// A `research_record_*` tool call was refused by store containment, runtime bounds, or schema/log validation (SYN-6638).
     ResearchRecordRefused,
     /// A `temper_automation` tool call was refused, or an approved change could not be applied (SUB-635..640).
     TemperAutomationRefused,
+    /// A `security_change` was refused, or an allowed one could not be made (SUB-1523).
+    SecurityChangeRefused,
+    /// An `outside_write` was refused before a card was made (SUB-1527).
+    OutsideWriteRefused,
+    /// This session runs in a box, and the tool works on the Mac (SUB-1536).
+    ToolNotInBox,
+    /// A tool of the box did not do what was asked; nothing ran on the Mac in its place.
+    BoxRefused,
     /// `enable_pack` named a pack outside the bundled backend packs.
     PackUnknown,
     /// `enable_pack` named a pack not shipped in this edition or release scope.
@@ -339,8 +349,8 @@ const REPLACE_FRAGMENT_KEEP_DIVISOR: usize = 4;
 /// 62 lines kept, presented as "a one-line change"). Refused with the counts, before any card.
 /// Only judged against the revision the model read: a stale or invalid `before` is left to
 /// `propose`, whose revision refusal tells the model to read the file again.
-fn replace_fragment(path: &str, content: &str, before: &str) -> Option<crate::effect_refusal::EffectRefusal> {
-    let current = crate::files::read(path).ok().filter(|current| current.sha256 == before)?;
+fn replace_fragment(db: &Connection, run: &str, path: &str, content: &str, before: &str) -> Option<crate::effect_refusal::EffectRefusal> {
+    let current = crate::extra_folder::read(db, run, path).ok().filter(|current| current.sha256 == before)?;
     let old: Vec<&str> = current.content.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
     if old.len() < REPLACE_FRAGMENT_MIN_LINES {
         return None;
@@ -426,6 +436,9 @@ impl ToolRegistry {
         key: &crate::turn_steps::StepKey<'_>,
         actor: &str,
     ) -> Result<Vec<FunctionTool>> {
+        if let Some(tools) = crate::agent_box::tools::definitions(tx, key.run, actor)? {
+            return Ok(tools);
+        }
         let granted = crate::agent_tools::effective(tx, key.run, actor)?;
         let mut tools: Vec<FunctionTool> = self
             .definitions()?
@@ -453,6 +466,11 @@ impl ToolRegistry {
             tools.extend(crate::research_actions::definitions()?);
             tools.extend(crate::campaign_read::definition(tx, key.run)?); // lane:hcread
             tools.push(crate::automations::tool::definition()?);
+            tools.push(crate::security_change::definition()?);
+            tools.push(crate::outside_write::definition()?);
+            crate::tool_groups::offer(tx, key, &mut tools)?;
+        } else if crate::command_run::actor_allowed(tx, key.run, actor)? {
+            tools.extend(crate::command_run::subagent_definitions()?);
         }
         if let Some(terminals) = &self.terminals
             && let Some(full) = terminals.tools_for(tx, key)?
@@ -485,8 +503,9 @@ impl ToolRegistry {
                     let mut ui: serde_json::Value = serde_json::from_str(schema)?;
                     let variants = ui["properties"]["request"]["anyOf"].as_array_mut()
                         .ok_or_else(|| anyhow::anyhow!("agent_ui_request_schema"))?;
+                    variants.push(serde_json::from_str(include_str!("surface/inline_view.schema.json"))?);
                     if !full {
-                        variants.retain(|v| v["properties"]["action"]["enum"][0] == "observe");
+                        variants.retain(|v| matches!(v["properties"]["action"]["enum"][0].as_str(), Some("observe" | "inline_view")));
                     }
                     variants.push(serde_json::from_str(include_str!("surface/swift_panel.schema.json"))?);
                     let _ = cache.set(to_raw_value(&ui)?);
@@ -497,9 +516,9 @@ impl ToolRegistry {
                     queue.description = "Queue a message to a permitted role and wake it. For a persistent monitored view, send role visualizer the exact registered source ID, declared view ID and freshness requirement. Confirm its panel_update receipt. Preserve Advisor citations via forward_message_seq. For general Mac panels use ui.swift_panel directly.";
                 }
                 let description = if !full {
-                    "Observe first. Use action swift_panel directly to create Mac charts, metrics or tables. Update by sending the full panel again with the same id and latest revision. Null removes it. A table may add up to 4 named columns. The receipt says when it is saved and names the terminal command that opens it."
+                    "Observe first. Use action swift_panel directly to create Mac charts, metrics or tables. Update by sending the full panel again with the same id and latest revision. Null removes it. A table may add up to 4 named columns. The receipt says when it is saved and names the terminal command that opens it. Action inline_view puts a small live chart, table or progress view of a data_sources stream into the conversation at this step; it updates itself and stays with its last values. Observe lists the streams and their fields."
                 } else {
-                    "Observe before mutating the owner UI. Use action swift_panel directly for general Mac panels, charts, metrics and tables. Create with a stable id and replace data with the same id. No source, Glyph or visualizer required. Null panel removes it. A table may add up to 4 named columns. The receipt says when it is saved and names the terminal command that opens it. The panel action displays a registered source view without monitors. For a persistent monitored view, request the exact source and view from Visualizer via queue_to and confirm its panel_update receipt. Also supports notice, checklist, pill, layout, expand, follow, focus and group."
+                    "Observe before mutating the owner UI. Use action swift_panel directly for general Mac panels, charts, metrics and tables. Create with a stable id and replace data with the same id. No source, Glyph or visualizer required. Null panel removes it. A table may add up to 4 named columns. The receipt says when it is saved and names the terminal command that opens it. The panel action displays a registered source view without monitors. For a persistent monitored view, request the exact source and view from Visualizer via queue_to and confirm its panel_update receipt. Also supports notice, checklist, pill, layout, expand, follow, focus and group. Action inline_view puts a small live chart, table or progress view of a data_sources stream into the conversation at this step; it updates itself and stays with its last values. Observe lists the streams and their fields."
                 };
                 (description, cache.get().ok_or_else(|| anyhow::anyhow!("agent_ui_schema"))?.as_ref())
             } else {
@@ -519,6 +538,9 @@ impl ToolRegistry {
     /// entry both name them);
     /// a side step uses tools only when this is non-empty, and then only these.
     pub(crate) fn side_definitions(&self, tx: &Transaction, run: &str, actor: &str) -> Result<Vec<FunctionTool>> {
+        if let Some(tools) = crate::agent_box::tools::definitions(tx, run, actor)? {
+            return Ok(tools);
+        }
         let granted = crate::agent_tools::side_tools(tx, run, actor)?;
         Ok(self
             .definitions()?
@@ -534,7 +556,11 @@ impl ToolRegistry {
     /// Whether this registry surface admits lane tool `name`: monitor tools are available on
     /// every surface whenever granted (including public runs with `subagents` off); other lane
     /// tools require `ToolKind::Agent` on the registry surface.
+    /// No surface admits a swarm tool while swarms are off, whatever a policy file grants.
     fn offers_lane_tool(&self, name: &str) -> bool {
+        if crate::swarms::is_swarm_tool(name) {
+            return crate::swarms::offered();
+        }
         crate::monitors::tools::is_monitor_tool(name)
             || self.tools.iter().any(|tool| tool.kind == ToolKind::Agent)
     }
@@ -585,11 +611,24 @@ impl ToolRegistry {
         step: &StepContext<'_>,
         call: &ToolCall<'_>,
     ) -> Result<ToolDispatch> {
+        // First, so that no tool below ever runs in such a session.
+        if let Some(dispatch) = crate::agent_box::tools::dispatch(transaction, step, call)? {
+            return Ok(dispatch);
+        }
+        if let Some(refusal) = crate::session_label::before(transaction, step, call)? {
+            return Ok(refused_with(ToolRefusalCode::Domain(DomainRefusalCode::OffLimits), refusal));
+        }
         if call.name == crate::guides::TOOL {
             if step.actor != "core" {
                 return Ok(refused(ToolRefusalCode::UnknownTool));
             }
             return crate::guides::read(transaction, step, call.arguments);
+        }
+        if call.name == crate::tool_groups::TOOL {
+            if step.actor != "core" {
+                return Ok(refused(ToolRefusalCode::UnknownTool));
+            }
+            return crate::tool_groups::dispatch(call.arguments);
         }
         if call.name == crate::script_launch::CREDENTIAL_LIST { // lane:scriptlaunch
             if step.actor != "core" {
@@ -604,7 +643,7 @@ impl ToolRegistry {
             return recover_refusal(crate::command_run::propose(transaction, step, call));
         }
         if call.name == crate::command_result::TOOL { // SYN-6713: the read side of command_run
-            if !crate::command_run::ADVERTISED || step.actor != "core" {
+            if !crate::command_run::ADVERTISED || !crate::command_run::actor_allowed(transaction, step.run, step.actor)? {
                 return Ok(refused(ToolRefusalCode::UnknownTool));
             }
             return recover_refusal(crate::command_result::read(transaction, step.run, step.cause, call.arguments));
@@ -633,6 +672,12 @@ impl ToolRegistry {
         }
         if crate::mcp_bridge::is_bridge_tool(call.name) {
             return recover_refusal(crate::mcp_bridge::dispatch(transaction, step, call)); // lane:mcpbridge
+        }
+        if call.name == crate::security_change::TOOL {
+            return recover_refusal(crate::security_change::dispatch(transaction, step, call));
+        }
+        if call.name == crate::outside_write::TOOL {
+            return recover_refusal(crate::outside_write::dispatch(transaction, step, call));
         }
         if call.name == crate::automations::tool::TOOL_NAME {
             return recover_refusal(crate::automations::tool::dispatch(transaction, step, call));
@@ -679,7 +724,12 @@ impl ToolRegistry {
             (ToolKind::Agent, _) => return Ok(refused(ToolRefusalCode::ToolUnavailable)),
             (_, "read_file") => parse(call.arguments).map(|args: ReadArgs| {
                 crate::plugin_revocation::check_read(transaction, step.run, &args.path)?;
-                read_file(&args)
+                match read_file(&args)? {
+                    refused @ ToolDispatch::RefusedWith { code: ToolRefusalCode::CredentialFileRefused, .. } => {
+                        crate::credential_read::ask_or_refuse(transaction, step, call, &args.path, refused)
+                    }
+                    read => Ok(read),
+                }
             }),
             (_, "count_bytes") => parse(call.arguments).map(|args: PathArgs| {
                 crate::plugin_revocation::check_read(transaction, step.run, &args.path)?;
@@ -698,9 +748,9 @@ impl ToolRegistry {
     }
 }
 
-/// The workspace tools a side step may run: read-only ones. The shipped `sideagent` grant
-/// leaves them out (SYN-6425); a workspace policy that grants one to the class, for an agent
-/// whose entry lists it, lets that side agent read workspace-relative files. Writes stay core's.
+/// The workspace tools a side step may run: read-only ones. The shipped policy gives them to
+/// Advisor alone; the person's own policy may give them to the class, for an agent whose entry
+/// lists them. Paths are workspace-relative and sensitive files stay closed. Writes stay core's.
 const SIDE_READ_TOOLS: [&str; 2] = ["read_file", "count_bytes"];
 
 pub(crate) fn is_side_read_tool(name: &str) -> bool {
@@ -856,37 +906,63 @@ pub(crate) fn complete(output: &impl Serialize) -> Result<ToolDispatch> {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum ExternalReadTool {
+pub(crate) enum ExternalReadTool {
     ReadFile,
     CountBytes,
 }
 
-/// The body of a `read_external` card proposed before SYN-6688; kept so journaled cards deliver.
+/// The body of a `read_external` card: one credential file (`credential_read`), or any outside file
+/// in a journal from before SYN-6688.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ExternalReadBody {
-    tool: ExternalReadTool,
-    requested_path: String,
-    path: String,
-    bytes: usize,
-    sha256: String,
-    summary: Box<RawValue>,
+pub(crate) struct ExternalReadBody {
+    pub(crate) tool: ExternalReadTool,
+    pub(crate) requested_path: String,
+    pub(crate) path: String,
+    pub(crate) bytes: usize,
+    pub(crate) sha256: String,
+    pub(crate) summary: Box<RawValue>,
 }
 
 /// The credential refusal for the path Core named or for the file it resolves to, so a
 /// symlink to a credential file is refused like the file itself.
-fn credential_refusal(requested: &str, resolved: Option<&str>) -> Option<ToolDispatch> {
-    crate::credential_files::refusal(requested)
-        .or_else(|| resolved.and_then(crate::credential_files::refusal))
-        .map(|refusal| refused_with(ToolRefusalCode::CredentialFileRefused, refusal))
+/// The folder the person put off limits speaks first: its answer cannot be a card for one file.
+fn closed_refusal(requested: &str, resolved: Option<&str>) -> Option<ToolDispatch> {
+    off_limits(resolved.unwrap_or(requested)).or_else(|| this_mac_only(resolved.unwrap_or(requested))).or_else(|| {
+        crate::credential_files::refusal(requested)
+            .or_else(|| resolved.and_then(crate::credential_files::refusal))
+            .map(|refusal| refused_with(ToolRefusalCode::CredentialFileRefused, refusal))
+    })
+}
+
+/// The refusal for reading PATH when it is a `SECURITY.md` with lines that stay on this Mac. A part of
+/// such a line would leave unseen; the rest of the file is in every turn already.
+fn this_mac_only(path: &str) -> Option<ToolDispatch> {
+    let workspace = std::env::current_dir().ok();
+    crate::turn_context::security_md::keeps_lines(workspace.as_deref(), std::path::Path::new(path)).then(|| {
+        refused_with(
+            ToolRefusalCode::Domain(DomainRefusalCode::SecurityPreferencesProtected),
+            crate::effect_refusal::EffectRefusal {
+                code: "security_preferences_protected".to_owned(),
+                stage: "read".to_owned(),
+                cause: "This file has lines that stay on this Mac. What agents may know of it is in your instructions".to_owned(),
+            },
+        )
+    })
+}
+
+/// The refusal for PATH, to read or to write, when the person put its folder off limits.
+fn off_limits(path: &str) -> Option<ToolDispatch> {
+    crate::off_limits::refused(std::path::Path::new(path))
+        .map(|refusal| refused_with(ToolRefusalCode::Domain(DomainRefusalCode::OffLimits), refusal))
 }
 
 /// Read a whole file, byte range, or JSON array entry. An outside path is read directly, with no
 /// approval card: the owner's 2026-12-10 ruling follows Codex's default, where reading needs no
-/// approval and writes do. Credential files stay refused.
+/// approval and writes do. A credential file is refused here; `credential_read` may ask the owner.
 fn read_file(args: &ReadArgs) -> Result<ToolDispatch> {
     let path = args.path.as_str();
-    if let Some(refused) = credential_refusal(path, None) {
+    if let Some(refused) = closed_refusal(path, None) {
         return Ok(refused);
     }
     let mode = match args.mode() {
@@ -894,15 +970,16 @@ fn read_file(args: &ReadArgs) -> Result<ToolDispatch> {
         Err(code) => return Ok(refused(code)),
     };
     if !path.starts_with('/') {
+        crate::files::refuse_notebook(std::path::Path::new(path))?;
         return read_workspace(path, path, mode);
     }
     match crate::files::resolve_external(path)? {
-        crate::files::ExternalReadTarget::InsideWorkspace(rel) => match credential_refusal(path, Some(&rel)) {
+        crate::files::ExternalReadTarget::InsideWorkspace(rel) => match closed_refusal(path, Some(&rel)) {
             Some(refused) => Ok(refused),
             None => read_workspace(path, &rel, mode),
         },
         crate::files::ExternalReadTarget::OutsideWorkspace(canonical) => {
-            if let Some(refused) = credential_refusal(path, Some(&canonical)) {
+            if let Some(refused) = closed_refusal(path, Some(&canonical)) {
                 return Ok(refused);
             }
             or_too_large(match mode {
@@ -941,20 +1018,20 @@ fn read_workspace(shown: &str, name: &str, mode: ReadMode) -> Result<ToolDispatc
 
 /// Count a file's bytes; like `read_file`, a path outside the workspace needs no approval.
 fn count_bytes(path: &str) -> Result<ToolDispatch> {
-    if let Some(refused) = credential_refusal(path, None) {
+    if let Some(refused) = closed_refusal(path, None) {
         return Ok(refused);
     }
     let (sha256, bytes) = if path.starts_with('/') {
         match crate::files::resolve_external(path)? {
             crate::files::ExternalReadTarget::InsideWorkspace(rel) => {
-                if let Some(refused) = credential_refusal(path, Some(&rel)) {
+                if let Some(refused) = closed_refusal(path, Some(&rel)) {
                     return Ok(refused);
                 }
                 let file = crate::files::read(&rel)?;
                 (file.sha256, file.content.len())
             }
             crate::files::ExternalReadTarget::OutsideWorkspace(canonical) => {
-                if let Some(refused) = credential_refusal(path, Some(&canonical)) {
+                if let Some(refused) = closed_refusal(path, Some(&canonical)) {
                     return Ok(refused);
                 }
                 let file = crate::files::read_external(&canonical)?;
@@ -962,13 +1039,14 @@ fn count_bytes(path: &str) -> Result<ToolDispatch> {
             }
         }
     } else {
+        crate::files::refuse_notebook(std::path::Path::new(path))?;
         let file = crate::files::read(path)?;
         (file.sha256, file.content.len())
     };
     complete(&CountOutput { path, bytes, sha256 })
 }
 
-/// Deliver an approved `Action::ReadExternal` effect (a card proposed before SYN-6688) by
+/// Deliver an approved `Action::ReadExternal` effect by
 /// re-reading the exact canonical file and verifying its SHA-256 still matches the proposal.
 pub(crate) fn deliver_external_read(body: &str) -> Result<Box<RawValue>> {
     let body: ExternalReadBody = serde_json::from_str(body).context("external_read_body_invalid")?;
@@ -988,12 +1066,29 @@ pub(crate) fn deliver_external_read(body: &str) -> Result<Box<RawValue>> {
     Ok(encoded)
 }
 
+/// A write outside the project that no folder of the person covers.
+fn outside_refused(refusal: crate::effect_refusal::EffectRefusal) -> ToolDispatch {
+    let code = match refusal.code.as_str() {
+        "hidden_target_refused" => ToolRefusalCode::Domain(DomainRefusalCode::HiddenTargetRefused),
+        "credential_file_refused" => ToolRefusalCode::CredentialFileRefused,
+        _ => ToolRefusalCode::Domain(DomainRefusalCode::InvalidTarget),
+    };
+    refused_with(code, refusal)
+}
+
 fn create_file(
     transaction: &Transaction,
     step: &StepContext<'_>,
     call: &ToolCall<'_>,
-    args: CreateArgs,
+    mut args: CreateArgs,
 ) -> Result<ToolDispatch> {
+    args.path = match crate::extra_folder::target(transaction, step.run, step.actor, &args.path)? {
+        Ok(path) => path,
+        Err(refusal) => return Ok(outside_refused(refusal)),
+    };
+    if let Some(refused) = off_limits(&args.path) {
+        return Ok(refused);
+    }
     if let Some(rejection) = crate::agent_tools::check_action_boundary(
         transaction,
         step,
@@ -1008,6 +1103,9 @@ fn create_file(
     )? {
         return Ok(rejection);
     }
+    if let Some(refusal) = crate::hidden_text::in_file(&args.path, &args.content, "") {
+        return Ok(refused_with(ToolRefusalCode::ToolArgumentsInvalid, refusal));
+    }
     propose(transaction, step, call, Action::Create, args.path, args.content, None)
 }
 
@@ -1015,8 +1113,16 @@ fn replace_file(
     transaction: &Transaction,
     step: &StepContext<'_>,
     call: &ToolCall<'_>,
-    args: ReplaceArgs,
+    mut args: ReplaceArgs,
 ) -> Result<ToolDispatch> {
+    let (ReplaceArgs::Content { path, .. } | ReplaceArgs::Restore { path, .. }) = &mut args;
+    match crate::extra_folder::target(transaction, step.run, step.actor, path)? {
+        Ok(real) => *path = real,
+        Err(refusal) => return Ok(outside_refused(refusal)),
+    }
+    if let Some(refused) = off_limits(path) {
+        return Ok(refused);
+    }
     let (path, content, before) = match args {
         ReplaceArgs::Content {
             path,
@@ -1040,7 +1146,13 @@ fn replace_file(
             )? {
                 return Ok(rejection);
             }
-            if rewrite != Some(true) && let Some(refusal) = replace_fragment(&path, &content, &before) {
+            // A file that cannot be read refuses at the proposal, which reads it again.
+            if let Ok(current) = crate::extra_folder::read(transaction, step.run, &path)
+                && let Some(refusal) = crate::hidden_text::in_file(&path, &content, &current.content)
+            {
+                return Ok(refused_with(ToolRefusalCode::ToolArgumentsInvalid, refusal));
+            }
+            if rewrite != Some(true) && let Some(refusal) = replace_fragment(transaction, step.run, &path, &content, &before) {
                 return Ok(refused_with(ToolRefusalCode::ToolArgumentsInvalid, refusal));
             }
             (path, content, before)
@@ -1100,7 +1212,7 @@ const PATH_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"stri
 const READ_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":["integer","null"],"description":"For the whole file, set offset, limit and json_index to null. A byte offset of 0 starts a range. Use next_offset to continue."},"limit":{"type":["integer","null"],"description":"Maximum bytes for a targeted slice. With a byte offset, null fills a page up to the read cap."},"json_index":{"type":["integer","null"],"minimum":0,"description":"Zero-based index of an item in a top-level JSON array. Set offset and limit to null."}},"required":["path","offset","limit","json_index"],"additionalProperties":false}"#;
 const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}"#;
 const REPLACE_SCHEMA: &str = r#"{"type":"object","oneOf":[{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","description":"The complete new file. Every line not in content is deleted."},"before":{"type":"string"},"rewrite":{"type":["boolean","null"],"description":"true only when you mean to discard most of the existing file; otherwise null."}},"required":["path","content","before","rewrite"],"additionalProperties":false},{"type":"object","properties":{"path":{"type":"string"},"restore_sha256":{"type":"string"},"before":{"type":"string"}},"required":["path","restore_sha256","before"],"additionalProperties":false}]}"#;
-const DELEGATE_SCHEMA: &str = r#"{"type":"object","properties":{"assignments":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"id":{"type":"string"},"goal":{"type":"string"}},"required":["id","goal"],"additionalProperties":false}}},"required":["assignments"],"additionalProperties":false}"#;
+const DELEGATE_SCHEMA: &str = r#"{"type":"object","properties":{"assignments":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"id":{"type":"string"},"goal":{"type":"string"},"description":{"type":["string","null"],"description":"Short UI label (7 words max, e.g. 'Inspect compile error in module'), or null."}},"required":["id","goal","description"],"additionalProperties":false}}},"required":["assignments"],"additionalProperties":false}"#;
 const STATUS_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":["object","null"],"properties":{"text":{"type":"string"},"state":{"enum":["running","waiting","done","blocked"]},"watch":{"type":"array","items":{"type":"string"}},"wake_on_settled":{"type":"boolean"}},"required":["text","state","watch","wake_on_settled"],"additionalProperties":false}},"required":["status"],"additionalProperties":false}"#;
 const EMPTY_SCHEMA: &str = r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#;
 const VIEW_SCHEMA: &str = r#"{"type":"object","oneOf":[{"type":"object","properties":{"action":{"const":"observe"},"args":{"type":"object","properties":{"turn":{"type":"string"}},"required":[],"additionalProperties":false}},"required":["action","args"],"additionalProperties":false},{"type":"object","properties":{"action":{"const":"group_activity"},"args":{"type":"object","properties":{"group_id":{"type":"string"},"turn":{"type":"string"},"tool_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0}},"required":["group_id","turn","tool_id","expected_revision"],"additionalProperties":false}},"required":["action","args"],"additionalProperties":false},{"type":"object","properties":{"action":{"const":"group_tools"},"args":{"type":"object","properties":{"group_id":{"type":"string"},"turn":{"type":"string"},"tool_ids":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":32,"uniqueItems":true},"expected_revision":{"type":"integer","minimum":0}},"required":["group_id","turn","tool_ids","expected_revision"],"additionalProperties":false}},"required":["action","args"],"additionalProperties":false},{"type":"object","properties":{"action":{"const":"ungroup_activity"},"args":{"type":"object","properties":{"group_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0}},"required":["group_id","expected_revision"],"additionalProperties":false}},"required":["action","args"],"additionalProperties":false}]}"#;
@@ -1135,7 +1247,7 @@ static TOOLS: [ToolSpec; 16] = [ // lane:mcprun (+1)
     },
     ToolSpec {
         name: "delegate_subagents",
-        description: "Queue independent assignments with the relevant inputs and requested result. Continue independent work or end your turn to await results in your inbox.",
+        description: "Queue independent assignments with the relevant inputs and requested result. Continue independent work or end your turn to await results in your inbox. If capacity is full and parallel independent work justifies more concurrent slots, call expand_subagent_capacity to ask the owner.",
         kind: ToolKind::Agent,
         parameters: DELEGATE_SCHEMA,
     },
@@ -1211,7 +1323,6 @@ static TOOLS: [ToolSpec; 16] = [ // lane:mcprun (+1)
 mod tests {
     use super::*;
     use crate::journal::append_test_fact;
-    use rusqlite::Connection;
     use std::path::PathBuf;
 
     #[expect(
@@ -1281,8 +1392,45 @@ mod tests {
         Ok(result)
     }
 
+    /// The same call from a step that the journal holds with RECEIPT.
+    fn dispatch_from(receipt: Option<&str>, registry: &ToolRegistry, name: &str, arguments: &str) -> Result<ToolDispatch> {
+        let mut journal = journal(name)?;
+        let tx = journal.db.transaction()?;
+        let context = step(journal.cause);
+        tx.execute(
+            "INSERT INTO turn_steps(run,turn,step,request_digest,idempotency_key,state,requested_seq,receipt)
+             VALUES(?1,?2,?3,'digest','key',?4,1,?5)",
+            rusqlite::params![context.run, context.turn, context.step, crate::turn_steps::StepState::Answered.as_str(), receipt],
+        )?;
+        let result = registry.dispatch(&tx, &context, &call(name, arguments))?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     fn names(registry: &ToolRegistry) -> Result<Vec<&'static str>> {
         Ok(registry.definitions()?.iter().map(|tool| tool.name).collect())
+    }
+
+    #[test]
+    fn a_policy_file_cannot_grant_a_swarm_tool_while_swarms_are_off() -> Result<()> {
+        let swarm = [crate::swarms::LAUNCH_TOOL, crate::swarms::STATUS_TOOL, crate::swarms::CANCEL_TOOL];
+        let mut journal = journal("swarm-grant")?;
+        std::fs::write(
+            journal.dir.join("synth-code.toml"),
+            format!("[temper.permissions.core]\nqueue = []\n\n[temper.tools.core]\nallow = {swarm:?}\n"),
+        )?;
+        let context = step(journal.cause);
+        let tx = journal.db.transaction()?;
+        let granted = crate::agent_tools::granted(&tx, RUN, "core")?;
+        let registry = ToolRegistry::new(ToolSurface::WorkspaceAndAgent);
+        let offered = registry.lane_definitions(&granted)?;
+        for name in swarm {
+            assert!(granted.iter().any(|tool| tool == name), "the file grants {name}");
+            assert!(!offered.iter().any(|tool| tool.name == name), "{name} is offered");
+            let answer = registry.dispatch(&tx, &context, &call(name, r#"{"swarm_id":null,"limit":null}"#))?;
+            assert_eq!(answer, refused(ToolRefusalCode::UnknownTool), "{name}");
+        }
+        Ok(())
     }
 
     /// SYN-6628: core's `read_guide` returns an agent guide's whole body and records a `read`
@@ -1356,6 +1504,7 @@ mod tests {
                 .step_definitions(&tx, &key, "core")?
                 .into_iter()
                 .map(|tool| tool.name)
+                .chain(crate::tool_groups::ToolGroup::ALL.into_iter().flat_map(crate::tool_groups::ToolGroup::tools).copied())
                 .chain(["ui", crate::campaign_read::NAME])
                 .collect())
         };
@@ -1375,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_mac_host_only_grants_panels() -> Result<()> {
+    fn ui_mac_host_only_grants_panels_and_live_views() -> Result<()> {
         use crate::surface::agent_ui::{Policy, Terminals};
         use crate::turn_steps::StepKey;
 
@@ -1395,13 +1544,28 @@ mod tests {
         let variants = schema["properties"]["request"]["anyOf"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("ui schema anyOf array"))?;
-        assert_eq!(variants.len(), 2);
+        let actions: Vec<_> = variants.iter().map(|form| form["properties"]["action"]["enum"][0].as_str()).collect();
+        // The Mac app draws panels beside the conversation and live views in it. It has no notice or checklist to grant.
+        assert_eq!(actions, [Some("observe"), Some("inline_view"), Some("swift_panel")]);
         let notice = call("ui", r#"{"request":{"action":"notice","expected_revision":0,"text":"Ready"}}"#);
         assert_eq!(registry.dispatch(&tx, &context, &notice)?, refused(ToolRefusalCode::UnknownTool));
         let panel = call("ui", r#"{"request":{"action":"swift_panel","expected_revision":0,"id":"report","panel":{"title":"Builds","subtitle":"","style":"table","unit":"","rows":[{"label":"Status","value":"Ready"}]}}}"#);
         assert!(matches!(registry.dispatch(&tx, &context, &panel)?, ToolDispatch::Completed { .. }));
+        let revision: i64 = tx.query_row("SELECT max(seq) FROM events WHERE kind='agent.ui.changed'", [], |row| row.get(0))?;
+        let view = serde_json::json!({"request": {"action": "inline_view", "expected_revision": revision, "id": "loss",
+            "view": {"source": "train", "kind": "line", "title": "Loss", "fields": ["loss"], "anchor": null}}}).to_string();
+        let view = call("ui", &view);
+        assert_eq!(registry.dispatch(&tx, &context, &view)?, refused(ToolRefusalCode::UiTargetUnknown), "no such stream");
+        crate::glyph_bridge::register(&tx, RUN, &crate::glyph_bridge::Registration {
+            stream: "train".into(), endpoint: journal.dir.join("train.ndjson"), window_ms: None, stall_ms: None,
+        })?;
+        let side = StepContext { actor: "side", ..step(journal.cause) };
+        assert_eq!(registry.dispatch(&tx, &side, &view)?, refused(ToolRefusalCode::UnknownTool), "only Core has the form");
+        assert!(matches!(registry.dispatch(&tx, &context, &view)?, ToolDispatch::Completed { .. }));
         drop(host);
-        assert_eq!(registry.dispatch(&tx, &context, &panel)?, refused(ToolRefusalCode::UiUnavailable));
+        for request in [&panel, &view] {
+            assert_eq!(registry.dispatch(&tx, &context, request)?, refused(ToolRefusalCode::UiUnavailable));
+        }
         Ok(())
     }
 
@@ -2424,6 +2588,7 @@ mod tests {
     /// directly, with no approval card. Credential files stay refused, also through a symlink.
     #[test]
     fn outside_workspace_files_read_directly_and_credentials_stay_refused() -> Result<()> {
+        const KNOWN: &str = r#"{"provider":"inkling-2-mini","model":"inkling-2-mini"}"#;
         let _cwd = crate::step_loop::tests::CWD
             .lock()
             .map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
@@ -2464,26 +2629,124 @@ mod tests {
         let count: Envelope<CountSeen> = serde_json::from_str(&output_json)?;
         assert_eq!((count.output.bytes, count.output.sha256), (17, read.output.sha256));
 
+        for path in [external_dir.join(".env"), external_dir.join("notes.txt"), external_dir.join("id_ed25519")] {
+            let refused = dispatch(&registry, "count_bytes", &args(&path))?;
+            let ToolDispatch::RefusedWith { code, refusal } = refused else {
+                anyhow::bail!("{path:?} should be refused as a credential file: {refused:?}");
+            };
+            assert_eq!((code, refusal.code.as_str()), (ToolRefusalCode::CredentialFileRefused, "credential_file_refused"));
+            // Core's read asks the owner (`credential_read`); it never completes by itself.
+            assert!(matches!(
+                dispatch_from(Some(KNOWN), &registry, "read_file", &args(&path))?,
+                ToolDispatch::AwaitingApproval { .. }
+            ));
+            // Unknown who would get the text: the plain refusal, and the turn goes on.
+            let unknown = [
+                None,
+                Some(r#"{"provider":null,"model":"inkling-2-mini"}"#),
+                Some(r#"{"provider":"inkling-2-mini","model":null}"#),
+                Some(r#"{"provider":7,"model":"inkling-2-mini"}"#),
+                Some(r#"{"provider":"","model":"inkling-2-mini"}"#),
+                Some("{}"),
+            ];
+            let mut closed = vec![("no step", dispatch(&registry, "read_file", &args(&path))?)];
+            for receipt in unknown {
+                closed.push((receipt.unwrap_or("no receipt"), dispatch_from(receipt, &registry, "read_file", &args(&path))?));
+            }
+            for (case, answer) in closed {
+                assert!(
+                    matches!(&answer, ToolDispatch::RefusedWith { code: ToolRefusalCode::CredentialFileRefused, .. }),
+                    "{case}: {answer:?}"
+                );
+            }
+        }
+        // A notebook of another project, by its own name and through a link.
+        let store = external_dir.join(".synth-notebook");
+        std::fs::create_dir_all(&store)?;
+        std::fs::write(store.join("project.json"), "{}\n")?;
+        std::os::unix::fs::symlink(&store, external_dir.join("pages"))?;
         for tool in ["read_file", "count_bytes"] {
-            for path in [external_dir.join(".env"), external_dir.join("notes.txt"), external_dir.join("id_ed25519")] {
-                let refused = dispatch(&registry, tool, &args(&path))?;
-                let ToolDispatch::RefusedWith { code, refusal } = refused else {
-                    anyhow::bail!("{tool} {path:?} should be refused as a credential file: {refused:?}");
-                };
-                assert_eq!((code, refusal.code.as_str()), (ToolRefusalCode::CredentialFileRefused, "credential_file_refused"));
+            for path in [store.join("project.json"), external_dir.join("pages/project.json")] {
+                assert_eq!(
+                    dispatch(&registry, tool, &args(&path))?,
+                    ToolDispatch::Refused { code: ToolRefusalCode::Domain(DomainRefusalCode::HiddenTargetRefused) },
+                    "{tool} {path:?}"
+                );
             }
         }
         let credential_alias = external_dir.join("notes.txt");
         let select = serde_json::json!({"path": credential_alias, "json_index": 0}).to_string();
         assert!(matches!(
-            dispatch(&registry, "read_file", &select)?,
-            ToolDispatch::RefusedWith { code: ToolRefusalCode::CredentialFileRefused, .. }
+            dispatch_from(Some(KNOWN), &registry, "read_file", &select)?,
+            ToolDispatch::AwaitingApproval { .. }
         ));
         assert_eq!(
             dispatch(&registry, "read_file", r#"{"path":"Cargo.toml","offset":0,"json_index":0}"#)?,
             ToolDispatch::Refused { code: ToolRefusalCode::ToolArgumentsInvalid }
         );
         let _ = std::fs::remove_dir_all(&external_dir);
+        Ok(())
+    }
+
+    /// The folders are found from HOME, and a relative path from the working folder, so the case runs
+    /// in a process of its own whose home folder is also its project.
+    #[test]
+    fn a_direct_read_opens_no_owners_notebook_folder() -> Result<()> {
+        const NAME: &str = "a_direct_read_opens_no_owners_notebook_folder";
+        let Some(home) = std::env::var_os("NOTEBOOK_READ_CHILD").map(std::path::PathBuf::from) else {
+            let home = std::env::temp_dir().join(format!("sc-owner-notes-{}", std::process::id()));
+            std::fs::create_dir_all(&home)?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &format!("tool_registry::tests::{NAME}")])
+                .current_dir(&home)
+                .env("HOME", &home)
+                .env("NOTEBOOK_READ_CHILD", &home)
+                .env("SYNTH_NOTEBOOK_STATE", home.join("moved"))
+                .env("XDG_DATA_HOME", home.join("data"))
+                .status()?;
+            std::fs::remove_dir_all(&home)?;
+            anyhow::ensure!(status.success(), "{NAME} failed in its child");
+            return Ok(());
+        };
+        let support = "Library/Application Support/Synth Code";
+        let runs = home.join(".synth-code/mcp/state/notebook");
+        std::fs::create_dir_all(&runs)?;
+        let locator = serde_json::json!({"owner": home.join("connected"), "notes_root": home.join("notes")});
+        std::fs::write(runs.join("run-1.json"), locator.to_string())?;
+        std::fs::write(runs.join("run-2.json"), "damaged")?;
+        let grants = home.join(support).join("Notebook/agent-keys");
+        std::fs::create_dir_all(&grants)?;
+        // Longer than a run's record: many folders with long names.
+        let long = serde_json::json!({"folder": "relative", "salt": "0".repeat(20_000)});
+        let granted = serde_json::json!({"grants": [5, long, {"folder": home.join("granted")}]});
+        std::fs::write(grants.join("grants.json"), granted.to_string())?;
+        let mut owners = ["Notebook", "notebook-profile"].map(|name| format!("{support}/{name}")).to_vec();
+        owners.push(".local/share/synth-code/notebook/state".to_owned());
+        let closed = owners.iter().map(String::as_str).chain([
+            "moved", "connected", "granted", "data/synth-code/notebook/state", "Library/Application Support/Synth Code/Notebook/agent-keys",
+        ]);
+        for folder in closed.clone().chain([support]) {
+            std::fs::create_dir_all(home.join(folder))?;
+            std::fs::write(home.join(folder).join("notes.json"), "{}\n")?;
+        }
+        let registry = ToolRegistry::new(ToolSurface::Workspace);
+        let read = |tool: &str, path: &std::path::Path| {
+            dispatch(&registry, tool, &serde_json::json!({"path": path}).to_string())
+        };
+        for tool in ["read_file", "count_bytes"] {
+            for folder in closed.clone() {
+                let name = std::path::Path::new(folder).join("notes.json");
+                for path in [home.join(&name), name] {
+                    assert_eq!(
+                        read(tool, &path)?,
+                        ToolDispatch::Refused { code: ToolRefusalCode::Domain(DomainRefusalCode::HiddenTargetRefused) },
+                        "{tool} {path:?}"
+                    );
+                }
+            }
+            let beside = home.join(support).join("notes.json");
+            assert!(matches!(read(tool, &beside)?, ToolDispatch::Completed { .. }), "{tool} {beside:?}");
+        }
         Ok(())
     }
 

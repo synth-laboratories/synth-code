@@ -14,8 +14,6 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, assert_never
 
-from synth_code_plugins.hillclimb.local_index import IndexRefused
-
 from ..evidence_refs import EvidenceRef
 from ..limits import LIMITS
 from ..number_text import number_column
@@ -51,7 +49,7 @@ _STATE: Final[Mapping[Standing, str]] = {
     Standing.OFF: "Unavailable · Local Index off", Standing.UNREADABLE: "Unavailable · File cannot be read",
 }
 _REFUSED: Final[Mapping[str, Standing]] = {
-    "source_changed": Standing.CHANGED, "record_missing": Standing.CHANGED,
+    "source_changed": Standing.CHANGED, "source_moved": Standing.CHANGED, "record_missing": Standing.CHANGED,
     "reference_out_of_scope": Standing.INDEX_CHANGED, "source_missing": Standing.MISSING,
     "index_disabled": Standing.OFF, "index_revoked": Standing.OFF, "outside_project": Standing.OFF,
 }
@@ -171,6 +169,8 @@ def _words(value: object) -> str:
 
 def read(local: Local, search: Mapping[str, Any]) -> Excerpt:
     """The result SEARCH selected, as the file stands now."""
+    from synth_code_plugins.hillclimb.local_index import IndexRefused
+
     ref, query = search["ref"], str(search["query"])
     grant = local.get("index")
     path = str(grant.get("path") or "")
@@ -198,6 +198,8 @@ def read(local: Local, search: Mapping[str, Any]) -> Excerpt:
 
 def _searchable(index, query: str) -> bool:
     """False when the approved file is gone from its name, so that no search can answer."""
+    from synth_code_plugins.hillclimb.local_index import IndexRefused
+
     try:
         index.search(query, limit=1)
     except IndexRefused:

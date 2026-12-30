@@ -115,13 +115,18 @@ enum BridgeFrameCodec {
   static let protocolVersion = 1
   static let maxRequestBytes = 65536
   static let maxFrameBytes = 1_048_576
+  /// Canonical priority-lane methods shared with `python/synth_code/companion/bridge_stream.py`.
   static let priorityMethods: Set<String> = [
     "bridge.hello",
     "bridge.resync_ack",
     "desktop-cancel",
+    "desktop-queue-steer",
+    "desktop-queue-withdraw",
+    "desktop-slash",
     "desktop-agent-stop",
     "desktop-job-stop",
     "desktop-decision",
+    "desktop-decision-all",
     "desktop-automation",
     "automation-action",
     "decide",
@@ -149,6 +154,7 @@ enum BridgeFrameCodec {
       "attachment": attachment,
       "params": params,
     ]
+    guard JSONSerialization.isValidJSONObject(envelope) else { throw Refusal("invalid_arguments") }
     var packet = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])
     guard packet.count < maxRequestBytes else { throw Refusal("request_too_large") }
     packet.append(0x0A)
@@ -158,6 +164,7 @@ enum BridgeFrameCodec {
   static func encodeLegacyRequest(id: Int, action: String, arguments: Object) throws -> Data {
     guard id > 0 else { throw Refusal("invalid_request_id") }
     let envelope: Object = ["id": id, "action": action, "arguments": arguments]
+    guard JSONSerialization.isValidJSONObject(envelope) else { throw Refusal("invalid_arguments") }
     var packet = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])
     guard packet.count < maxRequestBytes else { throw Refusal("request_too_large") }
     packet.append(0x0A)
@@ -296,9 +303,11 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
   private let input: FileHandle
   private let output: FileHandle
   private let process: Process?
+  private let shutdownWake = Pipe()
 
   private var mode: BridgeProtocol = .legacy
   private var attachmentId: String = ""
+  private var openingSnapshot = false
   private var nextId: Int = 1
   private var closed = false
   private var startedThreads = false
@@ -327,6 +336,12 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
     stateLock.lock()
     defer { stateLock.unlock() }
     return mode.rawValue
+  }
+
+  var supportsOpeningSnapshot: Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return mode == .pushV1 && openingSnapshot && !closed
   }
 
   var bridgeProtocol: BridgeProtocol {
@@ -395,6 +410,7 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
         stateLock.lock()
         mode = .pushV1
         attachmentId = att
+        openingSnapshot = result["opening_snapshot"] as? Bool == true
         stateLock.unlock()
         startPushThreads()
         return .pushV1
@@ -478,35 +494,7 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
   }
 
   func close() {
-    let pendingToFail: [CheckedContinuation<Object, Error>]
-    let onDisconnectCallbacks: [@Sendable () -> Void]
-    let proc: Process?
-    stateLock.lock()
-    if closed {
-      stateLock.unlock()
-      return
-    }
-    closed = true
-    pendingToFail = Array(pending.values)
-    pending.removeAll()
-    subscribers.removeAll()
-    onDisconnectCallbacks = Array(disconnectHandlers.values)
-    disconnectHandlers.removeAll()
-    proc = process
-    stateLock.unlock()
-
-    outbound.close()
-    try? input.close()
-    try? output.close()
-    if let proc, proc.isRunning {
-      proc.terminate()
-    }
-    for continuation in pendingToFail {
-      continuation.resume(throwing: Refusal("detached"))
-    }
-    for callback in onDisconnectCallbacks {
-      callback()
-    }
+    failAllPendingAndClose(Refusal("detached"), terminate: true)
   }
 
   private func requestPush(_ method: String, _ params: Object) async throws -> Object {
@@ -543,22 +531,21 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
   }
 
   private func requestLegacy(_ action: String, _ arguments: Object) async throws -> Object {
-    try await withCheckedThrowingContinuation { continuation in
+    let reqId: Int = try stateLock.withLock {
+      guard !closed else { throw Refusal("detached") }
+      let assigned = nextId
+      nextId += 1
+      return assigned
+    }
+    let packet = try BridgeFrameCodec.encodeLegacyRequest(
+      id: reqId,
+      action: action,
+      arguments: arguments
+    )
+    return try await withCheckedThrowingContinuation { continuation in
       legacyQueue.async {
         do {
-          let reqId: Int = try {
-            self.stateLock.lock()
-            defer { self.stateLock.unlock() }
-            guard !self.closed else { throw Refusal("detached") }
-            let assigned = self.nextId
-            self.nextId += 1
-            return assigned
-          }()
-          let packet = try BridgeFrameCodec.encodeLegacyRequest(
-            id: reqId,
-            action: action,
-            arguments: arguments
-          )
+          guard self.isConnected else { throw Refusal("detached") }
           try self.writeAll(packet, to: self.input)
           let line = try self.readSingleLineDuringHandshake()
           let frame = try BridgeFrameCodec.decodeInboundFrame(line)
@@ -624,7 +611,6 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
     }
     stateLock.unlock()
 
-    let fd = output.fileDescriptor
     var chunk = [UInt8](repeating: 0, count: 16384)
     while true {
       while let newlineIdx = buffer.firstIndex(of: 0x0A) {
@@ -638,17 +624,11 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
         failAllPendingAndClose(Refusal("app_response_limit"))
         return
       }
-      let count = chunk.withUnsafeMutableBytes { raw -> Int in
-        guard let base = raw.baseAddress else { return -1 }
-        return Darwin.read(fd, base, raw.count)
-      }
-      if count < 0 {
-        if errno == EINTR { continue }
-        failAllPendingAndClose(Refusal("adapter_disconnected"))
-        return
-      }
-      if count == 0 {
-        failAllPendingAndClose(Refusal("adapter_disconnected"))
+      let count: Int
+      do {
+        count = try readChunk(&chunk)
+      } catch {
+        failAllPendingAndClose(error)
         return
       }
       buffer.append(contentsOf: chunk[0..<count])
@@ -703,7 +683,7 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
     return pending.removeValue(forKey: id)
   }
 
-  private func failAllPendingAndClose(_ error: Error) {
+  private func failAllPendingAndClose(_ error: Error, terminate: Bool = false) {
     let pendingToFail: [CheckedContinuation<Object, Error>]
     let onDisconnectCallbacks: [@Sendable () -> Void]
     stateLock.lock()
@@ -720,8 +700,10 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
     stateLock.unlock()
 
     outbound.close()
+    try? shutdownWake.fileHandleForWriting.close()
     try? input.close()
     try? output.close()
+    if terminate, let process, process.isRunning { process.terminate() }
     for continuation in pendingToFail {
       continuation.resume(throwing: error)
     }
@@ -731,7 +713,6 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
   }
 
   private func readSingleLineDuringHandshake() throws -> Data {
-    let fd = output.fileDescriptor
     var chunk = [UInt8](repeating: 0, count: 4096)
     while true {
       if let newlineIdx = handshakeLeftover.firstIndex(of: 0x0A) {
@@ -742,43 +723,64 @@ final class PushBridgeTransport: BridgeStreamTransport, @unchecked Sendable {
       if handshakeLeftover.count > BridgeFrameCodec.maxFrameBytes {
         throw Refusal("adapter_disconnected")
       }
-      let count = chunk.withUnsafeMutableBytes { raw -> Int in
-        guard let base = raw.baseAddress else { return -1 }
-        return Darwin.read(fd, base, raw.count)
-      }
-      if count < 0 {
-        if errno == EINTR { continue }
-        throw Refusal("adapter_disconnected")
-      }
-      if count == 0 {
-        throw Refusal("adapter_disconnected")
-      }
+      let count = try readChunk(&chunk)
       handshakeLeftover.append(contentsOf: chunk[0..<count])
     }
   }
 
-  private func writeAll(_ data: Data, to handle: FileHandle) throws {
-    let fd = handle.fileDescriptor
-    let errorCode: Int32 = data.withUnsafeBytes { raw in
-      guard let base = raw.baseAddress else { return 0 }
-      var remaining = raw.count
-      var offset = 0
-      while remaining > 0 {
-        let written = Darwin.write(fd, base.advanced(by: offset), remaining)
-        if written < 0 {
-          if errno == EINTR { continue }
-          return errno
-        }
-        if written == 0 {
-          return EPIPE
-        }
-        offset += written
-        remaining -= written
-      }
-      return 0
+  // close() can run between the handshake and the first reader instruction.
+  // Duplicate the endpoint while it is owned. Never touch a closed FileHandle,
+  // or use a descriptor another connection could have reused after teardown.
+  private func transfer(_ handle: FileHandle, event: Int16, io: (Int32) -> Int) throws -> Int {
+    let fd = try stateLock.withLock {
+      guard !closed else { throw Refusal("detached") }
+      return Darwin.fcntl(handle.fileDescriptor, F_DUPFD_CLOEXEC, 0)
     }
-    guard errorCode == 0 else {
+    guard fd >= 0 else { throw Refusal("adapter_disconnected") }
+    defer { _ = Darwin.close(fd) }
+    if event == Int16(POLLOUT), Darwin.fcntl(fd, F_SETNOSIGPIPE, 1) == -1 {
       throw Refusal("adapter_disconnected")
+    }
+    let flags = Darwin.fcntl(fd, F_GETFL)
+    guard flags >= 0, flags & O_NONBLOCK != 0 || Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0
+    else { throw Refusal("adapter_disconnected") }
+    let wake = shutdownWake.fileHandleForReading.fileDescriptor
+    var fds = [pollfd(fd: fd, events: event, revents: 0),
+               pollfd(fd: wake, events: Int16(POLLIN), revents: 0)]
+    while true {
+      let ready = Darwin.poll(&fds, 2, -1)
+      if ready < 0 && errno == EINTR { continue }
+      guard ready > 0, fds[1].revents == 0, fds[0].revents & event != 0 else {
+        throw Refusal("adapter_disconnected")
+      }
+      // The descriptor is nonblocking, so close can always acquire stateLock.
+      let (count, code) = try stateLock.withLock {
+        guard !closed else { throw Refusal("detached") }
+        let count = io(fd)
+        return (count, errno)
+      }
+      if count < 0 && (code == EINTR || code == EAGAIN) { continue }
+      guard count > 0 else { throw Refusal("adapter_disconnected") }
+      return count
+    }
+  }
+
+  private func readChunk(_ chunk: inout [UInt8]) throws -> Int {
+    try chunk.withUnsafeMutableBytes { raw in
+      try transfer(output, event: Int16(POLLIN)) { Darwin.read($0, raw.baseAddress, raw.count) }
+    }
+  }
+
+  private func writeAll(_ data: Data, to handle: FileHandle) throws {
+    try data.withUnsafeBytes { raw in
+      guard let base = raw.baseAddress else { return }
+      var offset = 0
+      while offset < raw.count {
+        let count = try transfer(handle, event: Int16(POLLOUT)) {
+          Darwin.write($0, base.advanced(by: offset), raw.count - offset)
+        }
+        offset += count
+      }
     }
   }
 }

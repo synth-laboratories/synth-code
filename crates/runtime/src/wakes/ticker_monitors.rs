@@ -32,7 +32,7 @@ pub(super) fn pass(
         for fired in crate::automations::tick::checks_fired(tx, run, waking, observed_ms, &mut own)? {
             let id = fired.monitor.id.clone();
             let row = Row::new(RowKind::MonitorFire, run, &id);
-            if let Some(wake) = set_aside::guard(tx, row, observed_ms, || wake_owner(tx, run, fired, observed_ms))? {
+            if let Some(Some(wake)) = set_aside::guard(tx, row, observed_ms, || wake_owner(tx, run, fired, observed_ms))? {
                 own.fired.push(wake);
             }
         }
@@ -57,19 +57,23 @@ fn record_probes(tx: &Tx<'_>, run: &str, outcome: &TickOutcome, observed_ms: i64
             (_, Some(notice)) => facts::record_probe_refused(tx, run, monitor_id, &notice.failure, observed_at)?,
             _ => continue,
         };
-        if let Some(notice) = first {
-            pass.fired.push(fire_probe_failure(tx, run, notice, fact_seq, observed_ms)?);
+        if let Some(notice) = first
+            && let Some(wake) = fire_probe_failure(tx, run, notice, fact_seq, observed_ms)?
+        {
+            pass.fired.push(wake);
         }
     }
     for quarantined in &outcome.quarantined {
         let fact_seq = facts::record_probe_quarantined(tx, run, quarantined, observed_at)?;
-        pass.fired.push(fire_probe_failure(tx, run, quarantined, fact_seq, observed_ms)?);
+        if let Some(wake) = fire_probe_failure(tx, run, quarantined, fact_seq, observed_ms)? {
+            pass.fired.push(wake);
+        }
     }
     Ok(())
 }
 
 /// Journal one fire and queue its owner's wake.
-fn wake_owner(tx: &Tx<'_>, run: &str, fired: FiredMonitor, observed_ms: i64) -> Result<FiredWake> {
+fn wake_owner(tx: &Tx<'_>, run: &str, fired: FiredMonitor, observed_ms: i64) -> Result<Option<FiredWake>> {
     let occurrence_id =
         store::next_occurrence_id(tx, run, &fired.monitor.owner_role, &fired.monitor.id, fired.spec_revision)?;
     let monitor_fact_seq = facts::record_fired(tx, run, &fired, &occurrence_id)?; // lane:probes
@@ -96,8 +100,11 @@ fn wake_owner(tx: &Tx<'_>, run: &str, fired: FiredMonitor, observed_ms: i64) -> 
     payload.occurrence_id = Some(occurrence_id.clone());
     payload.monitor_fact_seq = Some(monitor_fact_seq);
     payload.evidence_revision = Some(1);
-    let (wake, input_id) =
-        fire_monitor_with_input(tx, run, &monitor.owner_role, &monitor.id, payload, observed_ms)?;
+    let Some((wake, input_id)) =
+        fire_monitor_with_input(tx, run, &monitor.owner_role, &monitor.id, payload, observed_ms)?
+    else {
+        return Ok(None);
+    };
     if let Some(input_id) = input_id {
         store::record_occurrence(
             tx,
@@ -117,5 +124,5 @@ fn wake_owner(tx: &Tx<'_>, run: &str, fired: FiredMonitor, observed_ms: i64) -> 
             },
         )?;
     }
-    Ok(wake)
+    Ok(Some(wake))
 }

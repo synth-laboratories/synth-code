@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::adapter_frames::{CommandAction, Tool, ToolOutcome};
+use crate::command_result::JobState;
 use crate::journal::append_explicit;
 use crate::turn_facts::{AdapterFact, TurnFacts};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
@@ -92,6 +93,8 @@ CREATE TABLE IF NOT EXISTS turn_step_calls(
     UNIQUE(run,turn,step,ordinal),
     FOREIGN KEY(run,turn,step) REFERENCES turn_steps(run,turn,step)
 );
+CREATE INDEX IF NOT EXISTS turn_step_calls_open ON turn_step_calls(state,run,effect_id)
+    WHERE state <> '{settled}';
 CREATE TABLE IF NOT EXISTS step_namespace(
     id INTEGER PRIMARY KEY CHECK(id = 1),
     journal TEXT NOT NULL CHECK(length(journal) = 32)
@@ -308,7 +311,7 @@ fn workspace_tool(call_id: &str, kind: &str, target: &str) -> Tool {
         tool_id: call_id.to_owned(), tool_kind: kind.to_owned(), target: target.to_owned(),
         actions: Vec::new(), parent_tool_id: None, outcome: None, exit_code: None,
         duration_ms: None, preview: Vec::new(), omitted_lines: 0, touched: Vec::new(), inferred: false,
-        replaced_by: None, path: None,
+        replaced_by: None, folder: None, path: None,
     }
 }
 
@@ -337,6 +340,8 @@ enum WorkspaceToolResult {
     Complete,
     Denied,
     Deferred,
+    /// The turn goes on, and the card stays (`auto_approve::later`).
+    WaitsForPerson,
     /// `{"status":"superseded","replaced_by":…}`: a newer proposal replaced it.
     Superseded {
         #[serde(default)]
@@ -390,16 +395,19 @@ fn sanitize_preview_path(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+fn call_arguments(tx: &Transaction, key: &StepKey<'_>, call_id: &str) -> Option<String> {
+    tx.query_row(
+        "SELECT arguments FROM turn_step_calls WHERE run=?1 AND turn=?2 AND step=?3 AND call_id=?4",
+        params![key.run, key.turn, key.step, call_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 fn call_path_preview(tx: &Transaction, key: &StepKey<'_>, call_id: &str) -> Option<String> {
-    let arguments: String = tx
-        .query_row(
-            "SELECT arguments FROM turn_step_calls WHERE run=?1 AND turn=?2 AND step=?3 AND call_id=?4",
-            params![key.run, key.turn, key.step, call_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten()?;
+    let arguments = call_arguments(tx, key, call_id)?;
     let parsed: CallPathArg = serde_json::from_str(&arguments).ok()?;
     sanitize_preview_path(parsed.path.as_deref()?)
 }
@@ -450,6 +458,8 @@ fn classify_workspace_refusal(
             (ToolOutcome::Declined, "Path outside workspace or invalid".to_owned())
         }
         Some("hidden_target_refused") => (ToolOutcome::Declined, "Hidden file or folder".to_owned()),
+        Some("off_limits") => (ToolOutcome::Declined, "Off limits".to_owned()),
+        Some("network_closed") => (ToolOutcome::Declined, "No network here".to_owned()),
         Some("target_access_denied") => (ToolOutcome::Declined, "File access denied".to_owned()),
         Some("target_symlink_denied") => {
             (ToolOutcome::Declined, "Symlink target denied".to_owned())
@@ -542,6 +552,44 @@ fn already_inferred_finished_on_aborted_turn(
     Ok(turn_finished)
 }
 
+/// The parts of a finished command's output that say how the command itself ended.
+#[derive(Deserialize)]
+struct CommandReceipt {
+    output: CommandOutput,
+}
+
+#[derive(Deserialize)]
+struct CommandOutput {
+    result: CommandEnding,
+}
+
+#[derive(Deserialize)]
+struct CommandEnding {
+    state: JobState,
+    exit_status: Option<i32>,
+    duration_ms: Option<u64>,
+}
+
+/// A call that ran its command is `completed` even when the command failed, so the row carries
+/// the command's own exit status and time, and the client draws a status other than 0 as a
+/// failure. An ending that a status does not tell is named. A command that still runs has none.
+fn command_ending(tool: &mut Tool, output_json: &str) {
+    let Ok(CommandReceipt { output: CommandOutput { result } }) = serde_json::from_str(output_json) else {
+        return;
+    };
+    tool.exit_code = result.exit_status;
+    tool.duration_ms = result.duration_ms;
+    let (outcome, preview) = match (result.state, result.exit_status) {
+        (JobState::Timeout, _) => (ToolOutcome::Failed, "Command timed out"),
+        (JobState::Cancelled, _) => (ToolOutcome::Cancelled, "Command stopped"),
+        (JobState::Failed, None) => (ToolOutcome::Failed, "Command failed"),
+        (JobState::InDoubt, _) => (ToolOutcome::Failed, "Command outcome unknown"),
+        (JobState::Running | JobState::Done | JobState::Failed, _) => return,
+    };
+    tool.outcome = Some(outcome);
+    tool.preview = vec![preview.to_owned()];
+}
+
 fn finish_workspace_tool(
     tx: &Transaction, key: &StepKey<'_>, call_id: &str, output_json: &str,
 ) -> Result<()> {
@@ -585,6 +633,7 @@ fn finish_workspace_tool(
         WorkspaceToolResult::Complete => (ToolOutcome::Completed, "Workspace call completed".to_owned()),
         WorkspaceToolResult::Denied => (ToolOutcome::Declined, "Owner declined workspace change".to_owned()),
         WorkspaceToolResult::Deferred => (ToolOutcome::Completed, "Owner answered Later".to_owned()),
+        WorkspaceToolResult::WaitsForPerson => (ToolOutcome::Completed, "Not run · Waits for you".to_owned()),
         WorkspaceToolResult::Superseded { replaced_by } => {
             tool.replaced_by = replaced_by;
             tool.path = call_path_preview(tx, key, call_id);
@@ -592,6 +641,9 @@ fn finish_workspace_tool(
         }
         WorkspaceToolResult::Refused { code, refusal } => {
             let (outcome, reason) = classify_workspace_refusal(code.as_deref(), refusal.as_ref());
+            if start.role == crate::side_digest::CORE_ROLE && matches!(code.as_deref(), Some("invalid_target" | "tool_arguments_invalid")) {
+                tool.folder = call_arguments(tx, key, call_id).and_then(|raw| crate::extra_folder::needed(&raw));
+            }
             let preview = match call_path_preview(tx, key, call_id) {
                 Some(path) => format!("{reason} · {path}"),
                 None => reason,
@@ -602,6 +654,9 @@ fn finish_workspace_tool(
     };
     tool.outcome = Some(outcome);
     tool.preview.push(preview);
+    if start.target == crate::command_run::TOOL {
+        command_ending(&mut tool, output_json);
+    }
     TurnFacts {
         tx, run: key.run, turn: key.turn, reservation, provider: &provider, role: &start.role,
     }.adapter_update(AdapterFact::ToolFinished(tool))
@@ -895,7 +950,11 @@ pub(crate) fn next_action(tx: &Transaction, run: &str, turn: &str) -> Result<Nex
         });
     }
     let calls = calls(tx, &key)?;
-    let host = crate::mcp_bridge::awaiting_host(tx, &key)?; // lane:mcpbridge
+    let mut host = crate::mcp_bridge::awaiting_host(tx, &key)?; // lane:mcpbridge
+    host.extend(crate::security_change::waiting(tx, &key)?);
+    host.extend(crate::package_install::waiting(tx, &key)?);
+    host.extend(crate::outside_write::waiting(tx, &key)?);
+    host.extend(crate::agent_box::tools::waiting(tx, &key)?);
     let pending: Vec<StepCall> = calls
         .iter()
         .filter(|row| row.state == CallState::Pending.as_str() && !host.contains(&row.call.call_id))
@@ -1062,7 +1121,7 @@ fn calls(tx: &Transaction, key: &StepKey<'_>) -> Result<Vec<CallRow>> {
     Ok(rows)
 }
 
-fn last_step(tx: &Transaction, run: &str, turn: &str) -> Result<Option<(u32, String)>> {
+pub(crate) fn last_step(tx: &Transaction, run: &str, turn: &str) -> Result<Option<(u32, String)>> {
     Ok(tx
         .query_row(
             "SELECT step,state FROM turn_steps WHERE run=? AND turn=? ORDER BY step DESC LIMIT 1",
@@ -1471,6 +1530,8 @@ mod tests {
         Ok(())
     }
 
+    #[path = "command_rows.rs"]
+    mod command_rows;
     #[path = "plugin_rows.rs"]
     mod plugin_rows;
 

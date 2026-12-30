@@ -16,7 +16,6 @@ from itertools import islice
 
 from .limits import LIMITS
 from .rex_environment import Reach, rex_environment
-from .rex_lua import RexLuaRefused, _scope
 
 __all__ = [
     "RexPanelCount", "RexPanelStatus", "RexProbeFault", "live_panels", "probe_fault",
@@ -62,6 +61,8 @@ def _directory(client):
 
 def remember_panel(client, session: str, block: str) -> None:
     """Retain the exact pane identity of a successful companion split."""
+    from .rex_lua import _scope
+
     session, block = _scope(session, block)
     directory = _directory(client) / session
     directory.mkdir(parents=True, exist_ok=True)
@@ -79,6 +80,8 @@ def _owned(client) -> dict[str, set[str]]:
     panels = defaultdict(set)
 
     def retain(session: str, block: str) -> None:
+        from .rex_lua import _scope
+
         session, block = _scope(session, block)
         panels[session].add(block)
 
@@ -131,6 +134,8 @@ def live_panels(client, environ: Mapping[str, str] | None = None) -> list[dict[s
             # Rex uses 3 when this explicit session no longer exists.
             continue
         result.check_returncode()
+        from .rex_lua import _scope
+
         observed = {_scope(session, block)[1] for block in result.stdout.splitlines()}
         live.extend(
             {"session_id": session, "block_id": block}
@@ -153,7 +158,7 @@ class RexPanelCount:
                 self.value = len(self.pending.result())
                 self.fault = None
             except (
-                OSError, ValueError, KeyError, TypeError, RexLuaRefused, sqlite3.Error,
+                OSError, ValueError, KeyError, TypeError, sqlite3.Error,
                 subprocess.SubprocessError,
             ) as error:
                 fault = probe_fault(error)

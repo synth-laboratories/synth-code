@@ -11,7 +11,8 @@ __all__ = ("CONFINED_PROGRAM", "HOMEBREW_LIBRARIES", "OWN_SIGNALS", "OWN_TERMINA
 # and the toolchains need (never the keychain's SecurityServer).
 CONFINED_PROGRAM: Final = """(version 1)
 (deny default)
-(allow process-fork process-exec process-info*)
+(allow process-fork process-exec)
+(allow process-info* (target same-sandbox))
 (allow sysctl-read)
 (allow ipc-posix-shm-read* ipc-posix-shm-write-data ipc-posix-sem)
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
@@ -19,6 +20,7 @@ CONFINED_PROGRAM: Final = """(version 1)
   (global-name "com.apple.logd") (global-name "com.apple.diagnosticd"))
 (allow file-read*)
 (allow file-ioctl)
+(deny file-read* file-write* (subpath "/System/Volumes/Data"))
 """
 
 # For a profile that names what a Python may read. The modules of a Homebrew Python (`ssl`, `sqlite3`, `lzma`) load

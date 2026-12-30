@@ -6,7 +6,8 @@ version does not know is dropped: an unknown ability enables nothing.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import re
+from collections.abc import Container, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -16,7 +17,7 @@ from .limits import LIMITS
 from .model_catalog_schema import AvailabilityReason, FundingSource, Modality, ReasoningEffort
 from .model_catalog_types import PriceUnits
 
-__all__ = ["InvalidList", "Listed", "ListedEfforts", "chatgpt_rows", "eligibility_rows", "synth_rows"]
+__all__ = ["InvalidList", "Listed", "ListedEfforts", "chatgpt_rows", "eligibility_rows", "openai_rows", "synth_rows"]
 
 _Known = TypeVar("_Known", bound=StrEnum)
 # Shoal's own words for who pays, beside the contract's.
@@ -25,6 +26,13 @@ _SYNTH_FUNDING = {"free": FundingSource.SYNTH_FREE, "allowance": FundingSource.S
 # The rows the ChatGPT list marks for display; it also names models no picker should offer.
 _CHATGPT_LISTED = "list"
 _PRICE_UNIT = "per_1m_tokens"
+_WORD = re.compile(r"[^a-z]+")
+_OTHER_KINDS = frozenset({
+    "apply", "asr", "audio", "embed", "embedding", "embeddings", "grep", "guard", "image", "moderation", "ocr",
+    "rerank", "reranker", "reranking", "speech", "transcribe", "transcription", "tts", "video", "whisper",
+})
+# Morph's Fast Apply models. They merge an edit into a file and take no tools, and their names do not say so.
+_FILE_EDITORS = frozenset({"auto", "morph-v3-fast", "morph-v3-large"})
 
 
 class InvalidList(ValueError):
@@ -208,3 +216,64 @@ def chatgpt_rows(payload: object) -> tuple[Listed, ...]:
         for row in _rows(payload, "models")
         if row.get("visibility") == _CHATGPT_LISTED
     )
+
+
+def _first(row: Mapping[str, object], names: tuple[str, ...]) -> object:
+    return next((row[name] for name in names if row.get(name) is not None), None)
+
+
+def _reported(kind: type[_Known], raw: object) -> tuple[_Known, ...] | None:
+    """The values of KIND in a field the shape does not promise. One that says nothing we know was not reported."""
+    known = _all_known(kind, raw) if isinstance(raw, list) else None
+    return known if known or raw == [] else None
+
+
+def _modalities(row: Mapping[str, object], side: str) -> tuple[Modality, ...] | None:
+    shape = row.get("architecture")
+    nested = shape.get(side) if isinstance(shape, Mapping) else None
+    return _reported(Modality, row.get(side) or nested) or None
+
+
+def _converses(model: Listed, row: Mapping[str, object]) -> bool:
+    """Whether a model this version does not know can run an agent, by its name and what its row says.
+
+    Nothing marks the other kinds in this shape, so the words of their names do.
+    """
+    outputs = _modalities(row, "output_modalities")
+    accepted = row.get("supported_parameters")
+    said = {word for text in (model.id, row.get("type"), row.get("task")) if isinstance(text, str)
+            for word in _WORD.split(text.lower())}
+    return (
+        not said & _OTHER_KINDS
+        and model.id not in _FILE_EDITORS
+        and (outputs is None or Modality.TEXT in outputs)
+        and (model.inputs is None or Modality.TEXT in model.inputs)
+        and (not isinstance(accepted, list) or "tools" in accepted)
+        and (model.context_tokens is None or model.context_tokens >= 2 * LIMITS.step_output_tokens)
+    )
+
+
+def openai_rows(payload: object, known: Container[str]) -> tuple[Listed, ...]:
+    """An OpenAI-style `/models` list: the KNOWN models and every other one that can run an agent.
+
+    The shape promises only `id`. What else a row says is read under its usual names, and what it
+    does not say stays unreported.
+    """
+    rows = _rows(payload, "data")
+    if not rows:
+        raise InvalidList("no models")
+    taken: dict[str, Listed] = {}
+    for row in rows:
+        levels = _reported(ReasoningEffort, _first(row, ("supported_efforts", "supported_reasoning_efforts")))
+        model = Listed(
+            id=_identity(row, "id"),
+            availability=AvailabilityReason.AVAILABLE,
+            funding=FundingSource.BYOK,
+            display_name=_text(_first(row, ("display_name", "name"))),
+            efforts=_efforts(levels, _first(row, ("default_effort", "default_reasoning_effort"))),
+            inputs=_modalities(row, "input_modalities"),
+            context_tokens=_count(_first(row, ("context_length", "context_window", "max_model_len"))),
+        )
+        if model.id in known or _converses(model, row):
+            taken.setdefault(model.id, model)
+    return tuple(taken.values())

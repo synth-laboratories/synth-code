@@ -11,7 +11,7 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -33,6 +33,7 @@ __all__ = (
     "RuntimeState",
     "Tool",
     "authorize_dispatch",
+    "changed_inputs",
     "discover_runtime",
     "passive_runtime",
     "pin_input",
@@ -323,6 +324,20 @@ class ReviewedInputs:
 def pin_input(root: Path, relative_path: str) -> InputPin:
     contents = _read_input(root, relative_path)
     return InputPin(relative_path, hashlib.sha256(contents).hexdigest())
+
+
+def changed_inputs(root: Path, pins: Sequence[Mapping[str, str]]) -> tuple[str, ...]:
+    """The recorded inputs that are gone or no longer what they were."""
+    changed = []
+    for pin in pins:
+        path = pin["relative_path"]
+        try:
+            same = pin_input(root, path).sha256 == pin["sha256"]
+        except ValueError:
+            same = False
+        if not same:
+            changed.append(path)
+    return tuple(changed)
 
 
 def authorize_dispatch(

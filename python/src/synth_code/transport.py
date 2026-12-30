@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import errno
 import json
 import os
 import socket
@@ -10,13 +11,14 @@ import subprocess
 import sys
 from collections import deque
 from concurrent.futures import Future
+from pathlib import Path
 from select import select
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
 from .limits import LIMITS
 from .rex_protocol import scrub_osc7577_env
-from .runtime_refusal import runtime_unreachable
+from .runtime_refusal import RuntimeDisconnected, RuntimeUnreachable, RuntimeUnreachableCode, runtime_unreachable
 
 REQUEST_BYTES = LIMITS.transport_request_bytes_max
 RESPONSE_BYTES = LIMITS.transport_response_bytes_max
@@ -42,6 +44,11 @@ with socket.socket(fileno=int(sys.argv[1])) as control, socket.socket(socket.AF_
 """
 
 
+class _RuntimePathNotDirectory(RuntimeUnreachable, NotADirectoryError):
+    code = RuntimeUnreachableCode.ACCESS_DENIED
+    hint = "The runtime state path is not a directory; check `--state`, `SYNTH_CODE_HOME`, and `XDG_STATE_HOME`"
+
+
 def connect(address):
     """Connect to the runtime socket, or raise its typed ``RuntimeUnreachable`` refusal."""
     try:
@@ -49,8 +56,38 @@ def connect(address):
     except OSError as error:
         refusal = runtime_unreachable(address, error)
         if refusal is error:
+            if error.errno == errno.ENOTDIR:
+                raise _RuntimePathNotDirectory(os.fspath(address), error) from error
             raise
         raise refusal from error
+
+
+# Relative bind in an isolated child preserves both the listener and the parent cwd.
+_BIND = """
+import socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as listener:
+    try:
+        listener.bind(sys.argv[2])
+    except OSError as error:
+        sys.exit(error.errno or 5)
+"""
+
+
+def bind_socket(listener: socket.socket, address: Path) -> None:
+    if len(os.fsencode(address)) < 103:
+        listener.bind(str(address))
+        return
+    fd = listener.fileno()
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", _BIND, str(fd), address.name],
+            cwd=address.parent, env=scrub_osc7577_env(), pass_fds=(fd,),
+            timeout=LIMITS.transport_child_exit_seconds, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("local socket bind timed out") from exc
+    if result.returncode:
+        raise OSError(result.returncode, "local socket bind failed", address)
 
 
 def connect_socket(address, *, timeout=3.0):
@@ -67,11 +104,17 @@ def connect_socket(address, *, timeout=3.0):
             channel.close()
             raise
 
+    addr_path = Path(os.fsdecode(path))
+    if not addr_path.parent.is_dir():
+        if addr_path.parent.exists():
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+
     parent, child = socket.socketpair()
     with parent, child:
         process = subprocess.Popen(
-            [sys.executable, "-I", "-c", _CONNECT, str(child.fileno()), address.name, str(timeout)],
-            cwd=address.parent,
+            [sys.executable, "-I", "-c", _CONNECT, str(child.fileno()), addr_path.name, str(timeout)],
+            cwd=addr_path.parent,
             env=scrub_osc7577_env(),
             pass_fds=(child.fileno(),),
         )
@@ -141,7 +184,7 @@ class Connection:
         with self._condition:
             if self._error is not None:
                 return
-            self._error = error or ConnectionError("Local engine connection closed")
+            self._error = error or RuntimeDisconnected("Local engine connection closed")
             try:
                 self._socket.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -226,6 +269,8 @@ class Connection:
                         else:
                             raise ValueError("Invalid local engine frame type")
             self.close()
+        except ConnectionResetError:
+            self.close(RuntimeDisconnected("Local engine connection reset"))
         except (OSError, TypeError, ValueError, RecursionError) as error:
             self.close(ConnectionError(str(error)))
 
@@ -237,7 +282,7 @@ def _send(channel, data):
         try:
             _, ready, _ = select([], [channel], [], max(0, deadline - monotonic()))
         except ValueError as error:
-            raise ConnectionError("Local engine socket closed during write") from error
+            raise RuntimeDisconnected("Local engine socket closed during write") from error
         if not ready or monotonic() >= deadline:
             raise TimeoutError("Local engine socket write timed out")
         try:
@@ -245,5 +290,5 @@ def _send(channel, data):
         except BlockingIOError:
             continue
         if sent == 0:
-            raise ConnectionError("Local engine socket closed during write")
+            raise RuntimeDisconnected("Local engine socket closed during write")
         remaining = remaining[sent:]

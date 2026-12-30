@@ -5,7 +5,13 @@ import AppKit
 extension NotebookWorkspace {
   @objc func modeControlChanged() {
     guard NotebookMode.allCases.indices.contains(modes.selectedSegment) else { return }
-    setMode(NotebookMode.allCases[modes.selectedSegment])
+    choose(NotebookMode.allCases[modes.selectedSegment])
+  }
+
+  /// The person asks for a view. Agents is the way back to the thread, also from the Manager.
+  func choose(_ view: NotebookMode) {
+    setMode(view)
+    if view == .agents { onAgentsChosen?() }
   }
 
   @objc func openProject() { onChooseProject?() }
@@ -15,6 +21,16 @@ extension NotebookWorkspace {
     if (host ?? self).onAddToChat != nil { addToChat(); return }
     takeInHand()
     afterSave { [weak self] in self?.onResearchAction?("ask", self?.ownSelection) }
+  }
+
+  func restoreSelection() {
+    let count = (editor.string as NSString).length
+    let location = min(count, max(0, state.selectionLocation))
+    editor.setSelectedRange(
+      NSRange(
+        location: location,
+        length: min(count - location, max(0, state.selectionLength))))
+    editorScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, state.editorOffset)))
   }
 
   @objc func selectPage() {
@@ -80,13 +96,7 @@ extension NotebookWorkspace {
       return
     }
     guard !isMultiSelect, let block = state.blockID, matches == nil else { return }
-    zoomID = zoomID == block ? nil : block
-    updating = true
-    table.reloadData()
-    if let index = visibleBlocks.firstIndex(where: { $0.id == block }) {
-      table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-    }
-    updating = false
+    zoom(to: zoomID == block ? nil : block)
   }
 
   func promptSearch() {
@@ -156,8 +166,10 @@ extension NotebookWorkspace {
 
   /// A step in the typing of the open block, before a step in the saved outline.
   func undoTyping(_ possible: KeyPath<UndoManager, Bool>, _ step: (UndoManager) -> () -> Void) -> Bool {
-    guard window?.firstResponder === editor, !editor.hasMarkedText(), editor.typing[keyPath: possible]
-    else { return false }
+    guard window?.firstResponder === editor, !editor.hasMarkedText() else { return false }
+    // A step that waits is not passed over for one of the page.
+    if editor.typing.waits { return true }
+    guard editor.typing[keyPath: possible] else { return false }
     step(editor.typing)()
     return true
   }
@@ -209,7 +221,10 @@ extension NotebookWorkspace {
     backButton.isEnabled = available && (matches != nil || navigationPosition > 0)
     backButton.setAccessibilityLabel(matches == nil ? "Previous notebook page" : "Close results")
     forwardButton.isEnabled = available && navigationPosition + 1 < navigation.count
-    editor.isEditable = available && matches == nil && !isMultiSelect
+    // A word that was begun before is finished in its place.
+    editor.isEditable = response != nil && matches == nil && !isMultiSelect
+      && (!busy && !saving.strays || editor.hasMarkedText())
+    status.lineBreakMode = saving.strays ? .byTruncatingMiddle : .byTruncatingTail
     saveButton.title = draftConflict != nil ? "Compare" : saving.failure != nil ? "Retry" : "Save"
     saveButton.setAccessibilityLabel(draftConflict == nil ? "Save block" : "Compare draft")
     saveButton.isEnabled = available && state.dirty

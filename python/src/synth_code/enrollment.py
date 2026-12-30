@@ -14,6 +14,7 @@ from collections.abc import Iterator, Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from pathlib import Path
 from typing import NoReturn
 
 from . import account
@@ -25,6 +26,7 @@ from .account_http import (
     api,
     extract_request_id,
     parse_eligibility_payload,
+    sign_in_error,
 )
 from .edition import beta_env
 from .limits import LIMITS
@@ -37,6 +39,8 @@ MARKER = "synth-code-shoal-v1/"
 _FREE_SESSION_ROUTE = "/v1/synth-code/inference/free-session"
 _FREE_ELIGIBILITY_ROUTE = "/v1/synth-code/inference/free-session/eligibility"
 _FREE_REQUEST_FILENAME = "synth-code-free-session-pending.json"
+_PAID_REQUEST_FILENAME = "synth-code-paid-session-pending.json"
+_PERSON = ("origin", "org_id", "user_id")
 
 
 class FundingAuthority(StrEnum):
@@ -66,14 +70,24 @@ def changing_credentials(*, create: bool = True) -> Iterator[None]:
         raise AdapterError(error.code.value, uncertain=False) from error
 
 
-def scoped_identity():
-    sdk = account.authority()
-    if sdk.status().source != "oauth" or beta_env("SYNTH_CODE_CUSTOMER_KEY"):
+def scoped_identity(*, sdk=None):
+    explicit_sdk = sdk is not None
+    sdk = sdk if explicit_sdk else account.authority()
+    status = sdk.status()
+    if status.source != "oauth" or beta_env("SYNTH_CODE_CUSTOMER_KEY"):
         refuse("interactive_account_grant_required")
-    base = sdk.status().base_url
+    base = status.base_url
     if base != account.PRODUCTION or sdk.oauth_base(base) != sdk.DEFAULT_OAUTH_BASE_URL:
         refuse("inference_origin_unpaired")
-    credential_origin, bearer = account.customer()
+    if explicit_sdk:
+        try:
+            credential_origin, bearer = sdk.credentials()
+        except AuthorityRefused as error:
+            raise sign_in_error(error) from error
+        if not bearer:
+            refuse("customer_grant_required")
+    else:
+        credential_origin, bearer = account.customer()
     # The stored credential must belong to the origin the SDK reported, or the
     # inference lease would bind one account's grant to another's origin.
     if credential_origin != base:
@@ -93,6 +107,15 @@ def verify_scoped_identity(
         or not {"swarms:run", "synth:action"}.intersection(facts.get("scopes", []))
     ):
         refuse("inference_consent_required")
+    return _binding(base, facts)
+
+
+def signed_in(base: str, bearer: str) -> dict[str, str]:
+    """Whose sign-in BEARER is, whatever it allows."""
+    return _binding(base, api(base + "/v1/hillclimb/auth/whoami", bearer)[0])
+
+
+def _binding(base: str, facts: Mapping[str, object]) -> dict[str, str]:
     org = facts.get("org_id")
     if not all(
         isinstance(facts.get(k), str) and facts[k]
@@ -103,6 +126,15 @@ def verify_scoped_identity(
         refuse("account_org_mismatch")
     binding = {k: facts[k] for k in ("org_id", "user_id", "credential_id")}
     return {"origin": base, **binding}
+
+
+def person(binding: Mapping[str, object]) -> dict[str, object]:
+    """Who a binding is for: one person in one organization. A new sign-in changes only its credential."""
+    return {name: binding.get(name) for name in _PERSON}
+
+
+def same_person(one: Mapping[str, object] | None, other: Mapping[str, object]) -> bool:
+    return bool(one and one.get("org_id")) and person(one) == person(other)
 
 
 def seconds(value):
@@ -231,8 +263,9 @@ def recover_free_inference_record(*, now: float | None = None):
     return refreshed, refreshed_consent
 
 
-def own_record():
-    return stored_lease(account.authority().read_tokens().get(SHOAL))
+def own_record(*, sdk=None):
+    authority = sdk if sdk is not None else account.authority()
+    return stored_lease(authority.read_tokens().get(SHOAL))
 
 
 def stored_lease(record):
@@ -245,15 +278,15 @@ def stored_lease(record):
     return record, json.loads(marker[len(MARKER) :])
 
 
-def has_valid_eligible_free_lease(*, now: float | None = None) -> bool:
+def has_valid_eligible_free_lease(*, now: float | None = None, sdk=None) -> bool:
     """Return True when a valid, unexpired, free-only Synth lease already exists locally."""
     current_now = time.time() if now is None else now
     try:
-        sdk = account.authority()
-        auth = sdk.status()
+        authority = sdk if sdk is not None else account.authority()
+        auth = authority.status()
         if not auth.authenticated or auth.source != "oauth" or beta_env("SYNTH_CODE_CUSTOMER_KEY"):
             return False
-        record, meta = own_record()
+        record, meta = own_record() if sdk is None else own_record(sdk=authority)
     except Exception:  # noqa: BLE001 - no readable sign-in, no lease; the sign-in that follows names the cause
         return False
     if record is None:
@@ -265,7 +298,7 @@ def has_valid_eligible_free_lease(*, now: float | None = None) -> bool:
         return False
     binding = meta.get("binding")
     if isinstance(binding, Mapping):
-        pending = sdk.token_path().with_name(_FREE_REQUEST_FILENAME)
+        pending = authority.token_path().with_name(_FREE_REQUEST_FILENAME)
         recipient = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
         try:
             pending_id = _read_pending_request(pending, recipient)
@@ -303,18 +336,19 @@ def revoke_parent_key(base, bearer, raw_key_id):
         return "expires_independently"
 
 
-def forget(*, base=None, bearer=None):
+def forget(*, base=None, bearer=None, sdk=None):
     from .side_enrollment import forget_side_lease
 
-    sdk = account.authority()
-    sdk.token_path().with_name(_FREE_REQUEST_FILENAME).unlink(missing_ok=True)
-    records = sdk.read_tokens()
+    authority = sdk if sdk is not None else account.authority()
+    for name in (_FREE_REQUEST_FILENAME, _PAID_REQUEST_FILENAME):
+        authority.token_path().with_name(name).unlink(missing_ok=True)
+    records = authority.read_tokens()
     record = records.get(SHOAL)
     if record and (record.client_id or "").startswith(MARKER):
         meta = json.loads(record.client_id[len(MARKER) :])
         del records[SHOAL]
-        sdk.save_tokens(records)
-        forget_side_lease(sdk.token_path())
+        authority.save_tokens(records)
+        forget_side_lease(authority.token_path())
         revocation = (
             "awaiting_oauth_revocation"
             if is_server_free(meta)
@@ -325,47 +359,89 @@ def forget(*, base=None, bearer=None):
             "remote_expires_at": record.expires_at,
             "remote_revocation": revocation,
         }
-    forget_side_lease(sdk.token_path())
+    forget_side_lease(authority.token_path())
     return {"local": "absent"}
 
 
-def enroll(cap: int | None, paid: bool, *, renew: bool = False):
+def enroll(cap: int | None, paid: bool, *, renew: bool = False, sdk=None):
     if cap is None and not paid:
-        return _enroll_server_free(renew=renew)
+        return _enroll_server_free(renew=renew) if sdk is None else _enroll_server_free(renew=renew, sdk=sdk)
     if type(cap) is not int or not 1 <= cap <= 1000000:
         refuse("invalid_inference_ceiling")
-    base, bearer, binding = scoped_identity()
-    record, old = own_record()
+    base, bearer, binding = scoped_identity() if sdk is None else scoped_identity(sdk=sdk)
+    record, old = own_record() if sdk is None else own_record(sdk=sdk)
+    if renew and not same_person(old.get("binding"), binding):
+        # The paid session was allowed by another account, and only for itself.
+        refuse("inference_principal_changed")
     if (
         not renew
         and record is not None
         and record.expires_at > time.time()
-        and old.get("binding") == binding
+        and same_person(old.get("binding"), binding)
     ):
         if is_server_free(old) or old["ceiling_micros"] != cap or old["paid_opt_in"] != paid:
             refuse("inference_consent_conflict")
         try:
-            return active()[1]
+            return (active() if sdk is None else active(sdk=sdk))[1]
         except AdapterError as error:
             if not (
                 error.kind.base in EXPIRED_SESSION_CODES
                 or (error.kind.base == SERVICE_HTTP and error.kind.status in (401, 403))
             ):
                 raise
-    check_funding(base, bearer, binding, cap, paid, reserved=False)
+    authority = sdk if sdk is not None else account.authority()
+    pending = authority.token_path().with_name(_PAID_REQUEST_FILENAME)
+    recipient = hashlib.sha256(json.dumps([binding, cap, paid], sort_keys=True).encode()).hexdigest()
+    request_id = _read_pending_request(pending, recipient) if _is_recent(pending) else None
+    asked_before = request_id is not None
+    # A session whose answer was lost may hold its ceiling already.
+    check_funding(base, bearer, binding, cap, paid, reserved=asked_before)
     if old.get("parent_key_id"):
         revoke_parent_key(base, bearer, old["parent_key_id"])
-    # Each fresh lease issuance uses a unique single-use request_id so re-enrollment
-    # after a 1-hour Shoal expiry or logout succeeds within a 30-day OAuth grant.
-    request_id = uuid.uuid4()
+    try:
+        if request_id is None:
+            request_id = _new_request(pending, recipient)
+        try:
+            meta, token, expiry = _issue_paid(base, bearer, binding, cap, paid, request_id)
+        except AdapterError as error:
+            if not asked_before or not _is_answer(error):
+                raise
+            # Synth does not give the answer to that request again.
+            meta, token, expiry = _issue_paid(base, bearer, binding, cap, paid, _new_request(pending, recipient))
+    except AdapterError as error:
+        if _is_answer(error):
+            pending.unlink(missing_ok=True)
+        raise
+    pending.unlink(missing_ok=True)
+    records = authority.read_tokens()
+    if records.get(SHOAL) != record:
+        refuse("shoal_credential_changed")
+    records[SHOAL] = {
+        "client_id": MARKER + json.dumps(meta, sort_keys=True),
+        "access_token": token,
+        "expires_at": expiry,
+    }
+    authority.save_tokens(records)
+    return (active() if sdk is None else active(sdk=sdk))[1]
+
+
+def _issue_paid(
+    base: str, bearer: str, binding: Mapping[str, str], cap: int, paid: bool, request_id: str
+) -> tuple[dict[str, object], str, float]:
+    """A session of ceiling CAP: what is saved with it, its token and its end.
+
+    REQUEST_ID stands for one session. It is sent again until there is a clear answer, so that an
+    outage does not leave sessions behind, each of which holds its ceiling until it ends.
+    """
+    whole = str(uuid.UUID(request_id))
     try:
         parent, _ = api(
             base + "/v1/hillclimb/auth/checkout-key",
             bearer,
-            key=str(request_id),
+            key=whole,
             payload={
                 "label": "Synth Code Inkling",
-                "request_id": str(request_id),
+                "request_id": whole,
                 "ttl_days": 1,
             },
             typed_core_errors=True,
@@ -391,7 +467,7 @@ def enroll(cap: int | None, paid: bool, *, renew: bool = False):
     lease, _ = api(
         SHOAL + "/v1/sessions",
         parent.pop("api_key"),
-        payload={"request_id": request_id.hex, "ceiling_micros": cap},
+        payload={"request_id": request_id, "ceiling_micros": cap},
         typed_core_errors=True,
     )
     expiry = seconds(lease["expires_at"])
@@ -411,17 +487,30 @@ def enroll(cap: int | None, paid: bool, *, renew: bool = False):
         "paid_opt_in": paid,
         "parent_key_id": parent["key_id"],
     }
-    sdk = account.authority()
-    records = sdk.read_tokens()
-    if records.get(SHOAL) != record:
-        refuse("shoal_credential_changed")
-    records[SHOAL] = {
-        "client_id": MARKER + json.dumps(meta, sort_keys=True),
-        "access_token": lease["session_token"],
-        "expires_at": expiry,
-    }
-    sdk.save_tokens(records)
-    return active()[1]
+    return meta, lease["session_token"], expiry
+
+
+def _is_answer(error: AdapterError) -> bool:
+    """Whether Synth answered, so that the request of ERROR is over. A lost answer may still have opened a session."""
+    from .account_check import AccountCheck
+
+    return not error.uncertain and not AccountCheck.of(error.kind).passes
+
+
+def _is_recent(pending: Path) -> bool:
+    """Whether the session that PENDING asks for could still be open."""
+    try:
+        return time.time() - pending.stat().st_mtime < LIMITS.side_session_lifetime_seconds_max
+    except FileNotFoundError:
+        return False
+
+
+def _new_request(pending: Path, recipient: str) -> str:
+    request_id = uuid.uuid4().hex
+    atomic_write_json(
+        pending.parent, pending.name, {"recipient": recipient, "request_id": request_id}, prefix="session_pending",
+    )
+    return request_id
 
 
 def _read_pending_request(path, recipient: str) -> str | None:
@@ -509,21 +598,21 @@ def renew_free_lease() -> dict:
     return _enroll_server_free(renew=True, verify_serving=False)
 
 
-def _enroll_server_free(*, renew: bool, verify_serving: bool = True):
-    base, bearer, binding = scoped_identity()
-    record, old = own_record()
+def _enroll_server_free(*, renew: bool, verify_serving: bool = True, sdk=None):
+    base, bearer, binding = scoped_identity() if sdk is None else scoped_identity(sdk=sdk)
+    record, old = own_record() if sdk is None else own_record(sdk=sdk)
     if not verify_serving and (
         record is None or not is_server_free(old) or old.get("paid_opt_in") is not False
     ):
         refuse("inference_consent_conflict")
-    sdk = account.authority()
-    pending = sdk.token_path().with_name(_FREE_REQUEST_FILENAME)
+    authority = sdk if sdk is not None else account.authority()
+    pending = authority.token_path().with_name(_FREE_REQUEST_FILENAME)
     recipient = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
     request_id = _read_pending_request(pending, recipient)
     if (
         not renew and (request_id is None or request_id == old.get("free_session_request_id"))
         and record is not None and record.expires_at > time.time()
-        and old.get("binding") == binding and is_server_free(old)
+        and same_person(old.get("binding"), binding) and is_server_free(old)
     ):
         try:
             return verified_active(record, old, base, bearer, binding)[1]
@@ -531,11 +620,7 @@ def _enroll_server_free(*, renew: bool, verify_serving: bool = True):
             if error.kind.base not in EXPIRED_SESSION_CODES:
                 raise
     if request_id is None or request_id == old.get("free_session_request_id"):
-        request_id = uuid.uuid4().hex
-        atomic_write_json(
-            pending.parent, pending.name, {"recipient": recipient, "request_id": request_id},
-            prefix="free_session_pending",
-        )
+        request_id = _new_request(pending, recipient)
     try:
         lease = request_free_session(base, bearer, request_id, issue=api)
     except AdapterError as error:
@@ -556,7 +641,7 @@ def _enroll_server_free(*, renew: bool, verify_serving: bool = True):
         "funding_authority": FundingAuthority.SYNTH_FREE,
         "free_session_request_id": request_id,
     }
-    records = sdk.read_tokens()
+    records = authority.read_tokens()
     if records.get(SHOAL) != record:
         refuse("shoal_credential_changed")
     records[SHOAL] = {
@@ -564,12 +649,12 @@ def _enroll_server_free(*, renew: bool, verify_serving: bool = True):
         "access_token": lease["session_token"],
         "expires_at": expiry,
     }
-    sdk.save_tokens(records)
+    authority.save_tokens(records)
     pending.unlink(missing_ok=True)
-    if old.get("parent_key_id") and old.get("binding") == binding:
+    if old.get("parent_key_id") and same_person(old.get("binding"), binding):
         revoke_parent_key(base, bearer, old["parent_key_id"])
     # A later read verifies budget and serving. Its failure cannot undo issuance.
-    return active()[1] if verify_serving else meta
+    return (active() if sdk is None else active(sdk=sdk))[1] if verify_serving else meta
 
 
 def session_budget(record, meta):
@@ -586,13 +671,13 @@ def session_budget(record, meta):
     return budget
 
 
-def active(*, include_model_catalog: bool = False):
-    record, meta = own_record()
+def active(*, include_model_catalog: bool = False, sdk=None):
+    record, meta = own_record() if sdk is None else own_record(sdk=sdk)
     if record is None:
         refuse("shoal_inference_grant_required")
     if record.expires_at <= time.time():
         refuse("shoal_session_expired")
-    base, bearer, binding = scoped_identity()
+    base, bearer, binding = scoped_identity() if sdk is None else scoped_identity(sdk=sdk)
     return verified_active(
         record, meta, base, bearer, binding, include_model_catalog=include_model_catalog,
     )
@@ -630,7 +715,7 @@ def verified_active(
 ):
     if record.expires_at <= time.time():
         refuse("shoal_session_expired")
-    if meta.get("binding") != binding:
+    if not same_person(meta.get("binding"), binding):
         refuse("inference_principal_changed")
     cap = meta["ceiling_micros"]
     if is_server_free(meta):

@@ -3,20 +3,15 @@ from __future__ import annotations
 
 import secrets
 
-from synth_code_plugins.hillclimb.comparison import (
-    Pair,
-    approved_launch,
-    decide,
-    from_held_out,
-)
-from synth_code_plugins.hillclimb.local_index import snapshot
-
 from . import catalog, decision_outcomes, preferences, study
 from .state import Session
 from .storage import Local, decode, digest, key
 
 
 def _comparison(local: Local, source: dict):
+    from synth_code_plugins.hillclimb.comparison import Pair, from_held_out
+    from synth_code_plugins.hillclimb.local_index import snapshot
+
     pair_bytes, identity = snapshot(local.workspace, source["path"], limit=131072)
     if list(identity) != source["identity"] or digest(pair_bytes) != source["sha256"]:
         raise ValueError("source_changed")
@@ -34,6 +29,9 @@ def _comparison(local: Local, source: dict):
 
 def register_pair(local: Local, path: str, *, effect=None, result_path=None, share=False):
     """Owner operation. Optional export provenance is verified, never inferred."""
+    from synth_code_plugins.hillclimb.comparison import Pair, approved_launch
+    from synth_code_plugins.hillclimb.local_index import snapshot
+
     if type(share) is not bool or (effect is None) != (result_path is None):
         raise ValueError("incomplete_evidence")
     if not path.endswith(".json"):
@@ -165,6 +163,8 @@ def decision(session: Session, ref: dict, action: str, reason: str):
     content = open_ref(session.local, ref)
     if "comparison" not in content:
         raise ValueError("comparison_required")
+    from synth_code_plugins.hillclimb.comparison import decide
+
     result = decide(content["comparison"], action, reason)
     measured = study.enabled(session.local)
     shown = preferences.panel_style(preferences.current(session)["effective"]) if measured else None

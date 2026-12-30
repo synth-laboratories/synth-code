@@ -9,14 +9,17 @@ use std::{
     ffi::OsString,
     io::Write,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use super::paid_index::INDEX_SERVER;
 use crate::child_deadline::{Exit, Output, read_output, wait_exit};
 
 /// Upper bound on one host reply (`limits.toml`; mirrors `mcp_host_stdout_bytes_max`, §8).
@@ -25,8 +28,6 @@ pub(crate) const HOST_STDOUT_BYTES_MAX: usize = engine_core::limits::MCP_BRIDGE_
 pub(crate) const HOST_TIMEOUT: Duration = Duration::from_secs(engine_core::limits::MCP_BRIDGE_HOST_TIMEOUT_SECONDS);
 /// The same for a paid call to the bundled Index server, whose searches take longer (`limits.toml`).
 const INDEX_TIMEOUT: Duration = Duration::from_secs(engine_core::limits::MCP_BRIDGE_INDEX_TIMEOUT_SECONDS);
-/// The server id of `mcp_host/bundled.py`; no registered server can take it.
-const INDEX_SERVER: &str = "synth-index";
 
 /// How long one approved write on `server` may take, connect included.
 pub(crate) fn write_timeout(server: &str) -> Duration {
@@ -41,6 +42,9 @@ pub(crate) struct Caller {
     pub(crate) workspace: PathBuf,
     /// The role class whose workspace grants the host enforces.
     pub(crate) role: String,
+    /// Whose turn asks, as its provider calls name it, so that one account pays for all of it.
+    /// None for the servers line, which calls no tool, and for a write approved before 0.0.8.
+    pub(crate) turn: Option<String>,
 }
 
 /// The host operations of the v1 contract.
@@ -50,6 +54,8 @@ pub(crate) enum HostOp {
     Catalog,
     Search,
     Describe,
+    /// Whether the bundled Index server takes these arguments. It sends nothing and approves nothing.
+    Check,
     Call,
     /// lane:mcprun: P5 read-only code mode.
     Run,
@@ -63,6 +69,7 @@ impl HostOp {
             Self::Catalog => "catalog",
             Self::Search => "search",
             Self::Describe => "describe",
+            Self::Check => "check",
             Self::Call => "call",
             Self::Run => "run",
             Self::PluginDiscover => "plugin_discover",
@@ -82,6 +89,8 @@ pub(crate) enum McpRefusalCode {
     McpScopeInsufficient,
     McpToolUnknown,
     McpToolNotGranted,
+    /// A read that would carry a key or a long text to a server elsewhere.
+    McpTextNeedsApproval,
     McpCatalogDrift,
     McpArgumentsInvalid,
     McpTimeout,
@@ -116,6 +125,7 @@ impl McpRefusalCode {
                 | Self::McpScopeInsufficient
                 | Self::McpToolUnknown
                 | Self::McpToolNotGranted
+                | Self::McpTextNeedsApproval
                 | Self::McpCatalogDrift
                 | Self::McpArgumentsInvalid
                 | Self::McpWorkspaceUntrusted
@@ -145,6 +155,19 @@ impl std::fmt::Display for HostRefusal {
 impl std::error::Error for HostRefusal {}
 
 impl HostRefusal {
+    /// Older journals retained the host's Display representation.
+    pub(crate) fn stored(detail: &str) -> Option<Self> {
+        let (code, rest) = detail.strip_prefix("mcp_host_refused code=")?.split_once(" stage=")?;
+        let (stage, cause) = rest.split_once(" cause=")?;
+        let code: McpRefusalCode = serde_json::from_value(serde_json::Value::String(code.to_owned())).ok()?;
+        code.pre_send().then(|| Self {
+            code,
+            stage: stage.to_owned(),
+            cause: crate::effect_refusal::bounded_cause(cause),
+            retryable: false,
+        })
+    }
+
     pub(crate) fn host_failed(stage: &str, cause: impl Into<String>) -> Self {
         Self { code: McpRefusalCode::McpHostFailed, stage: stage.to_owned(), cause: cause.into(), retryable: false }
     }
@@ -185,24 +208,70 @@ impl McpHost {
         request: &RawValue,
         timeout: Duration,
     ) -> Result<Box<RawValue>, HostRefusal> {
+        self.run_with_receipt(op, caller, request, timeout, None)
+    }
+
+    pub(super) fn run_with_receipt(
+        &self,
+        op: HostOp,
+        caller: &Caller,
+        request: &RawValue,
+        timeout: Duration,
+        receipt: Option<&std::path::Path>,
+    ) -> Result<Box<RawValue>, HostRefusal> {
         let failed = |stage: &str, error: &dyn std::fmt::Display| HostRefusal::host_failed(stage, format!("{error:#}"));
-        let mut child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command.env_remove("SYNTH_MCP_WRITE_RECEIPT");
+        if let Some(path) = receipt {
+            command.env("SYNTH_MCP_WRITE_RECEIPT", path);
+        }
+        command
             .args(&self.prefix)
             .arg(op.as_str())
             .arg("--workspace")
             .arg(&caller.workspace)
             .args(["--role", &caller.role, "--run", &caller.run])
+            .args(caller.turn.iter().flat_map(|turn| ["--turn", turn.as_str()]))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| failed("start", &error))?;
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().map_err(|error| failed("start", &error))?;
         let deadline = Instant::now() + timeout;
+        let mut stdin = match child.stdin.take().context("mcp_host_stdin") {
+            Ok(stdin) => stdin,
+            Err(error) => {
+                kill_child_tree(&mut child);
+                return Err(failed("stdin", &error));
+            }
+        };
+        let stdout = match child.stdout.take().context("mcp_host_stdout") {
+            Ok(stdout) => stdout,
+            Err(error) => {
+                drop(stdin);
+                kill_child_tree(&mut child);
+                return Err(failed("stdout", &error));
+            }
+        };
+        // Write stdin on a dedicated thread so requests larger than the OS pipe buffer (>16 KiB)
+        // never deadlock ahead of `read_output` and timeout enforcement.
+        let payload = request.get().as_bytes().to_vec();
+        let writer = match std::thread::Builder::new()
+            .name("mcp-host-stdin".into())
+            .spawn(move || -> std::io::Result<()> {
+                let result = stdin.write_all(&payload);
+                drop(stdin);
+                result
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                drop(stdout);
+                kill_child_tree(&mut child);
+                return Err(failed("stdin", &error));
+            }
+        };
         let reply = (|| -> Result<Vec<u8>, HostRefusal> {
-            let mut stdin = child.stdin.take().context("mcp_host_stdin").map_err(|error| failed("stdin", &error))?;
-            stdin.write_all(request.get().as_bytes()).map_err(|error| failed("stdin", &error))?;
-            drop(stdin);
-            let stdout = child.stdout.take().context("mcp_host_stdout").map_err(|error| failed("stdout", &error))?;
             let bytes = match read_output(stdout, HOST_STDOUT_BYTES_MAX, deadline).map_err(|error| failed("stdout", &error))? {
                 Output::Complete(bytes) => bytes,
                 Output::Oversize => return Err(HostRefusal { code: McpRefusalCode::McpResultTooLarge, stage: "stdout".into(), cause: format!("reply over {HOST_STDOUT_BYTES_MAX} bytes"), retryable: false }),
@@ -216,11 +285,18 @@ impl McpHost {
         let reply = match reply {
             Ok(bytes) => {
                 let _ = child.wait();
-                bytes
+                match writer.join() {
+                    Ok(Ok(())) => bytes,
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::BrokenPipe && !bytes.is_empty() => bytes,
+                    Ok(Err(error)) => return Err(failed("stdin", &error)),
+                    Err(_) => return Err(HostRefusal::host_failed("stdin", "stdin_writer_panicked")),
+                }
             }
             Err(refusal) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                // Kill the whole process group first so any blocked stdin writer wakes with EPIPE
+                // before we join the writer thread, and no stdio MCP child is orphaned.
+                kill_child_tree(&mut child);
+                let _ = writer.join();
                 return Err(refusal);
             }
         };
@@ -228,7 +304,27 @@ impl McpHost {
     }
 }
 
-fn parse_reply(bytes: &[u8]) -> Result<Box<RawValue>, HostRefusal> {
+/// Kill the host subprocess and its entire Unix process group (created by `process_group(0)`),
+/// then reap the direct child so stdio MCP descendants are never orphaned on timeout or oversize.
+fn kill_child_tree(child: &mut Child) {
+    #[cfg(unix)]
+    let pgid = i32::try_from(child.id()).ok().filter(|&id| id > 1);
+    #[cfg(unix)]
+    if let Some(pgid) = pgid {
+        // SAFETY: `pgid > 1` is this host's isolated process group from `process_group(0)`.
+        let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    #[cfg(unix)]
+    if let Some(pgid) = pgid {
+        // Second pass closes any fork race right before the group leader exited.
+        // SAFETY: `pgid > 1` belonged exclusively to this host invocation's process group.
+        let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
+}
+
+pub(super) fn parse_reply(bytes: &[u8]) -> Result<Box<RawValue>, HostRefusal> {
     let raw: Box<RawValue> = serde_json::from_slice(bytes)
         .map_err(|error| HostRefusal::host_failed("reply", format!("reply_not_json: {error}")))?;
     let verdict: Verdict = serde_json::from_str(raw.get())
@@ -266,5 +362,80 @@ mod tests {
         assert!(McpRefusalCode::McpCallerUnnamed.pre_send());
         assert!(!McpRefusalCode::McpTimeout.pre_send());
         assert!(!McpRefusalCode::McpCallInDoubt.pre_send());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_stdin_does_not_deadlock_and_timeout_kills_process_group() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mcp-host-pgroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let caller = Caller {
+            run: "r1".into(),
+            workspace: dir.clone(),
+            role: "core".into(),
+            turn: None,
+        };
+        // >128 KiB request exceeds macOS/Linux pipe buffers to exercise concurrent stdin writing.
+        let large_json = format!(r#"{{"blob":"{}"}}"#, "x".repeat(140_000));
+        let raw_req = RawValue::from_string(large_json)?;
+
+        // 1. Responsive host reading large stdin succeeds without deadlocking.
+        let ok_script = dir.join("ok_host.sh");
+        std::fs::write(&ok_script, "#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true}'\n")?;
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755))?;
+        let ok_reply = McpHost::program(&ok_script)
+            .run(HostOp::Catalog, &caller, &raw_req, Duration::from_secs(5))?;
+        assert_eq!(ok_reply.get(), r#"{"ok":true}"#);
+
+        // 2. Hung host that ignores >128 KiB stdin and spawns a grandchild times out promptly
+        //    and its entire process group (including grandchild) is killed.
+        let pid_file = dir.join("grandchild.pid");
+        let hang_script = dir.join("hang_host.sh");
+        std::fs::write(
+            &hang_script,
+            format!("#!/bin/sh\nsleep 30 &\necho $! > {}\nexec sleep 30\n", pid_file.display()),
+        )?;
+        std::fs::set_permissions(&hang_script, std::fs::Permissions::from_mode(0o755))?;
+
+        let started = Instant::now();
+        let err = match McpHost::program(&hang_script)
+            .run(HostOp::Catalog, &caller, &raw_req, Duration::from_millis(300))
+        {
+            Ok(reply) => anyhow::bail!("hung host unexpectedly succeeded: {}", reply.get()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, McpRefusalCode::McpTimeout);
+        assert!(started.elapsed() < Duration::from_secs(5), "timeout must not hang on stdin write");
+
+        if let Ok(pid_text) = std::fs::read_to_string(&pid_file)
+            && let Ok(grandchild_pid) = pid_text.trim().parse::<i32>()
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut gone = false;
+            while Instant::now() < deadline {
+                // SAFETY: signal 0 checks whether the grandchild process still exists.
+                let rc = unsafe { libc::kill(grandchild_pid, 0) };
+                if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    gone = true;
+                    break;
+                }
+                #[cfg(target_os = "linux")]
+                if let Ok(status) = std::fs::read_to_string(format!("/proc/{grandchild_pid}/status"))
+                    && status.lines().any(|line| line.starts_with("State:") && line.contains('Z'))
+                {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(gone, "grandchild pid {grandchild_pid} must be killed with process group");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

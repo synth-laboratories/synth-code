@@ -47,7 +47,10 @@ pub(crate) fn state(
 ) -> Result<Turn> {
     let adapter = adapter(run, turn);
     match phase {
-        JobPhase::Running | JobPhase::AwaitingApproval => Ok(Turn::Running { adapter }),
+        JobPhase::Running => Ok(Turn::Running { adapter }),
+        JobPhase::AwaitingApproval => {
+            anyhow::bail!("turn_parked_awaiting_approval: run={run} turn={turn}");
+        }
         JobPhase::Stopping => {
             let (deadline, reason) = stop_details(tx, run, turn, reservation)?;
             Ok(Turn::Stopping {
@@ -214,6 +217,17 @@ mod tests {
             finished.advance(&TurnChange::Finish { outcome: TurnOutcome::Completed }),
             Err(LifecycleError::Transition(error)) if error.entity == EntityKind::Turn && error.from == "finished"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn state_rejects_parked_awaiting_approval_job() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        let tx = db.transaction()?;
+        let err = state(&tx, "run", "turn", 1, JobPhase::AwaitingApproval)
+            .err()
+            .context("AwaitingApproval must not coerce to Turn::Running")?;
+        assert!(format!("{err:#}").contains("turn_parked_awaiting_approval"), "{err:#}");
         Ok(())
     }
 }

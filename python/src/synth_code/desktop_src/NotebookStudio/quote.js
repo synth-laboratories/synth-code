@@ -78,8 +78,8 @@ function notebookQuotePicker(ui, threads, instruction, attach) {
       const choose=button("",item.run,i===active?"item selected":"item");
       choose.setAttribute("role","option");
       choose.setAttribute("aria-selected",String(i===active));
-      choose.append(h("div",{class:"stack"},h("strong",{},item.title),
-        h("span",{class:"muted small"},item.body.slice(0,150))));
+      choose.append(h("div",{class:"stack"},h("strong",{},NotebookMath.brief(h,item.title,80)),
+        h("span",{class:"muted small"},NotebookMath.brief(h,item.body,150))));
       list.append(choose);
     }
     if (!results.length) list.append(status("No local matches"));
@@ -121,7 +121,7 @@ function notebookQuotePicker(ui, threads, instruction, attach) {
           if (version!==token || !ui.active()) return;
           active=0;
           results=data.turns.filter(turn=>turn.state==="completed"&&turn.answer&&!turn.selection?.filters?.lookup_grant)
-            .slice(-30).reverse().map(turn=>entry(turn.instruction.slice(0,80),turn.answer,
+            .slice(-30).reverse().map(turn=>entry(turn.instruction,turn.answer,
               ()=>passage(t.title,{kind:"thread",target_id:t.id,revision,
                 filters:{turn_id:turn.id}},turn.answer)));
           display();query.focus();

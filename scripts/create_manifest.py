@@ -23,8 +23,8 @@ def git(repo: Path, *args: str) -> str:
     ).strip()
 
 
-def create(assets: Path, public_source: Path, public_commit: str, runtimes: dict[str, Path]) -> dict:
-    """Bind both wheels to the clean public source and independently fetched runtimes."""
+def create(assets: Path, public_source: Path, public_commit: str, runtimes: dict[str, Path], *, qualification: Path | None = None) -> dict:
+    """Bind the wheels to the clean public source and independently fetched runtimes."""
     verifier.require(not assets.resolve().is_relative_to(public_source.resolve()), "Assets must stay outside public source")
     head, tree = git(public_source, "rev-parse", "HEAD", "HEAD^{tree}").splitlines()
     verifier.require(head == public_commit, "Public checkout differs from the pinned commit")
@@ -35,7 +35,7 @@ def create(assets: Path, public_source: Path, public_commit: str, runtimes: dict
     declared_version = project.get("version")
     verifier.require(isinstance(declared_version, str), "Public source is missing a string project version")
     version = verifier.release_version(declared_version, verifier.Channel.STABLE)
-    verifier.require(runtimes.keys() == verifier.RELEASE_PLATFORMS.keys(), "Runtime platform set differs from release")
+    verifier.require(runtimes.keys() == set(verifier.RELEASE_PLATFORMS.values()), "Runtime platform set differs from release")
 
     wheels = []
     for platform, native_platform in sorted(verifier.RELEASE_PLATFORMS.items()):
@@ -43,7 +43,7 @@ def create(assets: Path, public_source: Path, public_commit: str, runtimes: dict
         wheels.append({
             "filename": filename,
             "native_platform": native_platform,
-            "native_sha256": verifier.sha(verifier.bounded_file(runtimes[platform], verifier.MAX_BYTES)),
+            "native_sha256": verifier.sha(verifier.bounded_file(runtimes[native_platform], verifier.MAX_BYTES)),
             "platform": platform,
             "sha256": verifier.sha(verifier.bounded_file(assets / filename, verifier.MAX_BYTES)),
             "source_commit": head,
@@ -57,6 +57,26 @@ def create(assets: Path, public_source: Path, public_commit: str, runtimes: dict
         "public_tree": tree,
         "wheels": wheels,
     }
+    if verifier.requires_qualification(version):
+        candidate = verifier.candidate_digest(manifest)
+        verifier.require(qualification is not None, f"Missing --qualification directory for {candidate}")
+        receipts = {}
+        for lane in sorted(verifier.REQUIRED_CHECKS):
+            report = verifier.bounded_file(qualification / f"{lane}.json", 4 * 1024 * 1024)
+            data = json.loads(report)
+            verifier.require(isinstance(data, dict) and data.get("lane") == lane
+                             and data.get("candidate_sha256") == candidate,
+                             f"{lane}: wrong lane or candidate")
+            cases = data.get("cases")
+            verifier.require(isinstance(cases, dict) and verifier.REQUIRED_CHECKS[lane] <= cases.keys() and all(
+                name.strip() and result == "pass" for name, result in cases.items()
+            ), f"{lane}: failed, empty or skipped checks")
+            receipts[lane] = {
+                "candidate_sha256": candidate, "completed_at": data.get("completed_at"),
+                "checks": sorted(verifier.REQUIRED_CHECKS[lane]),
+                "report_sha256": verifier.sha(report), "passed": len(cases), "failed": 0, "skipped": 0,
+            }
+        manifest["qualification"] = receipts
     raw = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
     verifier.verify_assets(assets, raw, export_tree=public_source, version=version)
     verifier.verify_checked_out(public_source, manifest)
@@ -79,12 +99,13 @@ def main() -> int:
     parser.add_argument("--public-commit", required=True)
     parser.add_argument("--macos-runtime", type=Path, required=True)
     parser.add_argument("--linux-runtime", type=Path, required=True)
+    parser.add_argument("--qualification", type=Path, help="Private candidate report directory")
     args = parser.parse_args()
     try:
         receipt = create(args.assets, args.public_source, args.public_commit, {
             "macosx_15_0_arm64": args.macos_runtime,
-            "manylinux_2_39_x86_64": args.linux_runtime,
-        })
+            "manylinux_2_34_x86_64": args.linux_runtime,
+        }, qualification=args.qualification)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(2, f"Manifest refused: {error}\n")
     print(json.dumps(receipt, indent=2, sort_keys=True))

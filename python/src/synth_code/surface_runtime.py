@@ -21,6 +21,7 @@ import copy
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -34,8 +35,8 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any, Final, Self
 from urllib.parse import quote
 
-from . import outside_panels, plugin_panels, research_panels, swift_panels
-from .block_lua import panel_scripts
+from . import kept_pills, outside_panels, pill_projection, plugin_panels, research_panels, swift_panels
+from .block_lua import PanelScripts, panel_scripts
 from .block_store import BlockStore, SurfaceId
 from .blocks import BlockRefused
 from .client import bound_workspace
@@ -47,6 +48,7 @@ from .panel_mux_runner import (
     PanelPlacement,
     SupervisedPanelManager,
 )
+from .panel_pill import PillItem, PillOf, place_text
 from .panel_screenshot import (
     DEFAULT_CARD_HEIGHT,
     DEFAULT_CARD_WIDTH,
@@ -59,6 +61,7 @@ from .panel_screenshot import (
 )
 from .panel_script_sources import gather
 from .rex_layers import Bounds, RexLayerError
+from .runtime_refusal import RuntimeUnreachable
 from .surface_adapters import (
     MAC_PILL_SURFACES_SCHEMA,
     HostAdapter,
@@ -127,11 +130,12 @@ __all__ = [
 
 SURFACE_RUNTIME_SCHEMA: Final[str] = "synth.surface-runtime.v1"
 SURFACE_LUA_CHECK_SCHEMA: Final[str] = "synth.surface-lua-check.v1"
+_LOG = logging.getLogger(__name__)
 _SCENES_STORE_SCHEMA: Final[str] = "synth.surface-scenes.v1"
 _ACTIONS_CURSOR_SCHEMA: Final[str] = "synth.mac-pill-actions-cursor.v1"
 _MAX_ACTIONS_BATCH_BYTES: Final[int] = LIMITS.surface_actions_bytes
 _SUPPORTED_MAC_PILL_ACTIONS: Final[frozenset[str]] = frozenset(
-    {"hide", "show", "retire", "restart", "focus", "view_intent", "block_call"}
+    {"hide", "show", "retire", "restart", "focus", "view_intent", "block_call", "pill"}
 )
 _DAEMON_PRIVILEGED_TRUST_STATES: Final[frozenset[TrustState]] = frozenset(
     {TrustState.SEMANTICALLY_VERIFIED, TrustState.HUMAN_APPROVED}
@@ -903,7 +907,8 @@ def _has_panels(state: Path, journal: Path, run: str) -> bool:
 def _has_daemon_panels(journal: Path, run: str) -> bool:
     with journal_reader(journal) as db:
         if (swift_panels.read_panels(db, run) or swift_panels.read_owner_measurement_mounts(db, run)
-                or research_panels.newest_run(db, run) or plugin_panels.read(db, run)):
+                or research_panels.newest_run(db, run) or plugin_panels.read(db, run)
+                or pill_projection.agent_pills(db, run)):
             return True
     return bool(_read_daemon_side_panels_ro(journal, run))
 
@@ -995,12 +1000,9 @@ def refresh_session_panels(
         binding = client.companion("status")
     root = session_panel_directory(client, binding)
     graph = root / "graph.json"
-    if not graph.exists() and not _has_panels(client.state, journal, client.run):
+    if not graph.exists() and not kept_pills.read(root) and not _has_panels(client.state, journal, client.run):
         return None
-    for path in (root.parent.parent, root.parent, root):
-        _validate_parent_dir(path, create=True)
-        if path.stat().st_uid != os.getuid():
-            raise ValueError("panel_directory_owner")
+    _own_directory(root)
 
     # The TUI and app can refresh concurrently. Keep the action cursor, graph and
     # published projection in one order, separate from the graph's own write lock.
@@ -1016,29 +1018,87 @@ def refresh_session_panels(
             panels = swift_panels.read_panels(db, client.run)
             owner_mounts = swift_panels.read_owner_measurement_mounts(db, client.run)
             research = research_panels.newest_run(db, client.run)
-            views = plugin_panels.read(db, client.run)
+            views = plugin_panels.read(db, client.run, client=client, graph=runtime.store)
+            said = pill_projection.agent_pills(db, client.run)
         evidence = research_panels.read(client, research, datetime.now(UTC))
         research_panels.sync(runtime.store, client.run, evidence)
         swift_panels.sync_panels(runtime.blocks, panels)
         plugin_panels.sync(runtime.blocks, views)
         outside_panels.sync(runtime.store, outside_panels.run_state_dir(client.state, client.run), client.run)
         if call is not None:
+            visible_before = _visible_plugin_views(runtime.store, views)
             call(runtime.blocks)
-        scripts = panel_scripts(runtime.blocks, lambda: gather(bound_workspace(client)))
+            if _visible_plugin_views(runtime.store, views) - visible_before:
+                # A saved event panel skipped while hidden must populate on its opening frame.
+                with journal_reader(journal) as db:
+                    views = plugin_panels.read(db, client.run, client=client, graph=runtime.store)
+                plugin_panels.sync(runtime.blocks, views)
+        scripts = _owed_scripts(client, runtime.blocks)
         swift_panels.sync_owner_measurement_mounts(runtime.store, client.run, owner_mounts)
+        others = kept_pills.read(root)
         if scripts is not None:
             # A script may take seconds, so the click shows its own result first.
-            _publish_panels(client, runtime, snapshot, evidence)
+            _publish_panels(client, runtime, snapshot, evidence, said, others)
             scripts.run()
-        return root if _publish_panels(client, runtime, snapshot, evidence)["chips"] else None
+        runtime.blocks.settle_pills()
+        published = _publish_panels(client, runtime, snapshot, evidence, said, others)
+        return root if published["chips"] or published[pill_projection.PILLS] else None
+
+
+def _visible_plugin_views(
+    store: SurfaceGraphStore, views: tuple[plugin_panels.PluginView, ...] | None,
+) -> frozenset[str]:
+    """Live plugin views visible in the graph that do not yet carry an event projection."""
+    if not views:
+        return frozenset()
+    pending = {view.surface for view in views if not view.from_event}
+    if not pending:
+        return frozenset()
+    return frozenset(
+        record.surface_id
+        for record in store.list_surfaces()
+        if record.surface_id in pending and record.is_live
+        and record.intent.visibility is SurfaceVisibility.VISIBLE
+    )
+
+
+def _owed_scripts(client, blocks: BlockStore) -> PanelScripts | None:
+    """The scripts that this refresh owes. The runtime names the project they come from; while it is gone none runs, and
+    the panels show what the journal says."""
+    try:
+        return panel_scripts(blocks, lambda: gather(bound_workspace(client)))
+    except (ConnectionError, RuntimeUnreachable) as error:
+        _LOG.warning("panel scripts did not run, the runtime does not answer: %s", error)
+        return None
+
+
+def _own_directory(root: Path) -> None:
+    for path in (root.parent.parent, root.parent, root):
+        _validate_parent_dir(path, create=True)
+        if path.stat().st_uid != os.getuid():
+            raise ValueError("panel_directory_owner")
+
+
+def keep_pill(client, request: Mapping[str, Any]) -> None:
+    """The person keeps a view, an automation or a side panel as a pill, moves that pill, or hides it."""
+    root = session_panel_directory(client, client.companion("status"))
+    _own_directory(root)
+    with SurfaceGraphStore(root / "mac_pill_surfaces.json")._locked(write=True):
+        kept_pills.write(root, kept_pills.change(kept_pills.read(root), request))
 
 
 def _publish_panels(
     client, runtime: SurfaceRuntime, snapshot: Path, evidence: research_panels.Evidence,
+    said: tuple[PillItem, ...], others: tuple[kept_pills.KeptPill, ...],
 ) -> dict[str, Any]:
     projection = runtime.export_mac_pill_snapshot()
-    swift_panels.render_sources(client, projection, runtime.store)
+    states = swift_panels.render_sources(client, projection, runtime.store, scripts=any(pill.of is PillOf.PANEL for pill in others))
     research_panels.attach(projection, research_panels.owned(runtime.store), evidence)
+    # Manager reads the journal only, and cannot ask the runtime.
+    asked = client if callable(getattr(client, "send", None)) else None
+    shown = pill_projection.attach(asked, projection, runtime.store, states, said, others)
+    if gone := {key for key, face in shown.items() if face is None}:
+        kept_pills.write(snapshot.parent, (pill for pill in others if pill.key not in gone))
     if snapshot.exists() and not stat.S_ISREG(snapshot.lstat().st_mode):
         raise ValueError("invalid_panel_snapshot")
     if _read_regular_json(snapshot) != projection:
@@ -2977,6 +3037,15 @@ class SurfaceRuntime:
                     applied_count += 1
                     results.append({"action": action_name, "surface_id": sid, "status": "applied",
                                     "visibility": None, "detail": "block_call_applied"})
+                elif action_name == "pill":
+                    # The detail is a place over other apps. Without one the pill stands in the app's window.
+                    rec = self.store.keep_as_pill(sid, place_text(raw_entry.get("detail")))
+                    if self.panel_manager is not None and self._panel_exists(sid):
+                        self.panel_manager.hide(sid, minimized=True)
+                    mutated = True
+                    applied_count += 1
+                    results.append({"action": action_name, "surface_id": sid, "status": "applied",
+                                    "visibility": rec.intent.visibility.value, "detail": "pill"})
             except BlockRefused as refused:
                 results.append({"action": action_name, "surface_id": sid, "status": "error",
                                 "visibility": None, **refused.payload()})
@@ -3536,7 +3605,20 @@ def run_surfaces_cli(
                 code="unsafe_script_path",
                 stage="sandbox",
             )
-        script_text = script_path.read_text(encoding="utf-8")
+        try:
+            script_text = script_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as error:
+            raise SurfaceLuaError(
+                f"Lua script is not valid UTF-8: {script_path.name}",
+                code="invalid_utf8",
+                stage="syntax",
+            ) from error
+        except OSError as error:
+            raise SurfaceLuaError(
+                f"Unable to read Lua script {script_path.name}: {error.strerror or error}",
+                code="unreadable_file",
+                stage="syntax",
+            ) from error
         script_src = LuaScriptSource(
             name=script_path.name,
             source=script_text,

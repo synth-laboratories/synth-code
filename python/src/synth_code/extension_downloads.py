@@ -5,8 +5,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
-import urllib.error
-import urllib.request
 
 from .limits import LIMITS
 
@@ -20,13 +18,6 @@ class DownloadRefused(ValueError):
     def __init__(self, code: str, detail: str) -> None:
         self.code = code
         super().__init__(detail)
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, file, code, message, headers, new_url):
-        raise DownloadRefused(
-            "extension_redirect_refused", "The Synth repository redirected the download"
-        )
 
 
 def verify(content: bytes, sha256: str) -> None:
@@ -57,6 +48,16 @@ def fetch(
             "extension_not_installed",
             "Reconnect and retry the pinned download without --offline",
         )
+    # Reading the installed pack inventory never needs the network client.
+    import urllib.error
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, file, code, message, headers, new_url):
+            raise DownloadRefused(
+                "extension_redirect_refused", "The Synth repository redirected the download"
+            )
+
     url = f"{_REPOSITORY}/{commit}/{path}"
     opener = urllib.request.build_opener(_NoRedirect())
     try:

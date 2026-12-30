@@ -10,6 +10,7 @@ from .account import authority
 from .account_http import AdapterError, api
 from .fault_words import notice
 from .limits import LIMITS
+from .share_check import Audience, Consent, Piece, ShareKind, ShareRefused, Sharing, require
 from .synth_authority import AuthorityRefused, sdk_error
 
 PATH = "/v1/synth-code/feedback"
@@ -32,7 +33,16 @@ def validate_message(message: str) -> str:
     return message
 
 
-def submit(message: str, report_id: UUID) -> dict[str, str]:
+def _agree(consent: Consent, message: str, release: str, platform: str) -> None:
+    """Return when the person agreed to send exactly this."""
+    pieces = (Piece("message", message.encode()), Piece("details", f"Version {release}, {platform}".encode()))
+    try:
+        require(Sharing(ShareKind.FEEDBACK, consent.project, Audience.SYNTH, "feedback", pieces), consent.answer)
+    except ShareRefused as refused:
+        raise FeedbackError(f"{refused}.") from refused
+
+
+def submit(message: str, report_id: UUID, consent: Consent) -> dict[str, str]:
     message = validate_message(message)
     if report_id.version != 4:
         raise FeedbackError("Feedback report ID must be a version 4 UUID.")
@@ -50,6 +60,7 @@ def submit(message: str, report_id: UUID) -> dict[str, str]:
         release = "unknown"
     platform = {"darwin": "macos", "linux": "linux"}.get(sys.platform, "other")
     identity = str(report_id)
+    _agree(consent, message, release, platform)
     try:
         receipt, _ = api(
             base + PATH,

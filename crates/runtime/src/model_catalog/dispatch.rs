@@ -216,6 +216,7 @@ fn is_builtin_provider(provider_id: &str) -> bool {
 }
 
 pub(super) fn validate_entry_eligible(
+    db: &Connection,
     run: &str,
     record: &DynamicCatalogRecord,
 ) -> Result<()> {
@@ -230,6 +231,19 @@ pub(super) fn validate_entry_eligible(
             entry.authorization.authorized
                 && entry.authorization.authority_source == AuthoritySource::RuntimePolicy
                 && entry.authorization.availability == AvailabilityReason::Available,
+            DomainRefusalCode::InvalidProviderModel.required(Some(run), "model_dispatch_authorized")
+        );
+    }
+
+    // A route can independently name a built-in model. A model known only through
+    // account discovery needs current confirmation, even if its kept row was positive.
+    let provider = &entry.identity.provider_id;
+    if entry.authorization.grant_scope.as_deref() == Some("account_model_list")
+        && !model_lists::built_in(provider).any(|model| model == entry.identity.model_id.as_str())
+    {
+        let view = model_lists::view(db, run, provider)?;
+        ensure!(
+            view.account_confirmed(),
             DomainRefusalCode::InvalidProviderModel.required(Some(run), "model_dispatch_authorized")
         );
     }
@@ -346,7 +360,10 @@ pub(crate) fn catalog_list(
     }
     // A request that names no provider covers several lists, so it reports the oldest origin.
     let source = match request.scope.provider.as_deref() {
-        Some(provider) => model_lists::view(db, run, provider)?,
+        Some(provider) => match views.remove(provider) {
+            Some(view) => view,
+            None => model_lists::view(db, run, provider)?,
+        },
         None => views.into_values().max_by_key(|view| view.origin).unwrap_or_else(ListView::unasked),
     };
     let (models, next_cursor, total_count) = paginate_entries(
@@ -367,7 +384,7 @@ pub(crate) fn catalog_list(
         schema_version: MODEL_CATALOG_SCHEMA_VERSION.to_owned(),
         scope,
         revision,
-        freshness: model_lists::freshness(db, &source)?,
+        freshness: source.freshness,
         origin: source.origin,
         fault: source.fault,
         observed_at: source.observed_at,
@@ -405,7 +422,7 @@ pub(crate) fn catalog_inspect(
         schema_version: MODEL_CATALOG_SCHEMA_VERSION.to_owned(),
         scope,
         revision,
-        freshness: model_lists::freshness(db, &source)?,
+        freshness: source.freshness,
         origin: source.origin,
         fault: source.fault,
         model: model_lists::present(&source, model),
@@ -460,7 +477,7 @@ pub(crate) fn catalog_select(
         .ok_or_else(|| {
             DomainRefusalCode::InvalidProviderModel.required(Some(run), "model_supported_for_provider")
         })?;
-    validate_entry_eligible(run, record)?;
+    validate_entry_eligible(&tx, run, record)?;
     validate_requested_effort(run, &record.entry, request.effort)?;
     let tier_wire = validate_requested_service_tier(run, &record.entry, request.service_tier)?;
     let requested_effort_wire = request.effort.map(ReasoningEffort::as_str);

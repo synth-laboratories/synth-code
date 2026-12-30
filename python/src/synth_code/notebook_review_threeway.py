@@ -7,11 +7,12 @@ import difflib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from .notebook_project import Block, Page, ProjectError
+from .notebook_lean_edit import review_claims
+from .notebook_project import ProjectError
+from .notebook_review_state import ReviewError, ReviewErrorCode, is_state, put_block, without_record
 from .notebook_widgets_schema import block_review_text
 
 if TYPE_CHECKING:
@@ -111,7 +112,7 @@ def _diff_pair(before: str, after: str) -> dict[str, Any]:
 
 def validate_hunk_states(hunk_states: Any, edit_count: int) -> None:
     """Strictly validate persisted per-hunk states on load (fail-closed)."""
-    from .notebook_review import ReviewError, ReviewErrorCode, _digest
+    from .notebook_review import _digest
 
     if not isinstance(hunk_states, dict):
         raise ReviewError(ReviewErrorCode.INVALID, "hunk_states must be an object")
@@ -187,6 +188,25 @@ def _hunk_provenance(
     }
 
 
+def _is_as_accepted(
+    live: Mapping[str, Any], edit: Mapping[str, Any], entry: Mapping[str, Any], provenance: Mapping[str, Any]
+) -> bool:
+    """Whether a target is as it was when its change was accepted. 0.0.7 counted the record of the writers too."""
+    from .notebook_review import _digest
+
+    digest = entry.get("post_accept_digest")
+    if digest is None or _digest(live) == digest:
+        return digest is not None
+    after = edit["after"]
+    if digest != edit["after_sha256"] and after.get("block") is not None:
+        try:
+            metadata = _merge_block_provenance(after["block"]["metadata"], provenance)
+        except ReviewError:
+            return False
+        after = {**after, "block": {**after["block"], "metadata": metadata}}
+    return _digest(after) == digest and is_state(live, after)
+
+
 def _ensure_hunk_states(proposal: Mapping[str, Any], group: dict[str, Any]) -> dict[str, dict[str, Any]]:
     raw = group.get("hunk_states")
     states: dict[str, dict[str, Any]] = {}
@@ -246,43 +266,8 @@ def _merge_block_provenance(metadata_raw: str, provenance: Mapping[str, Any]) ->
     }
     encoded = json.dumps(base, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if len(encoded) > 65536:
-        from .notebook_review import ReviewError, ReviewErrorCode
-
         raise ReviewError(ReviewErrorCode.LIMIT, "block provenance metadata length")
     return encoded
-
-
-def _apply_block_state(
-    pages: tuple[Page, ...], page_id: str, block_id: str, target_block: Mapping[str, Any] | None
-) -> tuple[Page, ...]:
-    updated = (
-        Block(
-            target_block["id"],
-            target_block["text"],
-            tuple(target_block["references"]),
-            target_block["metadata"],
-        )
-        if target_block is not None
-        else None
-    )
-    out: list[Page] = []
-    for page in pages:
-        if page.id != page_id:
-            out.append(page)
-            continue
-        blocks: list[Block] = []
-        found = False
-        for blk in page.blocks:
-            if blk.id == block_id:
-                found = True
-                if updated is not None:
-                    blocks.append(updated)
-            else:
-                blocks.append(blk)
-        if not found and updated is not None:
-            blocks.append(updated)
-        out.append(replace(page, blocks=tuple(blocks)))
-    return tuple(out)
 
 
 def _hunk_three_way(
@@ -293,12 +278,11 @@ def _hunk_three_way(
     edit: Mapping[str, Any],
     entry: Mapping[str, Any],
 ) -> dict[str, Any]:
-    from .notebook_review import ReviewError, ReviewErrorCode, _digest
+    from .notebook_review import _digest
 
     original = _extract_text(edit["before"])
     proposed = _extract_text(edit["after"])
     hunk_state = entry["state"]
-    post_digest = entry.get("post_accept_digest")
 
     live_state: dict[str, Any] | None = None
     unavailable_code: str | None = None
@@ -314,25 +298,18 @@ def _hunk_three_way(
     else:
         current_text = _extract_text(live_state)
         current_sha = _digest(live_state)
-        is_applied = (
-            (hunk_state == HunkState.ACCEPTED and post_digest is not None and current_sha == post_digest)
-            or live_state == edit["after"]
-        )
-        if is_applied:
+        provenance = _hunk_provenance(proposal, group, idx, edit)
+        is_accepted = hunk_state == HunkState.ACCEPTED and _is_as_accepted(live_state, edit, entry, provenance)
+        if is_accepted or is_state(live_state, edit["after"]):
             conflict = ConflictStatus.ALREADY_APPLIED
-        elif live_state == edit["before"]:
+        elif is_state(live_state, edit["before"]):
             conflict = ConflictStatus.CLEAN
         else:
             conflict = ConflictStatus.CONCURRENT_EDIT
 
     can_accept = hunk_state == HunkState.PENDING and conflict is ConflictStatus.CLEAN
     can_reject = hunk_state == HunkState.PENDING
-    can_undo = (
-        hunk_state == HunkState.ACCEPTED
-        and entry.get("pre_accept_snapshot") is not None
-        and post_digest is not None
-        and current_sha == post_digest
-    )
+    can_undo = live_state is not None and is_accepted and entry.get("pre_accept_snapshot") is not None
     undo_blocked_reason: str | None = None
     if hunk_state == HunkState.ACCEPTED and not can_undo:
         undo_blocked_reason = str(ReviewErrorCode.UNDO_CONCURRENT_EDIT)
@@ -364,6 +341,7 @@ def _hunk_three_way(
         "original": original,
         "current": current_text,
         "proposed": proposed,
+        "claims": review_claims(edit["target"], original, proposed) if edit["kind"] == "file" else [],
         "original_sha256": edit["before_sha256"],
         "current_sha256": current_sha,
         "proposed_sha256": edit["after_sha256"],
@@ -376,7 +354,7 @@ def _hunk_three_way(
         "can_undo": can_undo,
         "undo_blocked_reason": undo_blocked_reason,
         "pre_accept_digest": entry.get("pre_accept_digest"),
-        "post_accept_digest": post_digest,
+        "post_accept_digest": entry.get("post_accept_digest"),
         "accepted_revision": entry.get("accepted_revision"),
         "undone_revision": entry.get("undone_revision"),
         "diff_original_to_current": diff_orig_curr,
@@ -442,7 +420,7 @@ def three_way(
 def _parse_hunk_decisions(
     decisions: Any, edit_count: int
 ) -> list[tuple[int, HunkDecision]]:
-    from .notebook_review import ReviewError, ReviewErrorCode, _mapping
+    from .notebook_review import _mapping
 
     if not isinstance(decisions, (list, tuple)) or not decisions:
         raise ReviewError(ReviewErrorCode.INVALID, "decisions must be a non-empty list")
@@ -472,7 +450,6 @@ def resolve_hunks(
     """Accept or reject individual hunks in a grouped edit with provenance and fail-closed safety."""
     from . import notebook_review as nr
 
-    ReviewError, ReviewErrorCode = nr.ReviewError, nr.ReviewErrorCode
     with store._locked() as directory:
         proposal = store._get(directory, proposal_id)
         group = nr._group(proposal, group_id)
@@ -494,10 +471,21 @@ def resolve_hunks(
                 continue
             store._check(proposal, edit["target"], grant_checker)
             live = store._state(edit)
-            if live != edit["before"]:
+            if not is_state(live, edit["before"]):
                 raise ReviewError(ReviewErrorCode.CONFLICT, f"concurrent edit on target {edit['target']}")
             to_accept.append((idx, edit, copy.deepcopy(live)))
 
+        # Who the lines count for is known before anything is written: without it nothing is accepted.
+        block_accepts = [(idx, edit) for idx, edit, _p in to_accept if edit["kind"] != "file"]
+        if block_accepts:
+            current = store.project.read()
+            pages, authors = current.pages, store.authors(directory, proposal, group)
+            for idx, edit in block_accepts:
+                prov = _hunk_provenance(proposal, group, idx, edit)
+                after_block = {**without_record(edit["after"])["block"]}
+                after_block["metadata"] = _merge_block_provenance(after_block.get("metadata") or "", prov)
+                said = authors.accepted(pages, edit)
+                pages = put_block(pages, edit["after"]["page"], after_block["id"], after_block, said)
         if to_accept:
             group["state"] = "applying"
             group["attempted"] = []
@@ -509,17 +497,9 @@ def resolve_hunks(
                     store._save(directory, proposal)
                     nr._native_write(store.project.root, edit["target"], pre_snap, edit["after"])
 
-            block_accepts = [(idx, edit) for idx, edit, _p in to_accept if edit["kind"] != "file"]
             if block_accepts:
                 group["attempted"].extend(idx for idx, _e in block_accepts)
                 store._save(directory, proposal)
-                current = store.project.read()
-                pages = current.pages
-                for idx, edit in block_accepts:
-                    prov = _hunk_provenance(proposal, group, idx, edit)
-                    after_block = copy.deepcopy(edit["after"]["block"])
-                    after_block["metadata"] = _merge_block_provenance(after_block.get("metadata") or "", prov)
-                    pages = _apply_block_state(pages, edit["after"]["page"], after_block["id"], after_block)
                 try:
                     store.project.save(current.revision, title=current.title, pages=pages)
                 except ProjectError as exc:
@@ -562,7 +542,6 @@ def undo_accepted(
     """Safely undo accepted hunk(s) ONLY IF live digests still match post_accept_digest."""
     from . import notebook_review as nr
 
-    ReviewError, ReviewErrorCode = nr.ReviewError, nr.ReviewErrorCode
     with store._locked() as directory:
         proposal = store._get(directory, proposal_id)
         group = nr._group(proposal, group_id)
@@ -602,12 +581,19 @@ def undo_accepted(
                 raise ReviewError(
                     ReviewErrorCode.UNDO_CONCURRENT_EDIT, f"target unavailable after accept: {edit['target']}"
                 ) from exc
-            if nr._digest(live) != post_digest:
+            if not _is_as_accepted(live, edit, entry, _hunk_provenance(proposal, group, idx, edit)):
                 raise ReviewError(
                     ReviewErrorCode.UNDO_CONCURRENT_EDIT, f"target edited after accept: {edit['target']}"
                 )
             verified.append((idx, edit, live, pre_snap))
 
+        block_undos = [(idx, edit, pre_snap) for idx, edit, _l, pre_snap in verified if edit["kind"] != "file"]
+        if block_undos:
+            current = store.project.read()
+            pages, authors = current.pages, store.authors(directory, proposal, group)
+            for _idx, edit, pre_snap in block_undos:
+                said = authors.taken_back(pages, edit)
+                pages = put_block(pages, pre_snap["page"], edit["after"]["block"]["id"], pre_snap["block"], said)
         group["state"] = "undoing"
         group["attempted"] = []
         group["history"].append("undo_accepted:undoing")
@@ -618,14 +604,9 @@ def undo_accepted(
                 store._save(directory, proposal)
                 nr._native_write(store.project.root, edit["target"], live, pre_snap)
 
-        block_undos = [(idx, edit, pre_snap) for idx, edit, _l, pre_snap in verified if edit["kind"] != "file"]
         if block_undos:
             group["attempted"].extend(idx for idx, _e, _p in block_undos)
             store._save(directory, proposal)
-            current = store.project.read()
-            pages = current.pages
-            for _idx, edit, pre_snap in block_undos:
-                pages = _apply_block_state(pages, pre_snap["page"], edit["after"]["block"]["id"], pre_snap["block"])
             try:
                 store.project.save(current.revision, title=current.title, pages=pages)
             except ProjectError as exc:

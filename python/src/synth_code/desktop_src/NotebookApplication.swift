@@ -9,6 +9,12 @@ final class NotebookApplication: NSObject, NSApplicationDelegate {
   private var controller: NotebookController?
   private var window: NSWindow?
   private var pendingRelease: NotebookPublicRevision?
+  #if SYNTH_RESEARCH_DESK_HELPER
+    private var deskRequest: ResearchDeskHandoff?
+    static var verifyingDeskOpen: Bool {
+      Array(CommandLine.arguments.dropFirst()) == ["--verify-open"]
+    }
+  #endif
 
   static func parsePublicRevision(_ urls: [URL]) -> NotebookPublicRevision? {
     guard NotebookRepositorySite.installed != nil, urls.count == 1, let url = urls.first else {
@@ -56,9 +62,25 @@ final class NotebookApplication: NSObject, NSApplicationDelegate {
         NotebookRepositoryQualification.run(service)
       }
       #endif
+      #if SYNTH_RESEARCH_DESK_HELPER
+        let input = FileHandle.standardInput
+        let request = try ResearchDeskHandoff.receive(input, owner: service.owner.path)
+        try input.close()
+        let state = try service.run(request.project, request: [
+          "action": "project/activity", "project_id": request.projectID,
+        ])
+        guard state["revision"] as? String == request.revision else {
+          throw ResearchDeskHandoff.Refusal.changed
+        }
+      #endif
       let application = NSApplication.shared
       let delegate = NotebookApplication(service)
-      application.setActivationPolicy(.regular)
+      #if SYNTH_RESEARCH_DESK_HELPER
+        delegate.deskRequest = request
+        application.setActivationPolicy(verifyingDeskOpen ? .prohibited : .regular)
+      #else
+        application.setActivationPolicy(.regular)
+      #endif
       application.delegate = delegate
       withExtendedLifetime(delegate) { application.run() }
     } catch {
@@ -76,17 +98,21 @@ final class NotebookApplication: NSObject, NSApplicationDelegate {
     }
   }
 
-  private static func writeRefusalAndExit(_ error: Error) -> Never {
+  fileprivate static func writeRefusalAndExit(_ error: Error) -> Never {
     let reply = (error as? NotebookService.Refusal)?.reply ?? ["error": "notebook_unavailable"]
-    if let response = try? JSONSerialization.data(withJSONObject: reply) {
-      FileHandle.standardOutput.write(response)
+    if JSONSerialization.isValidJSONObject(reply),
+       let response = try? JSONSerialization.data(withJSONObject: reply) {
+      let line = response + Data([10])
+      FileHandle.standardOutput.write(line)
+      FileHandle.standardError.write(line)
     }
     exit(1)
   }
 
   static func attachToCodingWindow(_ window: NSWindow) {
     guard codingWindow == nil, let content = window.contentView else { return }
-    NotebookUnavailableController.attempt(in:window) {
+    NotebookUnavailableController.attempt(in:window) { [weak window, weak content] in
+      guard let window, let content else { return }
       try attach(content,to:window)
     }
   }
@@ -106,19 +132,72 @@ final class NotebookApplication: NSObject, NSApplicationDelegate {
       backing:.buffered,defer:false)
     window.isReleasedWhenClosed = false
     window.title = "Synth Code"
-    window.minSize = NSSize(width:680,height:540)
+    window.minSize = NSSize(width:660,height:540)
     window.tabbingMode = .disallowed
     window.autorecalculatesKeyViewLoop = true
     self.window = window
     installMenu()
     window.center()
-    window.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps:true)
+    #if SYNTH_RESEARCH_DESK_HELPER
+      if Self.verifyingDeskOpen {
+        do {
+          let controller = try NotebookController(window: window, service: service)
+          self.controller = controller
+          guard let request = deskRequest else { throw ResearchDeskHandoff.Refusal.invalid }
+          controller.onProjectChanged = { path, _, id, _ in
+            guard path == request.project, id == request.projectID else {
+              Self.writeRefusalAndExit(NotebookService.Refusal(code: "research_desk_project_mismatch"))
+            }
+            FileHandle.standardOutput.write(Data("research-desk.opened.v1\n".utf8))
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+          }
+          controller.open(request.project, action: "project/overview",
+                          initialMode: .notebook, expectedID: request.projectID,
+                          refused: { Self.writeRefusalAndExit(NotebookService.Refusal(code: "research_desk_open_refused")) })
+          if let pendingRelease { controller.openPublic(pendingRelease); self.pendingRelease = nil }
+        } catch {
+          Self.writeRefusalAndExit(error)
+        }
+        return
+      }
+      window.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps:true)
+    #else
+      window.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps:true)
+    #endif
     // This window holds nothing but the notebook, so it ends with the sheet that says why there is none.
-    NotebookUnavailableController.attempt(in:window,close:{ NSApp.terminate(nil) }) { [weak self] in
-      guard let self else { return }
+    NotebookUnavailableController.attempt(in:window,close:{ NSApp.terminate(nil) }) { [weak self, weak window] in
+      guard let self, let window else { return }
       controller = try NotebookController(window:window,service:service)
-      controller?.start()
+      #if SYNTH_RESEARCH_DESK_HELPER
+        guard let request = deskRequest else { throw ResearchDeskHandoff.Refusal.invalid }
+        if ProcessInfo.processInfo.environment["SYNTH_DESK_READY"] == "1" {
+          controller?.onProjectChanged = { [weak self] path, _, id, _ in
+            guard let self else { return }
+            self.controller?.onProjectChanged = nil
+            do {
+              guard path == request.project, id == request.projectID else {
+                throw ResearchDeskHandoff.Refusal.changed
+              }
+              let state = try self.service.run(path, request: [
+                "action": "project/activity", "project_id": id,
+              ])
+              guard state["revision"] as? String == request.revision else {
+                throw ResearchDeskHandoff.Refusal.changed
+              }
+              try FileHandle.standardOutput.write(contentsOf: request.readyReceipt())
+            } catch {
+              Self.writeRefusalAndExit(error)
+            }
+          }
+        }
+        controller?.open(request.project, action: "project/overview",
+                         initialMode: .notebook, expectedID: request.projectID,
+                         refused: { Self.writeRefusalAndExit(NotebookService.Refusal(code: "research_desk_open_refused")) })
+      #else
+        controller?.start()
+      #endif
       if let pendingRelease { controller?.openPublic(pendingRelease); self.pendingRelease = nil }
     }
   }
@@ -162,16 +241,24 @@ final class NotebookApplication: NSObject, NSApplicationDelegate {
     app.addItem(withTitle:"Hide Synth Code",action:#selector(NSApplication.hide(_:)),keyEquivalent:"h")
     app.addItem(withTitle:"Quit Synth Code",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
     let file = group("File")
+    #if !SYNTH_RESEARCH_DESK_HELPER
     command(file,"Open project…","project/open","o")
     command(file,"Saved coding sessions…","sessions")
-    command(file,"New notebook…","project/create","n",[.command,.shift])
+    if insertCompanionMenus != nil {
+      command(file,"New window","studio-window","n",[.command,.shift])
+      command(file,"New notebook…","project/create")
+    } else { command(file,"New notebook…","project/create","n",[.command,.shift]) }
     command(file,"Add notebook to folder…","project/initialize")
     command(file,"Create research examples…","project/example")
     file.addItem(.separator())
+    #endif
     command(file,"Files and changes","source","e")
     command(file,"Import Roam…","roam")
+    command(file,"Version history","history")
     command(file,"Handoff","handoff")
+    #if !SYNTH_RESEARCH_DESK_HELPER
     command(file,"Open Terminal","project/terminal","t",[.command,.option])
+    #endif
     file.addItem(.separator())
     file.addItem(withTitle:"Close",action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
     let edit = group("Edit")
@@ -184,8 +271,16 @@ final class NotebookApplication: NSObject, NSApplicationDelegate {
     command(view,"Notebook","mode/notebook","2",[.command,.option])
     command(view,"Split","mode/split","3",[.command,.option])
     view.addItem(.separator())
-    command(view,"Jump to…","palette","k")
+    for line in NotebookLineView.allCases { command(view,line.title,line.rawValue,line.key,[.command,.option]) }
+    view.addItem(.separator())
+    command(view,"Today","today")
+    if insertCompanionMenus != nil {
+      command(view,"Search workspace","studio-search","k")
+      command(view,"Show evidence","studio-evidence","e",[.command,.shift])
+      command(view,"Jump to…","palette","k",[.command,.shift])
+    } else { command(view,"Jump to…","palette","k") }
     command(view,"Reading view","reading","r",[.command,.option])
+    command(view,"Show authors",NotebookWorkspace.authorsCommand)
     command(view,"Toggle Sidebar","sidebar","0")
     command(view,"Focus Sidebar","focus-sidebar","0",[.command,.option])
     command(view,"Quick capture","capture","d",[.command,.shift])
@@ -195,10 +290,51 @@ final class NotebookApplication: NSObject, NSApplicationDelegate {
     for (name,code) in [("Ask from selection","ask"),("Graph","graph"),("Needs you","inbox"),("Plan and changes","plan"),
       ("Review edits","review"),
       ("Agent access","access"),("Evidence","evidence"),("Experiment","experiment"),
+      ("Views","views"),("Agent tools","widgets"),
       ("Proof","theory"),("Paper","paper"),("Local tools","tools")] {
       command(research,name,code)
     }
+    if insertCompanionMenus != nil {
+      let windows = group("Window")
+      command(windows,"Switch window…","studio-switch")
+      command(windows,"Restore windows…","studio-restore-windows")
+      command(windows,"Workspace recovery…","studio-recovery")
+      command(windows,"Connection status…","studio-status")
+      command(windows,"Keyboard shortcuts…","studio-shortcuts","/",[.command,.option])
+    }
     return menu
+  }
+
+  // Read the active menu so the reference follows the same key bindings as the responder chain.
+  static func shortcuts(_ root: NSMenu) -> String {
+    var groups = [String]()
+    for parent in root.items where !parent.isHidden {
+      guard let group = parent.submenu else { continue }
+      var rows = [String]()
+      for item in group.items where !item.keyEquivalent.isEmpty && !item.isHidden {
+        var flags = item.keyEquivalentModifierMask
+        let key = item.keyEquivalent
+        if key.uppercased() == key && key.lowercased() != key { flags.insert(.shift) }
+        var symbols = ""
+        if flags.contains(.control) { symbols += "⌃" }
+        if flags.contains(.option) { symbols += "⌥" }
+        if flags.contains(.shift) { symbols += "⇧" }
+        if flags.contains(.command) { symbols += "⌘" }
+        let special = ["\r": "↩", "\t": "⇥", "\u{1B}": "⎋", "\u{F700}": "↑",
+                       "\u{F701}": "↓", "\u{F702}": "←", "\u{F703}": "→"]
+        rows.append(symbols + (special[key] ?? key.uppercased()) + "\t" + item.title)
+      }
+      if !rows.isEmpty { groups.append(([group.title] + rows).joined(separator: "\n")) }
+    }
+    return groups.joined(separator: "\n\n")
+  }
+
+  private static let shortcutPanel = NotebookShortcutPanel()
+
+  static func showShortcuts(in window: NSWindow) {
+    guard let menu = NSApp.mainMenu, window.isVisible, !window.isMiniaturized,
+      window.attachedSheet == nil, NSApp.activationPolicy() != .prohibited else { return }
+    shortcutPanel.present(shortcuts(menu), near: window)
   }
 
   private func installMenu() {
@@ -207,15 +343,65 @@ final class NotebookApplication: NSObject, NSApplicationDelegate {
 
   @objc private func performMenu(_ sender: NSMenuItem) {
     guard let code = sender.representedObject as? String, let controller else { return }
+    #if SYNTH_RESEARCH_DESK_HELPER
+    if code == "sessions" || code.hasPrefix("project/") { return }
+    #endif
     if code == "sessions" { NotebookSavedSessions.choose(controller:controller) }
     else if code.hasPrefix("project/") { controller.projectCommand(String(code.dropFirst(8))) }
     else if code.hasPrefix("mode/") { controller.workspace.switchMode(String(code.dropFirst(5))) }
+    else if let line = NotebookLineView(rawValue:code) { controller.workspace.show(line) }
+    else if code == "today" { controller.workspace.goToToday() }
     else if code == "inspect" { controller.workspace.toggleInspector() }
     else if code == "sidebar" { controller.workspace.toggleTree() }
     else if code == "focus-sidebar" { controller.workspace.focusTree() }
     else if code == "capture" { controller.workspace.quickCapture() }
     else { controller.research(code,selection:controller.workspace.currentSelection) }
   }
+}
+
+/// A single modeless reference follows the active menu without replacing the editor.
+@MainActor
+private final class NotebookShortcutPanel: NSPanel {
+  private let reference = NSTextView()
+
+  init() {
+    super.init(contentRect: NSRect(x: 0, y: 0, width: 408, height: 480),
+               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: true)
+    title = "Keyboard shortcuts"
+    isReleasedWhenClosed = false
+    contentMinSize = NSSize(width: 300, height: 180)
+    collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+    let scroll = NSScrollView(frame: contentLayoutRect)
+    scroll.hasVerticalScroller = true
+    scroll.autohidesScrollers = true
+    reference.frame = NSRect(origin: .zero, size: scroll.contentSize)
+    reference.autoresizingMask = [.width]
+    reference.isEditable = false
+    reference.isSelectable = true
+    reference.isHorizontallyResizable = false
+    reference.isVerticallyResizable = true
+    reference.textContainer?.widthTracksTextView = true
+    reference.textContainerInset = NSSize(width: 14, height: 12)
+    reference.font = .systemFont(ofSize: 14)
+    reference.setAccessibilityLabel("Shortcuts by menu")
+    scroll.documentView = reference
+    contentView = scroll
+    initialFirstResponder = reference
+  }
+
+  func present(_ text: String, near owner: NSWindow) {
+    if reference.string != text {
+      reference.string = text
+      reference.scrollToBeginningOfDocument(nil)
+    }
+    if !isVisible {
+      let origin = NSPoint(x: owner.frame.midX - frame.width / 2, y: owner.frame.midY - frame.height / 2)
+      setFrame(constrainFrameRect(NSRect(origin: origin, size: frame.size), to: owner.screen), display: false)
+    }
+    makeKeyAndOrderFront(nil)
+  }
+
+  override func cancelOperation(_ sender: Any?) { performClose(sender) }
 }
 
 /// The notebook could not start: what is missing, and the way on.
@@ -246,13 +432,25 @@ final class NotebookUnavailableController: NSViewController {
   static func attempt(in window: NSWindow, close: @escaping () -> Void = {}, start: @escaping () throws -> Void) {
     do { try start() }
     catch {
+      #if SYNTH_RESEARCH_DESK_HELPER
+        if ProcessInfo.processInfo.environment["SYNTH_DESK_READY"] == "1" {
+          NotebookApplication.writeRefusalAndExit(error)
+        }
+      #endif
       let sheet = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
       sheet.isReleasedWhenClosed = false
       sheet.contentViewController = NotebookUnavailableController(error,
-        retry: { window.endSheet(sheet); attempt(in: window, close: close, start: start) },
-        close: { window.endSheet(sheet); close() })
+        retry: { [weak sheet, weak window] in
+          guard let window else { return }
+          if let sheet { window.endSheet(sheet); sheet.contentViewController = nil }
+          attempt(in: window, close: close, start: start)
+        },
+        close: { [weak sheet, weak window] in
+          if let window, let sheet { window.endSheet(sheet); sheet.contentViewController = nil }
+          close()
+        })
       if window.isVisible { window.beginSheet(sheet) }
-      else { DispatchQueue.main.async { window.beginSheet(sheet) } }
+      else { DispatchQueue.main.async { [weak window] in window?.beginSheet(sheet) } }
     }
   }
 

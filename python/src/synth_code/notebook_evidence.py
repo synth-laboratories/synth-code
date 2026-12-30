@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from .credential_files import one_look_at_homes
 from .limits import LIMITS
 from .notebook_evidence_source import (
     EVIDENCE_DIRECTORY,
@@ -28,24 +29,71 @@ from .notebook_project import (
     NotebookProject,
     ProjectError,
     ProjectErrorCode,
+    ProjectSnapshot,
     _open_root,
     _read,
     _write,
     new_id,
 )
 
-__all__ = ["EvidenceError", "EvidencePin", "EvidenceStatus", "EvidenceStore"]
+__all__ = [
+    "EvidenceError",
+    "EvidencePin",
+    "EvidenceRelation",
+    "EvidenceStatus",
+    "EvidenceStore",
+    "claim_digest",
+    "decision_relation",
+]
 
 _LEDGER = "revisions.json"
+_SCHEMA_V1 = "synth.notebook-evidence.v1"
+_SCHEMA_V2 = "synth.notebook-evidence.v2"
+_V1_RELATIONS = frozenset({"supporting", "contrary", "failed"})
 _MAX_ENTRIES = LIMITS.notebook_evidence_max_entries
 _MAX_BYTES = LIMITS.notebook_evidence_max_bytes
 _MAX_INPUTS = LIMITS.notebook_evidence_max_inputs
+
+
+class EvidenceRelation(StrEnum):
+    """What a pin says about its claim."""
+
+    SUPPORTING = "supporting"
+    CONTRARY = "contrary"
+    FAILED = "failed"
+    INCONCLUSIVE = "inconclusive"
+    NEUTRAL = "neutral"  # Earlier comparison receipts retain their original wire value.
+    NEEDS_REVIEW = "needs_review"  # Read-only projection of a conflicting legacy pin.
+
+
+_DECISION_RELATIONS: Mapping[str, EvidenceRelation] = {
+    "keep": EvidenceRelation.SUPPORTING,
+    "supporting": EvidenceRelation.SUPPORTING,
+    "reject": EvidenceRelation.CONTRARY,
+    "contrary": EvidenceRelation.CONTRARY,
+    "inconclusive": EvidenceRelation.INCONCLUSIVE,
+    "open": EvidenceRelation.INCONCLUSIVE,
+    "failed_attempt": EvidenceRelation.FAILED,
+    "failed": EvidenceRelation.FAILED,
+}
+
+
+def decision_relation(decision: str) -> EvidenceRelation:
+    """Map an explicit experiment or review decision to its canonical EvidenceRelation.
+
+    Preserves inconclusive and failed-attempt outcomes distinct from contrary refutations.
+    """
+    if not isinstance(decision, str) or decision not in _DECISION_RELATIONS:
+        raise EvidenceError(f"unknown evidence decision: {decision}")
+    return _DECISION_RELATIONS[decision]
 
 
 class EvidenceStatus(StrEnum):
     CURRENT = "current"
     # The file still matches its digest, and no revision holds a copy of it.
     UNPINNED = "unpinned"
+    # The file is large, and was not read since it last changed. Only `current` answers this.
+    NOT_COMPARED = "not_compared"
     STALE = "stale"
     MISSING = "missing"
     SUPERSEDED = "superseded"
@@ -83,6 +131,15 @@ class EvidencePin:
     # Size of a file recorded by digest and path because this revision could not copy it.
     reference_bytes: int | None = None
 
+    @property
+    def comparison_decision(self) -> bool:
+        """Only the comparison writers own these decisions. Other reviews are free text."""
+        return (
+            self.kind == "experiment"
+            and self.method in {"multi-run comparison", "saved Craftax paired comparison"}
+            and self.decision in {"keep", "reject", "inconclusive", "failed_attempt"}
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class _Revision:
@@ -94,6 +151,9 @@ class _Revision:
         size = self.pin.reference_bytes if self.snapshot is None else len(self.snapshot)
         assert size is not None  # The ledger refuses to load any other pair.
         return SourceFile(self.pin.source_digest, size, self.snapshot)
+
+
+
 
 
 def selected_claim(text: str, selection: dict | None) -> tuple[str, int | None]:
@@ -130,7 +190,7 @@ class EvidenceStore:
         outcome: str,
         kind: str = "informal",
         inputs: Sequence[str] = (),
-        relation: str = "supporting",
+        relation: str = EvidenceRelation.SUPPORTING,
         evidence_id: str | None = None,
         expected_revision: str | None = None,
         run_id: str = "",
@@ -143,10 +203,11 @@ class EvidenceStore:
         claim_selection: dict | None = None,
         expected_project_revision: str | None = None,
         expected_inputs: Sequence[tuple[str, str]] | None = None,
+        idempotency_key: str | None = None,
     ) -> EvidencePin:
         if kind not in {"informal", "experiment", "formal"}:
             raise EvidenceError("unknown evidence kind")
-        if relation not in {"supporting", "contrary", "failed"}:
+        if relation not in tuple(EvidenceRelation) or relation == EvidenceRelation.NEEDS_REVIEW:
             raise EvidenceError("unknown evidence relation")
         said = {"author": author, "locator": locator, "method": method, "outcome": outcome}
         missing = [name for name, value in said.items() if not isinstance(value, str) or not value.strip()]
@@ -156,6 +217,18 @@ class EvidenceStore:
             raise EvidenceError("invalid evidence inputs")
         if len(affected_blocks) > _MAX_INPUTS:
             raise EvidenceError("too many affected blocks")
+        normalized_idem: str | None = None
+        if idempotency_key is not None:
+            if (
+                not isinstance(idempotency_key, str)
+                or "\x00" in idempotency_key
+                or not idempotency_key.strip()
+                or len(idempotency_key) > 256
+            ):
+                raise EvidenceError("invalid idempotency_key")
+            if evidence_id is not None or expected_revision is not None:
+                raise EvidenceError("idempotency_key cannot combine with evidence_id or expected_revision")
+            normalized_idem = idempotency_key.strip()
         snapshot = self.project.read()
         if expected_project_revision is not None and snapshot.revision != expected_project_revision:
             raise EvidenceError("stale claim revision")
@@ -172,19 +245,49 @@ class EvidenceStore:
         input_digests = tuple((path, self.measure(path).digest) for path in inputs)
         if expected_inputs is not None and tuple(expected_inputs) != input_digests:
             raise EvidenceError("inputs differ from reviewed revisions")
-        block_digests = tuple((anchor, _block_digest(blocks[anchor])) for anchor in anchors)
+        block_digests = tuple((anchor, claim_digest(blocks[anchor])) for anchor in anchors)
         with self._directory(write=True) as directory:
             revisions = self._load(directory)
-            identifier = evidence_id or new_id()
-            previous = self._latest(revisions, identifier)
-            if evidence_id is None and expected_revision is not None:
-                raise EvidenceError("unexpected base revision")
-            if evidence_id is not None and (
-                previous is None or previous.pin.revision != expected_revision
-            ):
-                raise EvidenceError("stale evidence revision")
-            if previous is not None and previous.pin.withdrawn:
-                raise EvidenceError("withdrawn evidence")
+            if normalized_idem is not None:
+                identifier = "ev-" + _digest(
+                    _json(["evidence-idempotency-v1", self.project_id, normalized_idem])
+                )[:24]
+                previous = self._latest(revisions, identifier)
+                if previous is not None:
+                    existing = previous.pin
+                    if existing.withdrawn or (
+                        existing.block_id != block_id
+                        or existing.claim != claim
+                        or existing.affected_blocks != anchors
+                        or existing.source_path != source_path
+                        or existing.locator != locator
+                        or existing.source_digest != source.digest
+                        or existing.inputs != input_digests
+                        or existing.author != author
+                        or existing.kind != kind
+                        or existing.method != method
+                        or existing.outcome != outcome
+                        or existing.relation != relation
+                        or existing.run_id != run_id
+                        or existing.trial_id != trial_id
+                        or existing.empirical_grade != empirical_grade
+                        or existing.review != review
+                        or existing.decision != decision
+                        or existing.claim_start != start
+                    ):
+                        raise EvidenceError("idempotency_key conflict")
+                    return existing
+            else:
+                identifier = evidence_id or new_id()
+                previous = self._latest(revisions, identifier)
+                if evidence_id is None and expected_revision is not None:
+                    raise EvidenceError("unexpected base revision")
+                if evidence_id is not None and (
+                    previous is None or previous.pin.revision != expected_revision
+                ):
+                    raise EvidenceError("stale evidence revision")
+                if previous is not None and previous.pin.withdrawn:
+                    raise EvidenceError("withdrawn evidence")
             if self.project.read() != snapshot:
                 raise EvidenceError("project changed during promotion")
             pin = EvidencePin(
@@ -214,7 +317,7 @@ class EvidenceStore:
                 _now(),
                 claim_start=start,
             )
-            return self._append(directory, revisions, pin, source)
+            return _display_pin(self._append(directory, revisions, pin, source))
 
     def import_record(
         self,
@@ -224,8 +327,9 @@ class EvidenceStore:
         affected_blocks: Sequence[str] = (),
         inputs: Sequence[str] = (),
     ) -> EvidencePin:
-        """Pin an explicitly selected, serialized ResearchEntry with its original grade."""
-        from .research_record import ResearchEntry, ResearchRecordError
+        """Pin an explicitly selected, serialized ResearchEntry with its original grade and kind."""
+        from .research_record import EntryKind, ResearchEntry, ResearchRecordError
+        from .research_record import EvidenceStatus as RecordEvidenceStatus
 
         data = self._source(source_path)
         try:
@@ -234,6 +338,38 @@ class EvidenceStore:
         except (ValueError, KeyError, TypeError, ResearchRecordError) as exc:
             raise EvidenceError("invalid legacy research entry") from exc
         citation = entry.citations[0] if entry.citations else None
+        tested_grade = (
+            entry.evidence_status is not None
+            and entry.evidence_status is not RecordEvidenceStatus.UNTESTED
+        )
+        if entry.kind is EntryKind.WITHDRAWAL:
+            pin = self.promote(
+                block_id,
+                source_path=source_path,
+                locator=entry.entry_id,
+                author=entry.author_role,
+                method="imported research record",
+                outcome=entry.claim or entry.withdrawal_reason or "withdrawn",
+                kind="informal",
+                relation=EvidenceRelation.FAILED,
+                run_id="",
+                trial_id="",
+                empirical_grade="",
+                affected_blocks=affected_blocks,
+                inputs=inputs,
+                expected_source_digest=_digest(data),
+            )
+            return self.withdraw(pin.evidence_id, pin.revision)
+        if entry.kind is EntryKind.DEAD_END:
+            relation = EvidenceRelation.FAILED
+            kind = "experiment" if tested_grade else "informal"
+        elif entry.kind is EntryKind.HYPOTHESIS or entry.evidence_status is RecordEvidenceStatus.UNTESTED:
+            relation = EvidenceRelation.INCONCLUSIVE
+            kind = "informal"
+        else:
+            relation = EvidenceRelation.SUPPORTING
+            kind = "experiment" if tested_grade else "informal"
+        use_run = kind == "experiment" and citation is not None
         return self.promote(
             block_id,
             source_path=source_path,
@@ -241,9 +377,10 @@ class EvidenceStore:
             author=entry.author_role,
             method="imported research record",
             outcome=entry.claim,
-            kind="experiment" if entry.evidence_status is not None else "informal",
-            run_id=citation.run_id if citation is not None else "",
-            trial_id=(citation.trial_id or "") if citation is not None else "",
+            kind=kind,
+            relation=relation,
+            run_id=citation.run_id if use_run else "",
+            trial_id=(citation.trial_id or "") if use_run else "",
             empirical_grade=entry.evidence_status.value
             if entry.evidence_status is not None
             else "",
@@ -253,7 +390,9 @@ class EvidenceStore:
         )
 
     def pins(self) -> tuple[EvidencePin, ...]:
-        return tuple(revision.pin for revision in self._revisions())
+        # Never persist the display relation. The original bytes and revision
+        # digest must survive a subsequent append, review or withdrawal.
+        return tuple(_display_pin(revision.pin) for revision in self._revisions())
 
     def reopen(self, revision: str) -> bytes | None:
         """The ledger's copy, or None when no revision holds one."""
@@ -273,19 +412,35 @@ class EvidenceStore:
                 or previous.pin.withdrawn
             ):
                 raise EvidenceError("stale or withdrawn evidence revision")
-            return self._append(directory, revisions, _withdrawn(previous.pin), previous.source)
+            return _display_pin(self._append(directory, revisions, _withdrawn(previous.pin), previous.source))
 
     def status(self, pin: EvidencePin) -> EvidenceStatus:
         pins = self.pins()
         if pin not in pins:
             return EvidenceStatus.MISSING
-        return self._status(pin, _latest_pins(pins), _copied_digests(pins))
+        return self._status(pin, _latest_pins(pins), _copied_digests(pins), self.project.read())
 
-    def statuses(self) -> tuple[tuple[EvidencePin, EvidenceStatus], ...]:
-        """Every revision with its status, from one read of the ledger."""
+    def statuses(self, *, revisions: Container[str] | None = None) -> tuple[tuple[EvidencePin, EvidenceStatus], ...]:
+        """Check selected sources against the full history, including later withdrawals."""
+        pins = self.pins()
+        latest, copied, now = _latest_pins(pins), _copied_digests(pins), self.project.read()
+        with one_look_at_homes():
+            return tuple(
+                (pin, self._status(pin, latest, copied, now))
+                for pin in pins if revisions is None or pin.revision in revisions
+            )
+
+    def current(
+        self, snapshot: ProjectSnapshot, block_ids: Container[str]
+    ) -> tuple[tuple[EvidencePin, EvidenceStatus], ...]:
+        """The evidence that stands for BLOCK_IDS of SNAPSHOT. It waits for no large file."""
         pins = self.pins()
         latest, copied = _latest_pins(pins), _copied_digests(pins)
-        return tuple((pin, self._status(pin, latest, copied)) for pin in pins)
+        standing = [pin for pin in latest.values() if pin.block_id in block_ids and not pin.withdrawn]
+        if not standing:
+            return ()
+        with one_look_at_homes():
+            return tuple((pin, self._status(pin, latest, copied, snapshot, reads_large=False)) for pin in standing)
 
     def affected(self) -> dict[str, tuple[EvidencePin, ...]]:
         affected: dict[str, list[EvidencePin]] = {}
@@ -296,30 +451,40 @@ class EvidenceStore:
         return {anchor: tuple(pins) for anchor, pins in affected.items()}
 
     def _status(
-        self, pin: EvidencePin, latest: Mapping[str, EvidencePin], copied: Container[str]
+        self,
+        pin: EvidencePin,
+        latest: Mapping[str, EvidencePin],
+        copied: Container[str],
+        project: ProjectSnapshot,
+        *,
+        reads_large: bool = True,
     ) -> EvidenceStatus:
         if latest[pin.evidence_id].withdrawn:
             return EvidenceStatus.WITHDRAWN
         if latest[pin.evidence_id] != pin:
             return EvidenceStatus.SUPERSEDED
-        project = self.project.read()
         if project.project_id != pin.project_id:
             return EvidenceStatus.MISSING
-        blocks = {block.id: block for page in project.pages for block in page.blocks}
-        changed = False
+        anchors = {anchor for anchor, _ in pin.block_digests}
+        blocks = {block.id: block for page in project.pages for block in page.blocks if block.id in anchors}
+        changed = unread = False
         for anchor, digest in pin.block_digests:
             if anchor not in blocks:
                 return EvidenceStatus.MISSING
-            changed |= _block_digest(blocks[anchor]) != digest
+            changed |= claim_digest(blocks[anchor]) != digest
         for path, digest in ((pin.source_path, pin.source_digest), *pin.inputs):
             try:
-                changed |= self.measure(path).digest != digest
+                found = self.measure(path) if reads_large else self._sources.known(path)
+                unread |= found is None
+                changed |= found is not None and found.digest != digest
             except SourceChanging:
                 changed = True
             except EvidenceError:
                 return EvidenceStatus.MISSING
         if changed:
             return EvidenceStatus.STALE
+        if unread:
+            return EvidenceStatus.NOT_COMPARED
         return EvidenceStatus.CURRENT if pin.source_digest in copied else EvidenceStatus.UNPINNED
 
     def measure(self, path: str) -> SourceFile:
@@ -377,7 +542,7 @@ class EvidenceStore:
         try:
             raw = json.loads(data)
             if (
-                raw["schema"] != "synth.notebook-evidence.v1"
+                raw["schema"] not in (_SCHEMA_V1, _SCHEMA_V2)
                 or raw["project_id"] != self.project_id
             ):
                 raise EvidenceError("wrong evidence schema or project")
@@ -419,9 +584,12 @@ class EvidenceStore:
         )
 
     def _encoded(self, revisions: Sequence[_Revision]) -> bytes:
+        # Older readers assume every other relation supports the claim or fail in
+        # paper scope. Refuse at their schema gate, including for withdrawn history.
+        legacy = all(item.pin.relation in _V1_RELATIONS for item in revisions)
         return _json(
             {
-                "schema": "synth.notebook-evidence.v1",
+                "schema": _SCHEMA_V1 if legacy else _SCHEMA_V2,
                 "project_id": self.project_id,
                 "revisions": [
                     {
@@ -456,6 +624,14 @@ class EvidenceStore:
         if self._load(directory)[-1].pin != revision.pin:
             raise EvidenceError("committed evidence revision changed")
         return revision.pin
+
+
+def _display_pin(pin: EvidencePin) -> EvidencePin:
+    if pin.decision == "inconclusive" and pin.relation == EvidenceRelation.NEUTRAL:
+        return pin
+    if pin.comparison_decision and pin.relation != decision_relation(pin.decision):
+        return replace(pin, relation=EvidenceRelation.NEEDS_REVIEW)
+    return pin
 
 
 def _json(value: object) -> bytes:
@@ -527,7 +703,8 @@ def _revision_digest(pin: EvidencePin) -> str:
     return _digest(_json(record))
 
 
-def _block_digest(block: Block) -> str:
+def claim_digest(block: Block) -> str:
+    """Identity of what BLOCK claims: its words and the domain and hypotheses they hold under."""
     # Preserve anchors across moves, collapse, new links and editorial proof sketches.
     # A changed mathematical domain or hypothesis changes what the evidence supports.
     payload = [block.text, block.references]

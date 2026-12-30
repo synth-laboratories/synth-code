@@ -309,6 +309,7 @@ def _event_payload(kind: str, event: Mapping[str, Any]) -> None:
             text(outcome, "kind", "payload.outcome.kind", limit=IDENTIFIER_MAX)
             if (fault := opt_obj(payload, "fault", "payload.fault")) is not None:
                 opt_text(fault, "label", "payload.fault.label", limit=None)
+            opt_integer(payload, "repeated_calls", "payload.repeated_calls", low=0)
         case "turn.reserved":
             text(payload, "role", "payload.role", limit=IDENTIFIER_MAX)
             text(payload, "provider", "payload.provider", limit=IDENTIFIER_MAX)
@@ -374,7 +375,7 @@ def _event_payload(kind: str, event: Mapping[str, Any]) -> None:
             for index, node in enumerate(pending):
                 ident({"node": node}, "node", f"payload.pending[{index}]")
         case "wake.fired":
-            # wakes.rs fire: {key, role, trigger: {deadline: {at_ms}} | {signal: {kind, seq}}, observed_at}.
+            # wakes.rs fire: {key, role, trigger: {deadline: {at_ms, by?}} | {signal: {kind, seq}}, observed_at}.
             ident(payload, "key", "payload.key")
             text(payload, "role", "payload.role", limit=IDENTIFIER_MAX)
             trigger = obj(payload, "trigger", "payload.trigger")
@@ -388,6 +389,7 @@ def _event_payload(kind: str, event: Mapping[str, Any]) -> None:
             else:
                 deadline = obj(trigger, "deadline", "payload.trigger.deadline")
                 integer(deadline, "at_ms", "payload.trigger.deadline.at_ms", low=0)
+                opt_text(deadline, "by", "payload.trigger.deadline.by", limit=IDENTIFIER_MAX)
         case "monitor.fired":
             # monitors/facts.rs record_fired: {monitor_id, owner, condition: {type, ...}, evidence, observed_at}.
             ident(payload, "monitor_id", "payload.monitor_id")
@@ -544,7 +546,7 @@ def _history(body: Mapping[str, Any]) -> None:
 def _agent_progress(progress: Mapping[str, Any], path: str) -> None:
     """`src/agent_progress.rs`: null token counts are unreported, never zero."""
     timestamp(progress, "finished_at", f"{path}.finished_at")
-    for side in ("input_tokens", "output_tokens"):
+    for side in ("input_tokens", "output_tokens", "repeated_calls"):
         opt_integer(progress, side, f"{path}.{side}", low=0)
     if (handoff := opt_obj(progress, "handoff", f"{path}.handoff")) is not None:
         integer(handoff, "seq", f"{path}.handoff.seq", low=1)

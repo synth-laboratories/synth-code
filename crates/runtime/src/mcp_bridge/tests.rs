@@ -15,16 +15,18 @@ use crate::step_loop::{StepJournal, StepLoopOutcome, StepRole, StepTransport, St
 use crate::step_receipt::StepReceipt;
 use crate::tool_registry::{ToolRegistry, ToolSurface};
 
-const RUN: &str = "mcp-run";
-const TURN: &str = "turn-1";
+pub(super) const RUN: &str = "mcp-run";
+pub(super) const TURN: &str = "turn-1";
 
 const FAKE_HOST: &str = r#"#!/bin/sh
 op="$1"
 role=""
 run=""
+turn=""
 while [ $# -gt 0 ]; do
   [ "$1" = "--role" ] && role="$2"
   [ "$1" = "--run" ] && run="$2"
+  [ "$1" = "--turn" ] && turn="$2"
   shift
 done
 if [ -e "@DIR@/inside.flag" ]; then phase=inside; else phase=outside; fi
@@ -32,15 +34,25 @@ mode=$(cat "@DIR@/mode")
 request=$(cat)
 echo "$op $phase $role" >> "@DIR@/host.log"
 echo "$op $run" >> "@DIR@/callers.log"
+echo "$op $turn" >> "@DIR@/turns.log"
 printf '%s' "$request" > "@DIR@/$op.request"
 case "$op:$mode" in
   catalog:auth) echo '{"ok":false,"code":"mcp_auth_required","stage":"auth","cause":"sign in to linear","retryable":false}' ;;
   catalog:*) echo '{"ok":true,"server":"linear","identity":"https://mcp.linear.app/mcp","digest":"cat-d1","instructions":"save_* tools are upserts","tools":[{"name":"list_issues","description":"List issues","input_schema":{},"annotations":{},"class":"read"},{"name":"save_issue","description":"Create or update","input_schema":{},"annotations":{},"class":"write"}]}' ;;
+  search:slow) sleep 1; echo '{"ok":true,"hits":[],"instructions":{}}' ;;
   search:searchrefuse) echo '{"ok":false,"code":"mcp_workspace_untrusted","stage":"grant","cause":"enable linear here first","retryable":false}' ;;
   search:*) echo '{"ok":true,"hits":[{"server":"linear","tool":"list_issues","description":"List issues","class":"read"}],"instructions":{"linear":"save_* tools are upserts"}}' ;;
   describe:*) echo '{"ok":true,"tool":{"name":"list_issues","input_schema":{"type":"object"},"class":"read"}}' ;;
+  call:rows) echo '{"ok":true,"is_error":false,"content":[{"type":"text","text":"two rows"}],"structured":{"rows":[{"id":"ENG-1"},{"id":"ENG-2"}]},"bytes":60,"truncated":false,"spill_path":null}' ;;
+  call:longtext) echo '{"ok":false,"code":"mcp_text_needs_approval","stage":"grant","cause":"more than 1024 bytes","retryable":false}' ;;
+  check:unchecked) echo 'not json' ;;
+  check:invalid) echo '{"ok":false,"code":"mcp_arguments_invalid","stage":"validate","cause":"query has 0 bytes of text. Nothing was sent or charged.","retryable":false}' ;;
+  check:nopayer) echo '{"ok":true}' ;;
+  check:unknown) echo '{"ok":true,"payer":{"kind":"unknown","cause":"service_unreachable"}}' ;;
+  check:*) echo '{"ok":true,"payer":{"kind":"named","organization":"Harbor Lights Lab","org_id":"org_1","person":null}}' ;;
   call:drift) echo '{"ok":false,"code":"mcp_catalog_drift","stage":"call","cause":"digest cat-d1 no longer matches","retryable":false}' ;;
   call:garbage) echo 'not json' ;;
+  call:slow|run:slow) sleep 1; echo '{"ok":true,"content":[]}' ;;
   call:indoubt) echo '{"ok":false,"code":"mcp_call_in_doubt","stage":"call","cause":"stream dropped after send","retryable":false}' ;;
   run:scripterr) echo '{"ok":false,"code":"mcp_run_script_error","stage":"run","cause":"KeyError: missing-field\\nTraceback (script):\\n  line 2: raise KeyError","retryable":false}' ;;
   run:writeref) echo '{"ok":false,"code":"mcp_run_write_refused","stage":"run","cause":"save_issue is a write; use mcp_call","retryable":false}' ;;
@@ -52,7 +64,7 @@ case "$op:$mode" in
 esac
 "#;
 
-struct Fixture {
+pub(super) struct Fixture {
     dir: PathBuf,
     journal: FlagJournal,
     cause: i64,
@@ -65,7 +77,7 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    fn new(label: &str) -> Result<Self> {
+    pub(super) fn new(label: &str) -> Result<Self> {
         let dir = std::env::temp_dir().join(format!(
             "mcp-bridge-{label}-{}-{}",
             std::process::id(),
@@ -73,9 +85,7 @@ impl Fixture {
         ));
         std::fs::create_dir_all(&dir)?;
         let script = dir.join("fake-host");
-        std::fs::write(&script, FAKE_HOST.replace("@DIR@", dir.to_str().unwrap_or_default()))?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        crate::test_program::write_program(&script, &FAKE_HOST.replace("@DIR@", dir.to_str().unwrap_or_default()))?;
         std::fs::write(dir.join("mode"), "ok")?;
         let mut db = crate::journal::open(&dir)?;
         let tx = db.transaction()?;
@@ -94,12 +104,12 @@ impl Fixture {
         McpHost::program(self.dir.join("fake-host"))
     }
 
-    fn registry(&self) -> ToolRegistry {
+    pub(super) fn registry(&self) -> ToolRegistry {
         ToolRegistry::new(ToolSurface::Workspace).with_mcp_host(self.host())
     }
 
     /// lane:mcpinteg: bind a workspace (apart from the state dir) whose config enables linear.
-    fn enable_workspace_server(&self) -> Result<()> {
+    pub(super) fn enable_workspace_server(&self) -> Result<()> {
         let workspace = self.dir.join("workspace");
         std::fs::create_dir_all(&workspace)?;
         std::fs::write(workspace.join("synth-code.toml"), "[mcp.servers.linear]\nroles = [\"core\"]\n")?;
@@ -107,11 +117,11 @@ impl Fixture {
         self.with_db(|db| Ok(db.execute("UPDATE binding SET target=?1 WHERE id=1", [target]).map(|_| ())?))
     }
 
-    fn mode(&self, mode: &str) -> Result<()> {
+    pub(super) fn mode(&self, mode: &str) -> Result<()> {
         Ok(std::fs::write(self.dir.join("mode"), mode)?)
     }
 
-    fn log(&self) -> Vec<String> {
+    pub(super) fn log(&self) -> Vec<String> {
         self.lines("host.log")
     }
 
@@ -128,12 +138,12 @@ impl Fixture {
             .collect()
     }
 
-    fn with_db<R>(&self, work: impl FnOnce(&mut Connection) -> Result<R>) -> Result<R> {
+    pub(super) fn with_db<R>(&self, work: impl FnOnce(&mut Connection) -> Result<R>) -> Result<R> {
         let mut db = self.journal.db.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
         work(&mut db)
     }
 
-    fn count(&self, kind: &str) -> Result<i64> {
+    pub(super) fn count(&self, kind: &str) -> Result<i64> {
         self.with_db(|db| Ok(db.query_row("SELECT COUNT(*) FROM events WHERE run=? AND kind=?", params![RUN, kind], |r| r.get(0))?))
     }
 }
@@ -160,10 +170,10 @@ impl StepJournal for FlagJournal {
 }
 
 /// Step N answers with `script[N]` calls; `fail_at` makes that send fail once (a crash).
-struct Adapter {
-    script: Vec<String>,
-    requests: Vec<String>,
-    fail_at: Option<usize>,
+pub(super) struct Adapter {
+    pub(super) script: Vec<String>,
+    pub(super) requests: Vec<String>,
+    pub(super) fail_at: Option<usize>,
 }
 
 impl StepTransport for Adapter {
@@ -182,12 +192,12 @@ impl StepTransport for Adapter {
     }
 }
 
-fn mcp_call(call_id: &str, tool: &str, arguments: &str) -> String {
+pub(super) fn mcp_call(call_id: &str, tool: &str, arguments: &str) -> String {
     let args = serde_json::json!({"server": "linear", "tool": tool, "arguments_json": arguments}).to_string();
     serde_json::json!({"call_id": call_id, "name": "mcp_call", "arguments": args}).to_string()
 }
 
-async fn drive(fixture: &Fixture, registry: &ToolRegistry, adapter: &mut Adapter) -> Result<StepLoopOutcome> {
+pub(super) async fn drive(fixture: &Fixture, registry: &ToolRegistry, adapter: &mut Adapter) -> Result<StepLoopOutcome> {
     let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
     let turn = StepTurn {
         run: RUN,
@@ -256,6 +266,8 @@ async fn write_needs_a_card_and_a_denied_write_never_reaches_the_host() -> Resul
         Ok(db.query_row("SELECT body,digest FROM effects WHERE run=? AND id=?", params![RUN, effect_ids[0]], |r| Ok((r.get(0)?, r.get(1)?)))?)
     })?;
     let body: WriteBody = serde_json::from_str(&body)?;
+    let asked: serde_json::Value = serde_json::from_str(&adapter.requests[0])?;
+    assert_eq!(body.turn.as_deref(), asked["identity"].as_str());
     assert_eq!((body.server.as_str(), body.tool.as_str(), body.catalog_digest.as_str()), ("linear", "save_issue", "cat-d1"));
     assert_eq!(body.summary["kind"], "mcp_call");
     assert_eq!(body.identity, "https://mcp.linear.app/mcp");
@@ -291,14 +303,21 @@ async fn every_host_op_names_the_journaled_run_and_a_model_cannot() -> Result<()
     assert!(matches!(drive(&fixture, &registry, &mut adapter).await?, StepLoopOutcome::Finished(_)));
     let named = |op: &str| format!("{op} {RUN}");
     assert_eq!(fixture.callers(), ["search", "catalog", "call", "describe", "run"].map(named));
+    // Every call of the turn names it as the provider calls do. The servers line calls no tool.
+    let turn = serde_json::from_str::<serde_json::Value>(&adapter.requests[0])?["identity"].as_str().context("identity")?.to_owned();
+    let of_turn = |op: &str| format!("{op} {turn}");
+    assert_eq!(fixture.lines("turns.log")[0], "search ");
+    assert_eq!(fixture.lines("turns.log")[1..], ["catalog", "call", "describe", "run"].map(of_turn));
     let request: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fixture.dir.join("call.request"))?)?;
     assert_eq!(request["arguments"]["run"], "other-run");
     assert!(request.get("run").is_none(), "{request}");
     let body = to_raw_value(&json!({
         "server": "linear", "identity": "https://mcp.linear.app/mcp", "tool": "save_issue", "arguments": {"run": "other-run"},
         "summary": {}, "catalog_digest": "cat-d1", "role": "core", "workspace": fixture.dir,
+        "turn": "journal/run/turn-1",
     }))?;
-    assert!(deliver(&HostSource::Explicit(fixture.host()), "effect-run", body.get()).is_ok());
+    assert!(deliver(&HostSource::Explicit(fixture.host()), "effect-run", body.get(), None).is_ok());
+    assert_eq!(fixture.lines("turns.log").last().map(String::as_str), Some("call journal/run/turn-1"));
     assert_eq!(fixture.callers().last().map(String::as_str), Some("call effect-run"));
     Ok(())
 }
@@ -322,11 +341,11 @@ async fn in_doubt_write_is_never_retried() -> Result<()> {
     // An unreadable reply or the host's own in-doubt answer leaves the outcome unknown.
     for mode in ["garbage", "indoubt"] {
         fixture.mode(mode)?;
-        assert!(matches!(deliver(&source, RUN, &body), Err(ApplyFailure::InDoubt(_))), "{mode}");
+        assert!(matches!(deliver(&source, RUN, &body, None), Err(ApplyFailure::InDoubt(_))), "{mode}");
     }
     // A pre-send refusal is a definite, typed refusal.
     fixture.mode("drift")?;
-    let Err(ApplyFailure::Refused(error)) = deliver(&source, RUN, &body) else {
+    let Err(ApplyFailure::Refused(error)) = deliver(&source, RUN, &body, None) else {
         anyhow::bail!("drift must refuse");
     };
     assert_eq!(crate::tool_registry::effect_domain_code(&error), Some(ToolRefusalCode::Mcp(McpRefusalCode::McpCatalogDrift)));
@@ -411,12 +430,12 @@ async fn search_and_describe_run_through_the_host_phase() -> Result<()> {
     Ok(())
 }
 
-fn mcp_run(call_id: &str, script: &str) -> String {
+pub(super) fn mcp_run(call_id: &str, script: &str) -> String {
     let args = serde_json::json!({"server": "linear", "script": script}).to_string();
     serde_json::json!({"call_id": call_id, "name": "mcp_run", "arguments": args}).to_string()
 }
 
-const SCRIPT: &str = "a = linear.list_issues(team='SYN')\nprint('RUN-SUMMARY', len(a))";
+pub(super) const SCRIPT: &str = "a = linear.list_issues(team='SYN')\nprint('RUN-SUMMARY', len(a))";
 
 /// lane:mcprun: `mcp_run` takes the host-read path: pinned, run once outside the transaction,
 /// journaled, and a replay re-sends the journaled stdout without a second run.
@@ -523,7 +542,8 @@ fn run_arguments_are_strict_and_bounded() {
 #[test]
 fn run_op_migration_rebuilds_an_old_table_once() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
-    db.execute_batch(SCHEMA)?;
+    let legacy = SCHEMA.replace(",'run','plugin_discover','plugin_read'", "");
+    db.execute_batch(&legacy)?;
     let row = "INSERT INTO mcp_host_calls VALUES('r','t',0,?1,?2,'{}','d','/w','core','core',1)";
     db.execute(row, params!["c1", "call"])?;
     assert!(db.execute(row, params!["c2", "run"]).is_err(), "the v1 table refuses run");
@@ -630,7 +650,7 @@ async fn sideagent_mcp_is_strictly_read_only() -> Result<()> {
             tool: "list_issues".to_owned(),
             arguments: r#"{"team":"SYN"}"#.to_owned(),
         },
-        caller: Caller { run: RUN.to_owned(), workspace: workspace.clone(), role: "sideagent".to_owned() },
+        caller: Caller { run: RUN.to_owned(), workspace: workspace.clone(), role: "sideagent".to_owned(), turn: None },
         actor: "advisor".to_owned(),
     };
     let read_res = resolve(&fixture.journal, host.clone(), "turn-side", &read_req).await?;
@@ -647,7 +667,7 @@ async fn sideagent_mcp_is_strictly_read_only() -> Result<()> {
             tool: "save_issue".to_owned(),
             arguments: r#"{"title":"blocked"}"#.to_owned(),
         },
-        caller: Caller { run: RUN.to_owned(), workspace: workspace.clone(), role: "sideagent".to_owned() },
+        caller: Caller { run: RUN.to_owned(), workspace: workspace.clone(), role: "sideagent".to_owned(), turn: None },
         actor: "advisor".to_owned(),
     };
     let write_res = resolve(&fixture.journal, host.clone(), "turn-side", &write_req).await?;
@@ -665,6 +685,14 @@ async fn sideagent_mcp_is_strictly_read_only() -> Result<()> {
     };
     let core_res = resolve(&fixture.journal, host, "turn-side", &core_write).await?;
     assert!(matches!(core_res, Resolution::ProposeWrite { ref tool, .. } if tool == "save_issue"));
+
+    // A read that the host will not send without the person: a card for Core, a refusal for a side agent.
+    fixture.mode("longtext")?;
+    let side = resolve(&fixture.journal, fixture.host(), "turn-side", &read_req).await?;
+    assert!(matches!(side, Resolution::Settled { ref output, .. } if output.contains("mcp_text_needs_approval")));
+    let core_read = HostRequest { caller: Caller { role: "core".to_owned(), ..read_req.caller.clone() }, ..read_req };
+    let core = resolve(&fixture.journal, fixture.host(), "turn-side", &core_read).await?;
+    assert!(matches!(core, Resolution::ProposeWrite { ref tool, .. } if tool == "list_issues"));
     Ok(())
 }
 
@@ -794,5 +822,40 @@ fn plugin_read_wrong_argument_key_is_refused_and_exact_retry_proposes() -> Resul
         prepare_plugin_read(&stale, tools()?),
         Err(ToolRefusalCode::PluginBindingChanged),
     ));
+    Ok(())
+}
+
+#[cfg(not(feature = "public-edition"))]
+#[path = "paid_index_tests.rs"]
+mod paid_index_tests;
+
+#[test]
+fn lookup_requires_an_intact_private_reply_for_this_attempt() -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, symlink};
+    use std::io::Write;
+
+    let fixture = Fixture::new("receipt")?;
+    let path = fixture.dir.join("attempt-one");
+    let other = fixture.dir.join("attempt-two");
+    assert!(lookup(&path).is_none());
+    let write = |payload: &str| -> Result<()> {
+        let digest = Sha256::new().chain_update(b"attempt-one").chain_update(payload);
+        let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&path)?;
+        write!(file, "{:x}\n{payload}", digest.finalize())?;
+        Ok(())
+    };
+    write(r#"{"ok":true,"content":[],"is_error":false}"#)?;
+    assert!(matches!(lookup(&path), Some(Ok(_))));
+    std::fs::copy(&path, &other)?;
+    assert!(lookup(&other).is_none());
+    std::fs::remove_file(&other)?;
+    symlink(&path, &other)?;
+    assert!(lookup(&other).is_none());
+    write(r#"{"ok":false,"code":"mcp_timeout","stage":"call","cause":"lost"}"#)?;
+    assert!(lookup(&path).is_none());
+    write(r#"{"ok":false,"code":"mcp_server_disabled","stage":"grant","cause":"disabled"}"#)?;
+    assert!(matches!(lookup(&path), Some(Err(HostRefusal { code: McpRefusalCode::McpServerDisabled, .. }))));
+    std::fs::write(&path, b"partial")?;
+    assert!(lookup(&path).is_none());
     Ok(())
 }

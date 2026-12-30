@@ -7,6 +7,9 @@ import re
 import sys
 from pathlib import Path
 
+if sys.flags.isolated and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from rust_test_scope import scope_of
 
 ROOT = Path(__file__).resolve().parents[1]

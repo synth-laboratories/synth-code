@@ -3,60 +3,6 @@
 import AppKit
 import Darwin
 
-// What the notebook page may ask of an agent's tool. The page shows words that agents wrote, so the app reads
-// every such request before the worker does. A page can run a tool, use it, stop it and go back to an earlier
-// version. Writing or changing one is not here: that is the agent's proposal, which a person accepts elsewhere.
-enum NotebookWidgetRequest: String, CaseIterable {
-  case list, get, versions, refresh, restore, run, stop, call, press, send
-
-  static let domain = "widgets/"
-  private static let textBytesMax = 1_024
-
-  private var fields: Set<String> {
-    switch self {
-    case .list: return []
-    case .get, .versions, .stop: return ["widget_id"]
-    case .refresh: return ["widget_id", "expected_revision"]
-    case .restore: return ["widget_id", "restore_from", "project_revision"]
-    case .run: return ["widget_id", "code_revision"]
-    case .call: return ["widget_id", "panel", "call"]
-    case .press: return ["widget_id", "keys"]
-    case .send: return ["widget_id", "panel"]
-    }
-  }
-
-  // What a person does to the rows of a panel. Drafting a message is the script's part.
-  private static let callArguments: [String: Set<String>] = [
-    "filter": ["label", "min", "max"], "sort": ["by", "descending"], "select": ["row"],
-    "clear_filter": [], "clear_selection": [], "drop_draft": [],
-  ]
-
-  private static func isText(_ value: Any?) -> Bool {
-    guard let text = value as? String else { return false }
-    return !text.isEmpty && text.utf8.count <= textBytesMax && !text.contains("\0")
-  }
-
-  private static func isCall(_ value: Any?) -> Bool {
-    guard let call = value as? [String: Any],
-      Set(call.keys) == ["schema", "call_id", "data_revision", "method", "args"],
-      isText(call["schema"]), isText(call["call_id"]), isText(call["data_revision"]),
-      let method = call["method"] as? String, let names = callArguments[method],
-      let arguments = call["args"] as? [String: Any], names.isSuperset(of: arguments.keys)
-    else { return false }
-    return arguments.values.allSatisfy { $0 is NSNumber || isText($0) }
-  }
-
-  /// False for a request about an agent's tool that the page has no use for, or whose fields are not these.
-  static func admits(action: String, requestJSON: Data) -> Bool {
-    guard action.hasPrefix(domain) else { return true }
-    guard let method = Self(rawValue: String(action.dropFirst(domain.count))),
-      let request = try? JSONSerialization.jsonObject(with: requestJSON) as? [String: Any],
-      let params = request["params"] as? [String: Any], Set(params.keys) == method.fields
-    else { return false }
-    return params.allSatisfy { $0.key == "call" ? isCall($0.value) : isText($0.value) }
-  }
-}
-
 final class NotebookPersistentWorker: @unchecked Sendable {
   enum WorkerError: Error {
     case scriptUnavailable
@@ -71,7 +17,7 @@ final class NotebookPersistentWorker: @unchecked Sendable {
   private enum ReadOutcome { case line(Data), eof, timedOut, oversized }
 
   static let readOnlyOutlineActions: Set<String> = [
-    "search", "complete", "links", "backlinks", "today", "page",
+    "search", "complete", "links", "backlinks", "claims", "today", "page", "authors",
   ]
 
   static let readOnlyStudioActions: Set<String> = [
@@ -80,17 +26,18 @@ final class NotebookPersistentWorker: @unchecked Sendable {
     "threads/list", "threads/get", "threads/inbox", "threads/branch", "threads/paused_groups",
     "threads/plan_get", "threads/git_status", "threads/git_diff",
     "navigation/palette", "navigation/preview", "navigation/search", "navigation/pending_open",
-    "files/check", "files/compare", "files/read", "files/asset",
+    "files/check", "files/compare", "files/read", "files/asset", "files/image",
     "paper/inspect", "paper/builds", "paper/read", "paper/search", "paper/citations", "paper/pdf",
-    "paper/trace_evidence", "paper/engines",
-    "theory/declarations", "theory/list", "theory/get", "theory/local_modules",
+    "paper/trace_evidence", "paper/engines", "paper/macros",
+    "theory/declarations", "theory/list", "theory/get", "theory/reasons", "theory/local_modules",
     "theory/workspace", "theory/dependencies", "theory/obligations", "theory/nav", "theory/cascade_preview", "theory/freshness",
+    "theory/question",
     "widgets/list", "widgets/versions",
     "writeup/status", "writeup/preview", "writeup/open", "writeup/check",
     "evidence/list", "evidence/history", "evidence/inspect", "evidence/compare", "evidence/status",
     "evidence/inspect_package", "evidence/verify_portable",
     "experiment/compare", "experiment/comparison_status", "experiment/cell_history", "experiment/cell_status",
-    "experiment/compare_runs", "experiment/reactive_plan", "experiment/reactive_run_preview",
+    "experiment/cell_progress", "experiment/compare_runs", "experiment/reactive_plan", "experiment/reactive_run_preview",
     "review/list", "review/get", "review/compare", "review/three_way",
     "outline/block_discussions",
     "attention/summary",
@@ -138,6 +85,7 @@ final class NotebookPersistentWorker: @unchecked Sendable {
     let ok: Bool
     let error: String?
     let detail: String?
+    let inventory: NotebookInventoryProgress?
   }
 
   private let lock = NSLock()
@@ -202,10 +150,16 @@ final class NotebookPersistentWorker: @unchecked Sendable {
     requestJSON: Data,
     timeout: TimeInterval,
     maxReplyBytes: Int,
-    retryable: Bool? = nil
+    retryable: Bool? = nil,
+    inventoryProgress: ((NotebookInventoryProgress) -> Void)? = nil
   ) throws -> Data {
     if let code = Self.refusal(kind: kind, requestJSON: requestJSON) {
       throw WorkerError.refused(code: code, detail: nil)
+    }
+    if inventoryProgress != nil {
+      guard kind == "studio",
+            let action = (try? JSONDecoder().decode(RequestActionProbe.self, from: requestJSON))?.action,
+            NotebookInventoryProgress.actions.contains(action) else { throw WorkerError.protocolMismatch }
     }
     let allowPostWriteEOFRetry =
       retryable ?? Self.isRetryableRequest(kind: kind, requestJSON: requestJSON)
@@ -214,7 +168,8 @@ final class NotebookPersistentWorker: @unchecked Sendable {
     sequence &+= 1
     let requestID = "req-\(sequence)"
     let frame = try Self.encodeFrame(
-      id: requestID, kind: kind, project: project, requestJSON: requestJSON)
+      id: requestID, kind: kind, project: project, requestJSON: requestJSON,
+      inventoryProgress: inventoryProgress != nil)
     let deadline = DispatchTime.now().uptimeNanoseconds
       + UInt64(max(0.05, timeout) * 1_000_000_000)
 
@@ -241,13 +196,30 @@ final class NotebookPersistentWorker: @unchecked Sendable {
       }
 
       let readFD = outPipe.fileHandleForReading.fileDescriptor
+      if let reply = try readResponseLocked(from: readFD, requestID: requestID, deadline: deadline,
+                                            maxReplyBytes: maxReplyBytes, inventoryProgress: inventoryProgress) {
+        return reply
+      }
+      if attempt == 0 && allowPostWriteEOFRetry { continue }
+      throw WorkerError.terminatedUnexpectedly
+    }
+    throw WorkerError.terminatedUnexpectedly
+  }
+
+  /// Only an EOF before the first frame is eligible for a read-only retry.
+  private func readResponseLocked(
+    from readFD: Int32, requestID: String, deadline: UInt64, maxReplyBytes: Int,
+    inventoryProgress: ((NotebookInventoryProgress) -> Void)?
+  ) throws -> Data? {
+    var stream = NotebookInventoryProgress.Stream()
+    while true {
       let lineData: Data
       switch readLineLocked(from: readFD, deadline: deadline, maxBytes: maxReplyBytes) {
       case .line(let data):
         lineData = data
       case .eof:
         terminateLocked()
-        if attempt == 0 && allowPostWriteEOFRetry { continue }
+        if stream.last == nil { return nil }
         throw WorkerError.terminatedUnexpectedly
       case .timedOut:
         terminateLocked()
@@ -271,6 +243,18 @@ final class NotebookPersistentWorker: @unchecked Sendable {
         terminateLocked()
         throw WorkerError.protocolMismatch
       }
+      if let progress = header.inventory {
+        guard let inventoryProgress, header.ok, lineData.count <= 256,
+              let frame = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+              Set(frame.keys) == ["id", "ok", "inventory"],
+              let fields = frame["inventory"] as? [String: Any], Set(fields.keys) == ["visited", "files"],
+              stream.accept(progress) else {
+          terminateLocked()
+          throw WorkerError.protocolMismatch
+        }
+        inventoryProgress(progress)
+        continue
+      }
       if !header.ok {
         throw WorkerError.refused(
           code: header.error ?? "local_action_unconfirmed",
@@ -278,14 +262,14 @@ final class NotebookPersistentWorker: @unchecked Sendable {
       }
       return lineData
     }
-    throw WorkerError.terminatedUnexpectedly
   }
 
   private static func encodeFrame(
     id: String,
     kind: String,
     project: String,
-    requestJSON: Data
+    requestJSON: Data,
+    inventoryProgress: Bool
   ) throws -> Data {
     let encoder = JSONEncoder()
     let idData = try encoder.encode(id)
@@ -298,6 +282,7 @@ final class NotebookPersistentWorker: @unchecked Sendable {
     frame.append(kindData)
     frame.append(contentsOf: ",\"project\":".utf8)
     frame.append(projectData)
+    if inventoryProgress { frame.append(contentsOf: ",\"inventory_progress\":true".utf8) }
     frame.append(contentsOf: ",\"request\":".utf8)
     frame.append(requestJSON)
     frame.append(contentsOf: "}\n".utf8)
@@ -599,8 +584,10 @@ final class NotebookWorkerRegistry: @unchecked Sendable {
       "PATH": "/usr/bin:/bin",
       "LANG": "en_US.UTF-8",
     ]
-    env["SYNTH_CODE_HOME"] = NotebookRuntimeConfig.synthCodeHome(
-      environment: ProcessInfo.processInfo.environment, hostHome: FileManager.default.homeDirectoryForCurrentUser)?.path
+    let resources = script.deletingLastPathComponent().deletingLastPathComponent()
+    env["SYNTH_CODE_HOME"] = NotebookRuntimeConfig.synthCodeHome(resources: resources)?.path
+    env[NotebookRuntimeConfig.rulesHomeKey] = (NotebookRuntimeConfig.namedHome(resources: resources)
+      ?? FileManager.default.homeDirectoryForCurrentUser).path
     return worker(
       python: resolvedPython,
       script: script,
@@ -610,7 +597,9 @@ final class NotebookWorkerRegistry: @unchecked Sendable {
   }
 
   static func verifyPrivateDirectory(_ url: URL) throws -> URL {
-    let targetPath = url.standardizedFileURL.path
+    // Foundation can shorten /private/tmp to /tmp. Compare the supplied path
+    // directly with realpath so canonical private directories stay usable.
+    let targetPath = url.path
     var info = Darwin.stat()
     guard Darwin.lstat(targetPath, &info) == 0 else {
       throw NotebookPersistentWorker.WorkerError.refused(
@@ -725,6 +714,7 @@ struct NotebookBridge: Sendable {
       switch self {
       case .refused(let code):
         switch code {
+        case "claim_records_unreadable": return "Claim records unreadable"
         case "stale_project_revision", "project_changed": return "Notebook changed on disk"
         case "missing_project": return "Notebook unavailable"
         case "unsupported_project_version": return "Notebook version needs review"
@@ -764,7 +754,8 @@ struct NotebookBridge: Sendable {
 
   func run(_ request: NotebookRequest) throws -> NotebookResponse {
     guard request.project == project else { throw Failure.refused("project_changed") }
-    let bytes = try JSONEncoder().encode(request)
+    var bytes = try JSONEncoder().encode(request)
+    if bytes.count > 1_048_576, request.copied != nil { bytes = try JSONEncoder().encode(request.withoutOrigins) }
     guard bytes.count <= 1_048_576 else { throw Failure.refused("request_too_large") }
     let active: NotebookPersistentWorker
     do {

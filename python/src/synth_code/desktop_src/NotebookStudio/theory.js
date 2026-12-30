@@ -32,9 +32,10 @@ function epistemicStrip(h, status, summary, said = "") {
   })();
   const correspondenceBadge = (() => {
     if (correspondence.state === "agrees") {
-      return ["Correspondence: agrees", correspondence.project_changed ? "warn" : "good"];
+      return ["Correspondence: agrees", "good"];
     }
     if (correspondence.state === "disagrees") return ["Correspondence: disagrees", "bad"];
+    if (correspondence.state === "stale") return ["Correspondence: stale", "warn"];
     if (correspondence.state === "uncertain") return ["Correspondence: uncertain", "warn"];
     return ["Correspondence: unreviewed", "warn"];
   })();
@@ -75,6 +76,7 @@ function unapprovedCheck(preview, history) {
   const files = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(path => before[path] !== after[path]);
   return [
     ["Lean changed", ["tool", "tool_digest", "lean_project"].every(same) ? [] : [preview.tool || "Lean"]],
+    ["Second kernel changed", same("second_kernel") ? [] : [preview.second_kernel ? "Nanoda" : "None"]],
     ["Allowed axioms changed", same("allowed_axioms") ? [] : preview.allowed_axioms],
     ["Files changed", files],
     ["Compile order changed", same("dependencies") ? [] : preview.dependencies || []],
@@ -137,7 +139,7 @@ function dependencyTreeSection(h, status, button, row, show, graph) {
 }
 
 function obligationsPart(ui, obligations) {
-  const {h, status, button, row, show, ask} = ui;
+  const {h, status, button, row, show} = ui;
   if (!obligations || !obligations.counts) return null;
   const counts = obligations.counts;
   const byKind = counts.by_kind || {};
@@ -159,18 +161,8 @@ function obligationsPart(ui, obligations) {
         item.file && item.line
           ? button(item.file + " · L" + item.line, () => show("source", {path: item.file, line: item.line}), "quiet")
           : null,
-        item.status === "open" && item.file
-          ? button("Ask", () => ask({
-              kind: "theorem",
-              target_id: item.file,
-              excerpt: item.label,
-              filters: {
-                declaration: item.declaration || "",
-                file: item.file,
-                line: item.line || 0,
-                obligations: item.label,
-              },
-            }), "quiet")
+        item.status === "open" && item.file && item.declaration
+          ? button("Ask", () => NotebookProofAsk.declaration(ui, {file: item.file, name: item.declaration}, null, item.label), "quiet")
           : null
       ))) : status("No open obligations"));
 }
@@ -201,26 +193,8 @@ function stalenessPart(ui, preview, runPreview) {
         button(m.file + " · L" + m.line, () => show("paper", {file: m.file, line: m.line}), "quiet")))) : null);
 }
 
-function askObligation(ask, decl, summary, fallbackObligations) {
-  const axioms = summary?.axioms?.verified ? [...summary.axioms.reported] : [];
-  const obligations = String(fallbackObligations || summary?.question_scope?.obligations || "").trim();
-  return ask({
-    kind: "theorem",
-    target_id: decl.file,
-    excerpt: decl.statement,
-    filters: {
-      declaration: decl.name,
-      sha256: decl.source_digest,
-      file: decl.file,
-      line: decl.line,
-      axioms,
-      obligations,
-    },
-  });
-}
-
 async function notebookProofPlan(ui, claim, declaration, invalidate) {
-  const {root,state,call,h,button,field,input,select,row,card,status,detail,ask,show,refresh} = ui;
+  const {root,state,call,h,button,field,input,select,row,card,status,detail,show,refresh} = ui;
   const record = await call("theory/notes",{block_id:claim.id});
   const key = "proof-plan-"+claim.id;
   const saved = await ui.loadDraft(key);
@@ -255,13 +229,15 @@ async function notebookProofPlan(ui, claim, declaration, invalidate) {
     await save({link:{
       role:state.role || "target",file:declaration.file,name:declaration.name,
       statement:declaration.statement,source_digest:declaration.source_digest,
+      ...(state.role==="witness" ? NotebookWitness.link(state,record.links) : {}),
     }});
   };
   const relink = async target => {
     const live = await call("theory/resolve",{file:target.file,name:target.name});
     if (target.current_statement && live.statement !== target.current_statement) throw Error("Source changed again");
     await save({replaces:target.id,link:{role:target.role,file:live.file,name:live.name,
-      statement:live.statement,source_digest:live.source_digest}});
+      statement:live.statement,source_digest:live.source_digest,
+      ...(target.witness_of ? {witness_of:target.witness_of} : {})}});
   };
   const editor = h("details",{open:!!saved || !!state.planOpen,
       ontoggle:event=>{state.planOpen=event.target.open;}},
@@ -299,6 +275,7 @@ async function notebookProofPlan(ui, claim, declaration, invalidate) {
       row(status(roles.find(([key])=>key===target.role)?.[1] || target.role),word),
       strip,
       row(h("strong",{},target.name),h("span",{class:"small mono"},target.file+" · L"+target.line)),
+      target.witness_of ? h("span",{class:"small muted"},"Witness of "+target.witness_of.name) : null,
       h("pre",{class:"code"},target.statement),
       target.current_statement ? h("div",{class:"stack"},h("span",{class:"small muted"},"Now in the file"),
         h("pre",{class:"code"},target.current_statement)) : null,
@@ -313,10 +290,11 @@ async function notebookProofPlan(ui, claim, declaration, invalidate) {
       }):null,
       target.state==="current" ? button("Open Lean source",()=>show("source",{path:target.file,line:target.line}),"quiet"):null,
       target.state==="current" ? button("Ask agent about obligation",()=>
-        askObligation(ask,target,target.epistemic_summary,draft.notes.obligations),"quiet"):null,
+        NotebookProofAsk.declaration(ui,target,target.epistemic_summary,draft.notes.obligations),"quiet"):null,
       button("Unlink",()=>save({unlink:target.id}),"quiet"))))));
   return {
-    controls: declaration ? row(field("Role",select(roles,state.role || "target",value=>{state.role=value;})),
+    controls: declaration ? row(field("Role",select(roles,state.role || "target",value=>{state.role=value;void refresh();})),
+      state.role==="witness" ? NotebookWitness.picker(ui,state,record.links) : null,
       button("Link to claim",link)) : null,
     notes: draft.notes,
     links: record.links,
@@ -326,7 +304,7 @@ async function notebookProofPlan(ui, claim, declaration, invalidate) {
 
 Studio.register('theory', async function render(ui) {
   const {root, state, selection, project, call, h, button, field, input, select, row, card, status,
-    detail, ask, show, refresh, navigate, uid, notice} = ui;
+    detail, show, refresh, navigate, uid, notice} = ui;
   const {menu, part} = NotebookParts;
   const savedKeys=["claim","lastPage","lastSelection","file","name","dependencies","receiptId","role",
     "timeLimit"];
@@ -343,7 +321,7 @@ Studio.register('theory', async function render(ui) {
   }
   const files = project.files.filter(path => path.endsWith('.lean'));
   const claims = project.pages.flatMap(page => (page.blocks || []).map(block => ({
-    id: block.id, page: page.id, label: page.title + ' · ' + block.text.slice(0, 70),
+    id: block.id, page: page.id, label: page.title + ' · ' + NotebookMath.line(block.text).slice(0, 70),
     text: block.text
   })));
   const nextClaim=NotebookClaim.resolve(project,selection,state,state.claim);
@@ -472,11 +450,13 @@ Studio.register('theory', async function render(ui) {
   const history = (await call('theory/list')).receipts
     .sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
   if (!ui.active()) return;
+  const attempts = await NotebookAttempts.load(ui);
+  if (!ui.active()) return;
   const nav = (await call('theory/nav', claim ? {block_id: claim.id} : {})) || {};
   words.push(...proofPlan?.words ?? []);
   elsewhere.setAttribute('data-return', '');
   if (!ui.active()) return;
-  let targetSummary = null, targetReceipt = null;
+  let targetSummary = null, targetReceipt = null, targetChautauqua = null;
   if (target) {
     const linked = (proofPlan?.links || []).find(item => item.file === target.file && item.name === target.name);
     const matchedReceipt = history.find(item =>
@@ -493,6 +473,14 @@ Studio.register('theory', async function render(ui) {
       });
       if (!ui.active()) return;
       targetSummary = resolved.epistemic_summary || null;
+      targetChautauqua = resolved.chautauqua || null;
+    }
+    if (!targetChautauqua && typeof NotebookChautauqua !== 'undefined') {
+      const ch = await call('theory/chautauqua_summary', {
+        file: target.file, name: target.name, ...(claim ? {block_id: claim.id} : {}),
+      });
+      if (!ui.active()) return;
+      targetChautauqua = ch || null;
     }
   }
   const runCheck = async (requested, preview) => {
@@ -541,9 +529,10 @@ Studio.register('theory', async function render(ui) {
         !claim ? status('No claim selected', 'warn') : state.preview ? null : check,
       h('span', {class: 'edits'}, button('Open Lean source · L' + target.line, () => show('source', {path: target.file, line: target.line}), 'quiet'),
       menu(ui, 'Proof actions', [
-        {label: 'Ask agent about obligation', run: () => askObligation(ask, target, targetSummary, proofPlan?.notes?.obligations)},
+        {label: 'Ask agent about obligation', run: () => NotebookProofAsk.declaration(ui, target, targetSummary, proofPlan?.notes?.obligations)},
         {label: 'Refresh', run: reread}]))) : button('Refresh', reread, 'quiet'),
     strip,
+    typeof NotebookChautauqua !== 'undefined' ? NotebookChautauqua.statusStrip(h, status, button, show, targetChautauqua) : null,
     sourceItem?.has_sorry ? status('sorry · L' + (sourceItem.sorry_lines || []).join(','), 'bad') :
       sourceItem ? proofState(status, sourceItem) : null));
   if (targetSummary) words.push({file: target.file, receipt: targetReceipt, takeBack() {
@@ -571,7 +560,7 @@ Studio.register('theory', async function render(ui) {
           h('li', {class: 'mono'}, path)))) : null,
       detail('Pinned inputs', {
         statement: preview.target.statement, files: preview.source_digests,
-        tool: preview.tool, toolDigest: preview.tool_digest,
+        tool: preview.tool, toolDigest: preview.tool_digest, secondKernel: preview.second_kernel,
         dependencies: preview.dependencies, leanProject: preview.lean_project,
         axioms: preview.allowed_axioms, revision: preview.project_revision
       })));
@@ -590,8 +579,11 @@ Studio.register('theory', async function render(ui) {
     const original=claims.find(item=>item.id===receipt.preview.block_id);
     const matches=receipt.preview.target.source_digest===target?.source_digest &&
       receipt.preview.target.name===target?.name && receipt.preview.target.file===target?.file &&
-      receipt.preview.block_id===claim?.id && !receipt.project_changed && receipt.source_state==="current";
+      receipt.preview.block_id===claim?.id && !receipt.claim_changed && receipt.source_state==="current";
     const exactPin=(project.evidence || []).findLast(pin=>pin.kind==="formal" && pin.run_id===receipt.receipt_id);
+    // A pin follows the declaration's role and a later review. A withdrawn pin stays withdrawn.
+    const pinned=exactPin && (exactPin.withdrawn || exactPin.relation===receipt.evidence_relation &&
+      (!receipt.evidence_review || exactPin.review===receipt.evidence_review));
     const askTarget = receipt.source_state === 'current'
       ? receipt.preview.target
       : (target && target.file === receipt.preview.target.file && target.name === receipt.preview.target.name ? target : null);
@@ -605,27 +597,30 @@ Studio.register('theory', async function render(ui) {
         receipt.source_state !== 'unavailable' ? button('Open Lean source · L' + receipt.preview.target.line,
           () => show('source', {path: receipt.preview.target.file, line: receipt.preview.target.line}), 'quiet') : null,
         askTarget ? button('Ask agent about obligation',
-          () => askObligation(ask, askTarget, receipt.epistemic_summary, proofPlan?.notes?.obligations), 'quiet') : null,
+          () => NotebookProofAsk.declaration(ui, askTarget, receipt.epistemic_summary, proofPlan?.notes?.obligations), 'quiet') : null,
         original ? button("Open linked claim",()=>navigate(original.page,original.id),"quiet") : status("Claim unavailable","warn")),
       row(receipt.compiler_version ? h('span', {class: 'small', title: receipt.compiler_version},
           /^Lean \(version ([^,)]+)/.exec(receipt.compiler_version)?.[1].replace(/^/, 'Lean ') ?? receipt.compiler_version) : null,
+        NotebookSecondKernel.badge(status, receipt),
         Number.isFinite(receipt.elapsed_seconds) ? status(receipt.elapsed_seconds.toFixed(1)+" s") : null,
         exactPin ? button("Pinned evidence",()=>show("evidence",{revision:exactPin.revision}),"quiet") : null),
       receipt.verified_statement ? matches ? detail('Statement in Lean', receipt.verified_statement) :
         h('pre', {class: 'code'}, receipt.verified_statement) : null,
+      receipt.assumptions ? NotebookWitness.shown(ui, receipt) : null,
       receipt.axioms && !matches ? field('Axioms', h('div', {class: 'row'},
         receipt.axioms.length ? receipt.axioms.map(axiom => h('span', {class: 'pill'}, axiom)) :
           h('span', {class: 'muted'}, 'None reported'))) : null,
-      ...locations(receipt),
+      ...(receipt.errors?.length ? NotebookProofAsk.errors(ui, receipt) : locations(receipt)),
       detail('Diagnostics', receipt.diagnostics || ''),
+      receipt.second_kernel ? detail('Second kernel', receipt.second_kernel) : null,
       detail('Original selection', receipt.preview),
       receipt.status === 'checked' ? button('Promote', () => show('review', {promotion: {
         source: 'proof:' + receipt.receipt_id, text: receipt.verified_statement || receipt.preview.target.statement,
         author: state.author || ''}}), 'quiet') : null,
-      receipt.status === 'checked' && matches && !exactPin ?
+      receipt.status === 'checked' && matches && !pinned ?
         field('Evidence author', input(state.author || '', 'Name', value => state.author = value)) : null,
-      receipt.status === 'checked' && matches && !exactPin ?
-        button('Pin formal evidence', async () => {
+      receipt.status === 'checked' && matches && !pinned ?
+        button(exactPin ? 'Update pin' : 'Pin formal evidence', async () => {
           const author = state.author || '';
           await call('theory/pin', {receipt_id: receipt.receipt_id, author});
           notice('Formal evidence pinned');
@@ -665,7 +660,10 @@ Studio.register('theory', async function render(ui) {
     h('span', {class: 'mono'}, path)));
   if (proofPlan?.controls) conjecture.append(proofPlan.controls);
   root.append(conjecture, planning);
+  const chautauquaBody = typeof NotebookChautauqua !== 'undefined'
+    ? NotebookChautauqua.chautauquaContent(ui, target, claim, targetChautauqua, reread) : null;
   root.append(...[
+    chautauquaBody ? part(ui, 'chautauqua', 'Chautauqua Lite', chautauquaBody.summaryLabel, ...chautauquaBody.sections) : null,
     obligationsPart(ui, nav.obligations),
     part(ui, 'dependencies', 'Dependencies', dependencies.length ? dependencies.length + ' chosen' : 'From imports',
       workspaceStrip(h, status, nav.workspace),
@@ -691,14 +689,9 @@ Studio.register('theory', async function render(ui) {
       });
       await refresh();
     }) : null].filter(Boolean));
-  root.append(part(ui, 'history', 'Check history', String(history.length), history.length ? h('div', {class: 'list'}, history.map(receipt =>
-    h('div', {class: 'item'}, row(
-      status(outcome(receipt), tone(receipt.status)),
-      receipt.status==='in_doubt' && state.running?.approval_digest!==receipt.receipt_id ?
-        button("Cancel check",()=>cancelCheck(receipt.receipt_id,receipt.preview),"quiet"):null,
-      button(receipt.preview.target.name, () => {
-        state.receiptId = receipt.receipt_id; state.historical = null;
-        state.author="";state.rationale="";state.correspondence="uncertain";
-        refresh();
-      }, 'quiet'))))) : status('No checks')));
+  root.append(part(ui, 'history', 'Check history', String(history.length),
+    ...NotebookAttempts.list(ui, history, attempts, {outcome, tone, cancel: cancelCheck, open: receiptId => {
+      Object.assign(state, {receiptId, historical: null, author: "", rationale: "", correspondence: "uncertain"});
+      return refresh();
+    }})));
 });

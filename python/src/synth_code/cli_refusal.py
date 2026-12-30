@@ -5,18 +5,58 @@ import argparse
 import json
 import sys
 from collections.abc import Iterable, Mapping
-from difflib import get_close_matches
 from types import MappingProxyType
 from typing import Final, NoReturn
 
 from .labels import code_words, known_refusal
 from .terminal_output import print_text
 
-__all__ = ["CommandParser", "print_error", "refusal_sentence"]
+__all__ = ["CliInputError", "CommandParser", "print_error", "refusal_sentence"]
+
+
+class CliInputError(Exception):
+    """Typed refusal for invalid CLI boundary inputs (missing paths, bad flags, etc.)."""
+
+    def __init__(
+        self,
+        code: str,
+        detail: str,
+        *,
+        hint: str | None = None,
+        ids: dict[str, object] | None = None,
+        exit_code: int = 2,
+        plain: bool = False,
+    ):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.hint = hint
+        self.ids = ids
+        self.exit_code = exit_code
+        self.plain = plain
+
+    def plain_text(self) -> str:
+        """The refusal as plain sentences, without its internal code (SYN-6701)."""
+        return self.detail + (" " + self.hint if self.hint else "")
+
+    def payload(self) -> dict[str, object]:
+        body: dict[str, object] = {
+            "code": self.code,
+            "service": "synth-code-cli",
+            "stage": "cli",
+            "detail": self.detail,
+        }
+        if self.hint:
+            body["hint"] = self.hint
+        if self.ids:
+            body["ids"] = self.ids
+        return body
 
 
 # The next step of a refusal whose sender names none.
-_NEXT: Final[Mapping[str, str]] = MappingProxyType({"alpha_sign_in_required": "synth-code login"})
+_NEXT: Final[Mapping[str, str]] = MappingProxyType({
+    "alpha_sign_in_required": "synth-code login", "core_sign_in_required": "synth-code login",
+})
 
 
 def _sentence(text: str) -> str:
@@ -37,13 +77,28 @@ def refusal_sentence(error: Mapping[str, object]) -> str:
     return _sentence(said) if follow is None else f"{_sentence(said)}\n  {follow}"
 
 
+def _safe_fields(value: object) -> object:
+    """Normalize JSON sequences and scrub keys before redacting named values."""
+    from .redact import redact
+
+    if isinstance(value, Mapping):
+        return {redact(k)[0] if isinstance(k, str) else k: _safe_fields(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_safe_fields(item) for item in value]
+    return value
+
+
 def print_error(error: Mapping[str, object], *, words: str | None = None, as_json: bool | None = None) -> None:
     """Print one refusal to standard error. Without AS_JSON the `--json` of the command line decides."""
+    from .redact import redact, redact_value
+
+    safe_error = redact_value(_safe_fields(error))
     wants_json = "--json" in sys.argv[1:] if as_json is None else as_json
     if wants_json or not sys.stderr.isatty():
-        print(json.dumps({"error": error}), file=sys.stderr)
+        print(json.dumps({"error": safe_error}), file=sys.stderr)
     else:
-        print_text(refusal_sentence(error) if words is None else words, file=sys.stderr)
+        message = refusal_sentence(safe_error) if words is None else words
+        print_text(redact(message)[0], file=sys.stderr)
 
 
 _CHOICES_SHOWN = 5
@@ -73,6 +128,8 @@ class CommandParser(argparse.ArgumentParser):
             super()._check_value(action, value)
             return
         choices = [str(choice) for choice in action.choices]
+        from difflib import get_close_matches
+
         near = get_close_matches(str(value), choices, n=1)
         what = "command" if isinstance(action, argparse._SubParsersAction) else _name(action)
         raise argparse.ArgumentError(None, f"unknown {what}: {value} · " + (f"{near[0]}?" if near else listed_choices(choices)))

@@ -34,9 +34,21 @@ def _check_cursor(cursor: str | None, seen: set[str], label: str) -> str | None:
     return cursor
 
 
+def _append_metadata(items: list[dict[str, Any]], item: dict[str, Any], used: int) -> int:
+    size = len(json.dumps(item, ensure_ascii=True).encode())
+    if size > LIMITS.mcp_schema_bytes_max:
+        raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "listing entry over mcp_schema_bytes_max")
+    used += size + 2
+    if used > LIMITS.mcp_host_stdout_bytes_max or len(items) >= LIMITS.mcp_catalog_tools_max:
+        raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "listing exceeds metadata limit")
+    items.append(item)
+    return used
+
+
 async def list_resources(session: ClientSession, timeout: float) -> list[dict[str, Any]]:
     """Every page of `resources/list`, bounded by catalog page, item and cursor caps."""
     items: list[dict[str, Any]] = []
+    used = 0
     seen: set[str] = set()
     cursor: str | None = None
     for _page in range(LIMITS.mcp_catalog_pages_max):
@@ -44,9 +56,7 @@ async def list_resources(session: ClientSession, timeout: float) -> list[dict[st
         with anyio.fail_after(timeout):
             result = await session.list_resources(params=params)
         for resource in result.resources:
-            items.append(resource.model_dump(mode="json", by_alias=True, exclude_none=True))
-        if len(items) > LIMITS.mcp_catalog_tools_max:
-            raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "resources over mcp_catalog_tools_max items")
+            used = _append_metadata(items, resource.model_dump(mode="json", by_alias=True, exclude_none=True), used)
         cursor = _check_cursor(result.nextCursor, seen, "resources/list")
         if cursor is None:
             return items
@@ -89,6 +99,7 @@ async def read_resource(
 async def list_prompts(session: ClientSession, timeout: float) -> list[dict[str, Any]]:
     """Every page of `prompts/list`, bounded by catalog page, item and cursor caps."""
     items: list[dict[str, Any]] = []
+    used = 0
     seen: set[str] = set()
     cursor: str | None = None
     for _page in range(LIMITS.mcp_catalog_pages_max):
@@ -96,9 +107,7 @@ async def list_prompts(session: ClientSession, timeout: float) -> list[dict[str,
         with anyio.fail_after(timeout):
             result = await session.list_prompts(params=params)
         for prompt in result.prompts:
-            items.append(prompt.model_dump(mode="json", by_alias=True, exclude_none=True))
-        if len(items) > LIMITS.mcp_catalog_tools_max:
-            raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "prompts over mcp_catalog_tools_max items")
+            used = _append_metadata(items, prompt.model_dump(mode="json", by_alias=True, exclude_none=True), used)
         cursor = _check_cursor(result.nextCursor, seen, "prompts/list")
         if cursor is None:
             return items
@@ -141,6 +150,7 @@ async def get_prompt(
     if len(body) > LIMITS.mcp_result_bytes_max:
         head = body[: LIMITS.mcp_result_head_bytes].decode("utf-8", errors="ignore")
         response.update(
+            description=description.encode()[: min(2048, LIMITS.mcp_result_head_bytes)].decode(errors="ignore"),
             messages=[{"role": "assistant", "content": {"type": "text", "text": head}}],
             truncated=True,
             spill_path=spill(home, server, body),

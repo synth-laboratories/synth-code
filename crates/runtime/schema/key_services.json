@@ -1,0 +1,42 @@
+{
+ "schema": "synth.key-services.v1",
+ "services": [
+  {"id": "github", "name": "GitHub", "host": "api.github.com", "header": "Authorization", "prefix": "Bearer ",
+   "environment": {"GITHUB_API_URL": "{route}", "GITHUB_TOKEN": "{stand_in}"},
+   "actions": [
+    {"id": "read", "words": "read code, issues and pull requests", "scope": "repo", "body": "none", "requests": [
+     "GET /repos/{repo}", "GET /repos/{repo}/contents", "GET /repos/{repo}/contents/**", "GET /repos/{repo}/branches",
+     "GET /repos/{repo}/commits", "GET /repos/{repo}/commits/*", "GET /repos/{repo}/releases", "GET /repos/{repo}/issues",
+     "GET /repos/{repo}/issues/*", "GET /repos/{repo}/issues/*/comments", "GET /repos/{repo}/pulls", "GET /repos/{repo}/pulls/*",
+     "GET /repos/{repo}/pulls/*/files", "GET /repos/{repo}/actions/runs", "GET /repos/{repo}/actions/runs/*"]},
+    {"id": "issue", "words": "open issues", "scope": "repo", "body": "any", "requests": ["POST /repos/{repo}/issues"]},
+    {"id": "comment", "words": "comment on issues and pull requests", "scope": "repo", "body": "any",
+     "requests": ["POST /repos/{repo}/issues/*/comments"]},
+    {"id": "pull", "words": "open pull requests", "scope": "repo", "body": "any", "requests": ["POST /repos/{repo}/pulls"]}]},
+  {"id": "openai", "name": "OpenAI", "host": "api.openai.com", "header": "Authorization", "prefix": "Bearer ",
+   "environment": {"OPENAI_BASE_URL": "{route}/v1", "OPENAI_API_KEY": "{stand_in}"},
+   "actions": [
+    {"id": "ask", "words": "ask its models, which spends money", "scope": "none", "body": "model", "requests": [
+     "GET /v1/models", "POST /v1/responses", "POST /v1/chat/completions", "POST /v1/embeddings"]}]},
+  {"id": "anthropic", "name": "Anthropic", "host": "api.anthropic.com", "header": "x-api-key", "prefix": "",
+   "environment": {"ANTHROPIC_BASE_URL": "{route}", "ANTHROPIC_API_KEY": "{stand_in}"},
+   "actions": [
+    {"id": "ask", "words": "ask its models, which spends money", "scope": "none", "body": "model", "requests": [
+     "GET /v1/models", "POST /v1/messages", "POST /v1/messages/count_tokens"]}]},
+  {"id": "openrouter", "name": "OpenRouter", "host": "openrouter.ai", "header": "Authorization", "prefix": "Bearer ",
+   "environment": {"OPENROUTER_BASE_URL": "{route}/api/v1", "OPENROUTER_API_KEY": "{stand_in}"},
+   "actions": [
+    {"id": "ask", "words": "ask its models, which spends money", "scope": "none", "body": "model", "requests": [
+     "GET /api/v1/models", "POST /api/v1/chat/completions"]}]},
+  {"id": "reflection", "name": "Reflection AI", "host": "api.reflection.ai", "header": "Authorization", "prefix": "Bearer ",
+   "environment": {"REFLECTION_BASE_URL": "{route}/openai/v1", "REFLECTION_API_KEY": "{stand_in}"},
+   "actions": [
+    {"id": "ask", "words": "ask its models, which spends money", "scope": "none", "body": "model", "requests": [
+     "GET /openai/v1/models", "POST /openai/v1/chat/completions"]}]},
+  {"id": "xai", "name": "xAI", "host": "api.x.ai", "header": "Authorization", "prefix": "Bearer ",
+   "environment": {"XAI_BASE_URL": "{route}/v1", "XAI_API_KEY": "{stand_in}"},
+   "actions": [
+    {"id": "ask", "words": "ask its models, which spends money", "scope": "none", "body": "model", "requests": [
+     "GET /v1/models", "POST /v1/responses", "POST /v1/chat/completions"]}]}
+ ]
+}

@@ -20,6 +20,154 @@ CREATE TABLE IF NOT EXISTS pending_settings(
 pub(crate) const SETTINGS_QUEUED: &str = "settings.queued";
 pub(crate) const SETTINGS_APPLIED: &str = "settings.applied";
 
+/// A held change uses its exact selection. Otherwise a click is bound to the
+/// context the owner inspected, never to a later turn, effort or checkpoint.
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum CompactTarget {
+    Effort { turn: String, queued_seq: i64 },
+    Context { turn: String, context_seq: i64 },
+}
+
+pub(crate) const CHECKPOINT_FORCED: &str = "step.checkpoint_forced";
+
+/// The newest held selection on this route, if it still differs from the live effort.
+pub(crate) fn queued_seq(db: &rusqlite::Connection, run: &str) -> Result<Option<i64>> {
+    let latest: Option<(i64, String)> = db.query_row(
+        "SELECT seq,kind FROM events WHERE run=? AND kind IN (?,?)
+         AND json_extract(payload,'$.role')='core' ORDER BY seq DESC LIMIT 1",
+        params![run, SETTINGS_QUEUED, SETTINGS_APPLIED],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((seq, kind)) = latest else { return Ok(None) };
+    if kind != SETTINGS_QUEUED {
+        return Ok(None);
+    }
+    let (_, profile) = crate::profiles::load_active(db, run)?;
+    let provider = profile.assignment(db, run, "core")?.0;
+    let outcome = crate::models::selection_outcome(db, run, "core", provider)?;
+    Ok((outcome == crate::effort_policy::SettingsOutcome::Queued).then_some(seq))
+}
+
+pub(crate) fn forced(db: &rusqlite::Connection, run: &str, turn: &str) -> Result<Option<i64>> {
+    let request: Option<(i64, String, i64)> = db.query_row(
+        "SELECT e.seq,e.payload,j.seq FROM events e
+         JOIN fact_metadata m USING(run,seq) JOIN jobs j ON j.run=m.run AND j.id=m.turn
+         WHERE e.run=? AND m.turn=? AND e.kind=?
+         AND NOT EXISTS(SELECT 1 FROM turn_step_context c JOIN turn_steps s USING(run,turn,step)
+                        WHERE c.run=e.run AND c.turn=m.turn AND c.checkpoint_request=1 AND s.requested_seq>e.seq)
+         ORDER BY e.seq DESC LIMIT 1",
+        params![run, turn, CHECKPOINT_FORCED],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    let Some((seq, payload, reservation)) = request else { return Ok(None) };
+    let clicked: CompactTarget = serde_json::from_str(&payload)?;
+    let current = CompactTarget::current(db, run, turn, reservation)?;
+    Ok((clicked == current).then_some(seq))
+}
+
+impl CompactTarget {
+    pub(crate) fn current(db: &rusqlite::Connection, run: &str, turn: &str, reservation: i64) -> Result<Self> {
+        if let Some(queued_seq) = queued_seq(db, run)? {
+            return Ok(Self::Effort { turn: turn.to_owned(), queued_seq });
+        }
+        // Text deltas and tool progress must not invalidate the open inspector.
+        // A new recap, selection or checkpoint attempt must invalidate it.
+        let changed: Option<i64> = db.query_row(
+            "SELECT e.seq FROM events e JOIN fact_metadata m USING(run,seq)
+             WHERE e.run=? AND e.seq>? AND (e.kind='context.checkpoint'
+               OR (e.kind IN ('settings.queued','settings.applied') AND json_extract(e.payload,'$.role')='core')
+               OR (e.kind='step.checkpoint_requested' AND m.turn=?))
+             ORDER BY e.seq DESC LIMIT 1",
+            params![run, reservation, turn], |row| row.get(0),
+        ).optional()?;
+        Ok(Self::Context { turn: turn.to_owned(), context_seq: changed.unwrap_or(reservation) })
+    }
+
+    fn turn(&self) -> &str {
+        match self {
+            Self::Effort { turn, .. } | Self::Context { turn, .. } => turn,
+        }
+    }
+
+    fn revision(&self) -> i64 {
+        match self {
+            Self::Effort { queued_seq, .. } => *queued_seq,
+            Self::Context { context_seq, .. } => *context_seq,
+        }
+    }
+
+    pub(crate) fn check(&self, db: &rusqlite::Connection, run: &str, active: bool) -> Result<()> {
+        let latest: Option<(String, String, i64)> = db.query_row(
+            "SELECT j.id,j.phase,j.seq FROM jobs j JOIN turns t USING(run,id)
+             WHERE j.run=? AND t.role='core' ORDER BY j.seq DESC LIMIT 1",
+            [run], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        let count: u32 = db.query_row(
+            &format!("SELECT COUNT(*) FROM jobs j JOIN turns t USING(run,id)
+                     WHERE j.run=? AND t.role='core' AND j.phase IN ({})", crate::turn_lifecycle::ACTIVE_JOB_PHASES_SQL),
+            [run], |row| row.get(0),
+        )?;
+        let matches = match latest {
+            Some((id, phase, reservation)) => {
+                let ready = if active {
+                    matches!(phase.as_str(), "running" | "awaiting_approval")
+                } else {
+                    matches!(phase.as_str(), "complete" | "refused" | "cancelled")
+                };
+                ready && id == self.turn() && *self == Self::current(db, run, &id, reservation)?
+            }
+            None => false,
+        };
+        ensure!(
+            matches && count == u32::from(active),
+            DomainRefusalCode::InvalidCheckpoint.required(Some(run), "current_core_turn_and_context")
+        );
+        Ok(())
+    }
+
+    /// Only a selection the owner saw may change effort at this checkpoint.
+    pub(crate) fn apply_idle(&self, tx: &Transaction<'_>, run: &str) -> Result<()> {
+        if matches!(self, Self::Effort { .. }) {
+            ensure!(
+                crate::models::apply_held_effort(tx, run, "core")?.is_some(),
+                DomainRefusalCode::InvalidCheckpoint.required(Some(run), "queued_effort_applied")
+            );
+        }
+        Ok(())
+    }
+
+    /// The current send is immutable. Request a checkpoint on the next safe step and coalesce repeats.
+    pub(crate) fn request(&self, db: &mut rusqlite::Connection, run: &str) -> Result<i64> {
+        let tx = db.transaction()?;
+        self.check(&tx, run, true)?;
+        if let Some(seq) = forced(&tx, run, self.turn())? {
+            return Ok(seq);
+        }
+        let running: Option<i64> = tx.query_row(
+            "SELECT s.requested_seq FROM turn_steps s JOIN turn_step_context c USING(run,turn,step)
+             WHERE s.run=? AND s.turn=? AND c.checkpoint_request=1
+             AND s.step=(SELECT MAX(step) FROM turn_steps WHERE run=s.run AND turn=s.turn)",
+            params![run, self.turn()], |row| row.get(0),
+        ).optional()?;
+        if let Some(seq) = running {
+            return Ok(seq);
+        }
+        let seq = append_explicit(
+            &tx, run, CHECKPOINT_FORCED, self.revision(), self,
+            FactMetadata {
+                actor: ActorRef::Owner,
+                cause: CauseRef::Turn(self.turn()),
+                subject: SubjectId::Turn(self.turn()),
+                turn: Some(self.turn()),
+                kind_version: 1,
+            },
+        )?;
+        tx.commit()?;
+        Ok(seq)
+    }
+}
+
 /// Where a queued change takes effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

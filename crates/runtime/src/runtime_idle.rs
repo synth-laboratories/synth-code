@@ -48,6 +48,8 @@ pub(crate) enum Busy {
     CadenceReview,
     EffectApplying,
     ScriptRunning,
+    /// An outside agent works in its box, which ends with the runtime.
+    OutsideAgentWorking,
     /// An active automation waits for its time or event.
     AutomationWaiting,
     /// The journal or a launch root could not be read; staying up is the safe answer.
@@ -216,6 +218,9 @@ pub(crate) fn busy(directory: &Path) -> Result<Vec<Busy>> {
     if script_running(&directory.join(SCRIPT_ROOTS), SystemTime::now())? {
         busy.push(Busy::ScriptRunning);
     }
+    if crate::agent_box::agent_run::working() {
+        busy.push(Busy::OutsideAgentWorking);
+    }
     if automation_waiting(&journal)? {
         busy.push(Busy::AutomationWaiting);
     }
@@ -324,10 +329,9 @@ fn pid_alive(pid: i32) -> bool {
     sent == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// Stop serving: unlink both sockets first, so a client that arrives now starts a fresh runtime
-/// instead of reaching this one. The journal is crash-safe, as for a SIGTERM; the writer lock is
-/// released when the process exits.
-pub(crate) fn exit(directory: &Path) -> ! {
+/// Unlink both runtime sockets so arriving clients start a fresh runtime instead of reaching
+/// one that is shutting down.
+pub(crate) fn unlink_sockets(directory: &Path) {
     for socket in ["agent.sock", "view.sock"] {
         if let Err(error) = fs::remove_file(directory.join(socket))
             && error.kind() != io::ErrorKind::NotFound
@@ -335,8 +339,11 @@ pub(crate) fn exit(directory: &Path) -> ! {
             eprintln!("runtime_idle_socket_unlink_failed {socket}: {error}");
         }
     }
+}
+
+/// Record that the runtime is exiting because the idle timeout elapsed with no work in flight.
+pub(crate) fn log_idle_exit() {
     eprintln!("runtime_idle_exit after {RUNTIME_IDLE_EXIT_SECONDS}s with no client and no work in flight");
-    std::process::exit(0)
 }
 
 fn now_ms() -> u64 {

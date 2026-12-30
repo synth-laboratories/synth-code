@@ -7,18 +7,19 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from os import environ
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 from .account_summary import parse_instant
-from .blocks import BLOCK_SURFACE_PREFIX
+from .agent_accounts import by_provider
 from .cells import cell_width, fit_cells, sanitize_text
+from .edition import beta_env
 from .effort_state import EffortState
 from .labels import fit_name
 from .limits import LIMITS
 from .model_catalog_schema import ReasoningEffort
 from .model_picker import configured_binding
+from .offline import is_offline
 from .redact import redact
 from .rex_panel_count import RexPanelStatus
 from .subscriptions import preview_tier
@@ -78,7 +79,8 @@ def accounting_enabled(viewer, profile, connection, connection_status):
         and profile.get("core") == "inkling-2-mini"
         and not connection.reconnecting
         and not connection_status
-        and environ.get("SYNTH_CODE_FIXTURE") != "1"
+        and not is_offline()
+        and beta_env("SYNTH_CODE_FIXTURE") != "1"
     )
 
 
@@ -150,7 +152,7 @@ def _quota_cell(quota: Allowance | None) -> _FactCell | None:
     """Return the quota cell, or None when no quota applies."""
     if quota is None or quota.remaining is None:
         return None
-    remaining = _dollars(quota.remaining)
+    remaining = _dollars(quota.remaining) if quota.remaining < 1 else f"${quota.remaining:.2f}"
     reset = datetime.fromisoformat(quota.reset_at).astimezone(UTC)
     return _FactCell(f"quota {remaining} ({reset:%m-%d %H:%MZ})", f"q {remaining} ({reset:%m-%d})")
 
@@ -272,6 +274,8 @@ def format_panel_tray(
 
 def _panel_command(surfaces: Iterable[Any]) -> str:
     """The command that opens these panels in the terminal, when no Rex shows them."""
+    from .blocks import BLOCK_SURFACE_PREFIX
+
     identities = [item.get("surface_id") if isinstance(item, Mapping) else item.surface_id for item in surfaces]
     return "/blocks" if all(str(identity or "").startswith(BLOCK_SURFACE_PREFIX) for identity in identities) else "/panels"
 
@@ -429,6 +433,7 @@ class Footer:
     # The Views pane's own counts: mounted panels and those the router had no room to place.
     mounted_panels: int | None = None
     hidden_panels: int = 0
+    core: str | None = None
 
     @classmethod
     def project(
@@ -452,6 +457,9 @@ class Footer:
         panel_labels: Mapping[str, str] | None = None,
         mounted_panels: int | None = None,
         hidden_panels: int = 0,
+        auto_allow: bool = False,
+        extra_folder: str | None = None,
+        in_box: bool = False,
     ):
         provider = profile.get("core") if profile else None
         configured_model, configured_effort, details = configured_binding("core", provider, models)
@@ -470,8 +478,10 @@ class Footer:
         running = turn if turn and turn["role"] == "core" else None
         resolved_pending = _pending_core_effort(models.get(("core", provider)), running)
         permission = profile.get("permissions", "manual") if profile else None
-        approval = {"manual": "Manual", "yolo": "YOLO"}.get(permission)
-        folder = PurePath(workspace).name if workspace else None
+        approval = "Auto-allow" if auto_allow else {"manual": "Manual", "yolo": "YOLO"}.get(permission)
+        folder = " + ".join(PurePath(path).name for path in (workspace, extra_folder) if path) or None
+        if in_box:
+            folder = f"{folder} · in a box" if folder else "in a box"
         return cls(
             model,
             effort,
@@ -491,6 +501,7 @@ class Footer:
             panel_labels,
             mounted_panels,
             hidden_panels,
+            provider,
         )
 
     def fit(self, width: int) -> str:
@@ -504,15 +515,14 @@ class Footer:
         return label + _SEPARATOR + self._fit_detail(rest)
 
     def _fit_detail(self, width: int) -> str:
+        if width <= 0:
+            return ""
         # An absent lease or quota is not a blocker: no such limit applies to this
         # route, so the footer shows nothing rather than an alarming "unavailable".
+        usage = _usage_cell(self.core_usage)
         facts = tuple(
             cell
-            for cell in (
-                _lease_cell(self.accounting),
-                _quota_cell(self.accounting.quota),
-                _usage_cell(self.core_usage),
-            )
+            for cell in (_lease_cell(self.accounting), _quota_cell(self.accounting.quota), usage)
             if cell is not None
         )
         panels = self.rex_panels
@@ -555,6 +565,11 @@ class Footer:
             )
         )
         full = _line(detail + wide)
+        if usage is None and (account := by_provider(self.core)) is not None:
+            # A reading names the account that pays. Until there is one its name stands alone, where it costs no other cell.
+            named = _line((full, account.label))
+            if cell_width(named) <= width:
+                return named
         if cell_width(full) <= width:
             return full
         compact = (self.approval, *compact_panels, *compact_tray, *compact_facts)

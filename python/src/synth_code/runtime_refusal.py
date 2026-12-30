@@ -16,6 +16,7 @@ from typing import TypedDict
 __all__ = [
     "RuntimeAccessDenied",
     "RuntimeConnectRefused",
+    "RuntimeDisconnected",
     "RuntimeNotRunning",
     "RuntimeUnreachable",
     "RuntimeUnreachableCode",
@@ -88,6 +89,20 @@ class RuntimeConnectRefused(RuntimeUnreachable, ConnectionRefusedError):
 class RuntimeAccessDenied(RuntimeUnreachable, PermissionError):
     code = RuntimeUnreachableCode.ACCESS_DENIED
     hint = "The runtime socket is not accessible to this user; check the state directory owner and permissions"
+
+
+class RuntimeDisconnected(ConnectionError):
+    """The runtime closed the socket before it answered a command that it may have received."""
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "code": "runtime_disconnected",
+            "service": "synth-code-runtime",
+            "stage": "reply",
+            "in_doubt": True,
+            "detail": f"{self}. The runtime may have done what this command asked.",
+            "hint": "Read what happened with `synth-code trace` before you run the command again",
+        }
 
 
 _BY_ERRNO: dict[int, type[RuntimeUnreachable]] = {

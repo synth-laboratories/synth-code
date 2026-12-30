@@ -5,7 +5,7 @@
 //! the summary is part of what the digest approves.
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Where an approved workspace evaluation runs: the OS sandbox with no network or writes
@@ -33,6 +33,15 @@ pub(crate) enum Seeds {
     Unreadable,
 }
 
+/// Who pays for a hosted Index call, as the server that will make it answered
+/// (`python/synth_code/mcp_host/index_payer.py`). `Unknown` is shown as such, never guessed.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Payer {
+    Named { organization: String, org_id: String, person: Option<String> },
+    Unknown { cause: String },
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ApprovalSummary {
@@ -50,6 +59,9 @@ pub(crate) enum ApprovalSummary {
         server: String,
         tool: String,
         arguments: String,
+        /// Present on each call that may charge the person.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payer: Option<Payer>,
     },
     PluginRead {
         package: String,

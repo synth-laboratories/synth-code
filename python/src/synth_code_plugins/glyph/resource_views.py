@@ -570,7 +570,7 @@ def build_seven_state_replay_fixtures(scope: ProjectScope | None = None) -> tupl
         summary="Duplicate retry charge observed on worker timeout",
         context_sources=("spec", "tanha", "pressure", "memory"),
     )
-    ticket = ExternalTicketRef(ExternalRefKind.LINEAR_ISSUE, "SYN-6502", "https://linear.app/synth/issue/SYN-6502", "synth")
+    ticket = ExternalTicketRef(ExternalRefKind.LINEAR_ISSUE, "DEMO-42")
     reply = ProviderReplyRecord("rep-001", "2026-12-09T02:20:00Z", "tinker", "Acknowledged retry charge", -3_500_000, "c" * 64, ticket)
     settlement = ProviderSettlementRecord("set-001", "2026-12-09T02:45:00Z", "tinker", "led-99104", 21_500_000, -3_500_000, "d" * 64)
     dsp_open = (

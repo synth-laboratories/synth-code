@@ -1,9 +1,14 @@
 ---
 name: synth-containers
-description: Manage a Synth Containers rollout and read its execution and reward journal.
+description: Manage Synth Containers RL rollouts and read their execution and reward journal (not a Docker or Codex sandbox).
 audience: operator
-offer: synth-containers; a rollout in a containerized environment
+offer: synth-containers RL rollouts/rewards (not a Docker or Codex sandbox)
 ---
+
+`synth-containers` manages Synth Containers RL rollouts and rewards. It is **not**
+a Docker sandbox or a way to launch Codex, Mirror, or Grok Build. For isolated
+containerized outside-agent runs, use `box_agent_status` and `box_agent_launch`
+instead of enabling this pack.
 
 Use the rollout panel for completed attempts, judgments and measured rewards.
 An unjudged attempt has no measured reward.

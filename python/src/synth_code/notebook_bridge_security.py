@@ -9,6 +9,7 @@ from collections.abc import Iterable, Mapping
 from urllib.parse import urlsplit
 
 from .limits import LIMITS
+from .notebook_path_scrub import machine_paths
 
 __all__ = (
     "DEFAULT_CLOUD_ALLOWED_HOSTS",
@@ -106,7 +107,7 @@ DEFAULT_CLOUD_ALLOWED_HOSTS: frozenset[str] = frozenset(
 _OFFLINE_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _MAX_ORIGIN_CHARS = LIMITS.notebook_bridge_security_max_origin_chars
 _HOST_PATH_RE = re.compile(
-    r"(?i)(?:/(?:users|home|volumes|private/var|var/folders)/|file:///|(?<![a-z0-9_.-])[a-z]:[/\\])"
+    r"(?i)(?:/(?:users|home|volumes|private/var|var/folders)/|file:///)"
 )
 
 
@@ -120,7 +121,7 @@ def contains_host_home_path(value: str, *, env: Mapping[str, str] | None = None)
     """Case-insensitive detector for local workstation/home path prefixes."""
     if not value:
         return False
-    if _HOST_PATH_RE.search(value):
+    if _HOST_PATH_RE.search(value) or any(machine_paths(value)):
         return True
     source = os.environ if env is None else env
     home = str(source.get("HOME", "")).strip()

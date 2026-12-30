@@ -37,8 +37,12 @@ pub(crate) enum SkipReason {
     CardAnswered,
     /// A Visualizer's terminal panels had no new evidence since the previous cadence.
     IdleTerminalPanels,
+    /// All streams ended successfully and the previous review left no panel to watch.
+    IdleEndedStreams,
     /// The target role left the active agent roster while wake delivery was queued or in flight.
     RoleRemoved,
+    /// Autonomous wake chain reached `MAX_REACTION_DEPTH` without intervening owner input.
+    ReactionDepthExceeded,
 }
 
 /// The journal kind of the event at `seq`, when there is one: a fired trigger names the

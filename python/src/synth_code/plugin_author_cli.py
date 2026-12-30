@@ -20,6 +20,35 @@ _PLUGIN_ID = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 
 def register_parser(parser: argparse.ArgumentParser) -> None:
     actions = parser.add_subparsers(dest="plugin_author_action", required=True)
+    draft = actions.add_parser("draft", help="Resume a scoped offline plugin draft")
+    draft.add_argument(
+        "draft_action",
+        choices=("suggest", "start", "show", "save", "diff", "check", "preview", "review", "keep"),
+    )
+    draft.add_argument("draft_id")
+    draft.add_argument("--recipe", help="Headless scorer, Craftax or a paired trial chart")
+    draft.add_argument("--objective-id")
+    draft.add_argument("--mutation")
+    draft.add_argument("--base")
+    draft.add_argument("--revision")
+    draft.add_argument("--sample", type=int, choices=range(3), default=0)
+    draft.add_argument("--approve-review", help="Exact digest from owner review")
+    draft.add_argument(
+        "--export", action="store_true", help="Include local ZIP export in owner review"
+    )
+    draft.add_argument(
+        "--authorized", action="store_true", help="Approve this preview, check or installation"
+    )
+    draft.epilog = (
+        "Stdin JSON contains agent_id and grant_id. Suggest takes prompt. Save takes files."
+    )
+    trial = actions.add_parser(
+        "try", help="Try a reviewed local ZIP on sample data without installing"
+    )
+    trial.add_argument("archive", type=Path)
+    trial.add_argument("--digest", required=True)
+    trial.add_argument("--sample", type=int, choices=range(3), default=0)
+    trial.add_argument("--authorized",action="store_true")
     actions.add_parser("preview", help="List the plugin folders in this project")
     propose = actions.add_parser("propose", help="Stage a plugin from a built-in template")
     propose.add_argument("prompt", help="What the plugin should do; refused when no template does it")
@@ -43,6 +72,14 @@ def run(args: Mapping[str, object], workspace: Path, state: Path) -> int:
     from .plugin_authoring.author_test import check_plugin_in_sandbox
 
     action = args["plugin_author_action"]
+    if action == "try":
+        from .plugin_authoring.draft_cli import run_try
+
+        return run_try(args)
+    if action == "draft":
+        from .plugin_authoring.draft_cli import run_draft
+
+        return run_draft(args, workspace, state)
     if action == "preview":
         _print({
             "plugins": [

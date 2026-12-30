@@ -56,6 +56,19 @@ pub(super) fn state(db: &Connection, run: &str, id: &str) -> Result<ControlState
     ).optional()?.unwrap_or_default())
 }
 
+/// What a list shows of a monitor beside its spec and its evaluation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Standing {
+    pub(crate) paused: bool,
+    /// The journal event after which it was made; 0 for one older than that record.
+    pub(crate) born_after_seq: i64,
+}
+
+pub(crate) fn standing(db: &Connection, run: &str, id: &str) -> Result<Standing> {
+    let state = state(db, run, id)?;
+    Ok(Standing { paused: state.paused, born_after_seq: state.born_after_seq })
+}
+
 fn insert(tx: &Transaction, run: &str, id: &str, state: ControlState) -> Result<()> {
     tx.execute(
         "INSERT INTO monitor_control_v1(run,id,born_after_seq,paused,next_eligible_at_ms)

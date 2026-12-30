@@ -1,3 +1,5 @@
+# Synth Containers RL rollouts/rewards pack. Not a Docker or Codex sandbox;
+# use box_agent_status / box_agent_launch for isolated containerized agent runs.
 id = "containers"
 version = "1.0.0"
 synth_api = 1

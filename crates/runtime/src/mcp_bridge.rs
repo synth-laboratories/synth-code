@@ -14,7 +14,11 @@
 //! approval card, and only delivery after approval runs the host `call` op.
 
 pub(crate) mod events;
+pub(crate) mod follow;
 pub(crate) mod host;
+pub(crate) mod lost;
+pub(crate) mod paid_index;
+pub(crate) mod results;
 pub(crate) mod servers_line; // lane:mcpinteg
 
 use std::path::PathBuf;
@@ -30,7 +34,7 @@ use sha2::{Digest, Sha256};
 
 use self::host::{Caller, HostOp, HostRefusal, McpHost, McpRefusalCode};
 use crate::{
-    approval_summary::{self, ApprovalSummary},
+    approval_summary::{self, ApprovalSummary, Payer},
     effect_delivery::{ProposalOrigin, file_authority::ApplyFailure},
     files::Action,
     journal::ProposalInput,
@@ -74,7 +78,7 @@ CREATE TABLE IF NOT EXISTS mcp_host_calls(
     turn TEXT NOT NULL,
     step INTEGER NOT NULL,
     call_id TEXT NOT NULL,
-    op TEXT NOT NULL CHECK(op IN ('search','describe','call')),
+    op TEXT NOT NULL CHECK(op IN ('search','describe','call','run','plugin_discover','plugin_read')),
     request TEXT NOT NULL,
     request_digest TEXT NOT NULL,
     workspace TEXT NOT NULL,
@@ -103,23 +107,10 @@ pub(crate) fn migrate_run_op(tx: &Transaction) -> Result<()> {
     if sql.is_none_or(|sql| sql.contains("'plugin_read'")) {
         return Ok(());
     }
+    tx.execute("ALTER TABLE mcp_host_calls RENAME TO mcp_host_calls_previous", [])?;
+    tx.execute_batch(SCHEMA)?;
     tx.execute_batch(
-        "ALTER TABLE mcp_host_calls RENAME TO mcp_host_calls_previous;
-         CREATE TABLE mcp_host_calls(
-             run TEXT NOT NULL,
-             turn TEXT NOT NULL,
-             step INTEGER NOT NULL,
-             call_id TEXT NOT NULL,
-             op TEXT NOT NULL CHECK(op IN ('search','describe','call','run','plugin_discover','plugin_read')),
-             request TEXT NOT NULL,
-             request_digest TEXT NOT NULL,
-             workspace TEXT NOT NULL,
-             role TEXT NOT NULL,
-             actor TEXT NOT NULL,
-             cause INTEGER NOT NULL,
-             PRIMARY KEY(run,turn,step,call_id)
-         );
-         INSERT INTO mcp_host_calls SELECT * FROM mcp_host_calls_previous;
+        "INSERT INTO mcp_host_calls SELECT * FROM mcp_host_calls_previous;
          DROP TABLE mcp_host_calls_previous;",
     )?;
     Ok(())
@@ -389,7 +380,7 @@ enum Resolution {
         events: Vec<events::RecordRequest>,
     },
     /// A write-class call: propose the approval-gated effect instead.
-    ProposeWrite { pin: Pin, tool: String, arguments: Box<RawValue> },
+    ProposeWrite { pin: Pin, tool: String, arguments: Box<RawValue>, payer: Option<Payer> },
     ProposePlugin { binding: crate::core_plugin::Binding, arguments: Box<RawValue> },
 }
 
@@ -444,8 +435,8 @@ pub(crate) async fn run_host_step<J: StepJournal>(
                     Resolution::Settled { output, server, tool, op, events } => {
                         settle(&tx, &key, &request.call_id, &output, server.as_deref(), tool.as_deref(), op, &events)?;
                     }
-                    Resolution::ProposeWrite { pin, tool, arguments } => {
-                        propose_write(&tx, &key, &request, &pin, &tool, arguments)?;
+                    Resolution::ProposeWrite { pin, tool, arguments, payer } => {
+                        propose_write(&tx, &key, &request, &pin, &tool, arguments, payer)?;
                     }
                     Resolution::ProposePlugin { binding, arguments } => {
                         propose_plugin(&tx, &key, &request, binding, arguments)?;
@@ -569,22 +560,24 @@ fn propose_plugin(
 fn load_requests(db: &mut Connection, run: &str, turn: &str, step: u32) -> Result<Vec<HostRequest>> {
     let tx = db.transaction()?;
     let key = StepKey { run, turn, step };
-    let mut requests = Vec::new();
-    for call_id in awaiting_host(&tx, &key)? {
-        let (request, workspace, role, actor): (String, String, String, String) = tx.query_row(
-            "SELECT request,workspace,role,actor FROM mcp_host_calls WHERE run=?1 AND turn=?2 AND step=?3 AND call_id=?4",
-            params![run, turn, step, call_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-        requests.push(HostRequest {
-            call_id,
-            intent: serde_json::from_str(&request).context("mcp_host_request_invalid")?,
-            caller: Caller { run: run.to_owned(), workspace: PathBuf::from(workspace), role },
-            actor,
-        });
-    }
+    let requests = awaiting_host(&tx, &key)?.into_iter().map(|call_id| request_of(&tx, &key, call_id)).collect::<Result<_>>()?;
     tx.commit()?;
     Ok(requests)
+}
+
+/// The recorded request of one call.
+fn request_of(tx: &Transaction, key: &StepKey<'_>, call_id: String) -> Result<HostRequest> {
+    let (request, workspace, role, actor): (String, String, String, String) = tx.query_row(
+        "SELECT request,workspace,role,actor FROM mcp_host_calls WHERE run=?1 AND turn=?2 AND step=?3 AND call_id=?4",
+        params![key.run, key.turn, key.step, call_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    Ok(HostRequest {
+        call_id,
+        intent: serde_json::from_str(&request).context("mcp_host_request_invalid")?,
+        caller: Caller { run: key.run.to_owned(), workspace: PathBuf::from(workspace), role, turn: Some(key.identity(tx)?) },
+        actor,
+    })
 }
 
 /// Run the host op off the async executor.
@@ -638,7 +631,13 @@ async fn resolve<J: StepJournal>(journal: &J, host: McpHost, turn: &str, request
                 // Only a tool the pin classifies as a read reaches the host without a card.
                 Some(ToolClass::Read) => {
                     let body = to_raw_value(&json!({"server": server, "tool": tool, "arguments": arguments, "digest": pin.digest, "class": ToolClass::Read}))?;
-                    settled(host_op(host, HostOp::Call, caller, body).await?)
+                    match host_op(host, HostOp::Call, caller, body).await? {
+                        Err(refusal) if refusal.code == McpRefusalCode::McpTextNeedsApproval && request.caller.role != "sideagent" => {
+                            // A read escalated for its text size is still free.
+                            Ok(Resolution::ProposeWrite { pin, tool: tool.clone(), arguments, payer: None })
+                        }
+                        reply => settled(reply),
+                    }
                 }
                 // SYN-6598 (MCP Phase 4): side agents may use read-only MCP tools only; never propose a write card.
                 Some(ToolClass::Write) if caller.role == "sideagent" => settled(Err(HostRefusal {
@@ -647,7 +646,20 @@ async fn resolve<J: StepJournal>(journal: &J, host: McpHost, turn: &str, request
                     cause: format!("side agents have read-only MCP access; write tool {tool} on {server} is refused"),
                     retryable: false,
                 })),
-                Some(ToolClass::Write) => Ok(Resolution::ProposeWrite { pin, tool: tool.clone(), arguments }),
+                Some(ToolClass::Write) => {
+                    // A person should not decide a paid call that its own server would refuse. Only a
+                    // refusal ends here: `ok` still leads to the card, and the call is checked again.
+                    let mut payer = None;
+                    if server == paid_index::INDEX_SERVER {
+                        let body = to_raw_value(&json!({"server": server, "tool": tool, "arguments": arguments, "digest": pin.digest}))?;
+                        let checked = host_op(host, HostOp::Check, caller, body).await?;
+                        payer = match checked.and_then(|reply| paid_index::payer(tool, &reply)) {
+                            Ok(payer) => payer,
+                            Err(refusal) => return settled(Err(refusal)),
+                        };
+                    }
+                    Ok(Resolution::ProposeWrite { pin, tool: tool.clone(), arguments, payer })
+                }
                 None => settled(Err(HostRefusal {
                     code: McpRefusalCode::McpToolUnknown,
                     stage: "pin".into(),
@@ -791,12 +803,18 @@ pub(crate) struct WriteBody {
     pub(crate) server: String,
     pub(crate) identity: String,
     pub(crate) tool: String,
+    /// A follow-up may be a read. Only the original journaled catalog can say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pinned_class: Option<ToolClass>,
     pub(crate) arguments: Box<RawValue>,
     pub(crate) summary: serde_json::Value,
     pub(crate) catalog_digest: String,
     /// The role class whose grants the host enforces at delivery.
     pub(crate) role: String,
     pub(crate) workspace: PathBuf,
+    /// `Caller::turn` of the turn that proposed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) turn: Option<String>,
 }
 
 fn propose_write(
@@ -806,6 +824,7 @@ fn propose_write(
     pin: &Pin,
     tool: &str,
     arguments: Box<RawValue>,
+    payer: Option<Payer>,
 ) -> Result<()> {
     let identity = key.identity(tx)?;
     let cause: i64 = tx.query_row(
@@ -819,8 +838,10 @@ fn propose_write(
         server: pin.server.clone(),
         tool: tool.to_owned(),
         arguments: preview(arguments.get()),
+        payer,
     };
     let body = WriteBody {
+        pinned_class: None,
         server: pin.server.clone(),
         identity: pin.identity.clone(),
         tool: tool.to_owned(),
@@ -829,6 +850,7 @@ fn propose_write(
         catalog_digest: pin.digest.clone(),
         role: request.caller.role.clone(),
         workspace: request.caller.workspace.clone(),
+        turn: request.caller.turn.clone(),
     };
     let proposed = crate::effect_delivery::propose(
         tx,
@@ -868,21 +890,55 @@ fn preview(arguments: &str) -> String {
 /// A pre-send refusal settles refused; anything else leaves the write in doubt, and an
 /// in-doubt write is never retried automatically (delivery reconciles it as a lookup).
 /// `run` is the effect's own run, so a body cannot name another.
-pub(crate) fn deliver(source: &HostSource, run: &str, body: &str) -> Result<Box<RawValue>, ApplyFailure> {
+pub(crate) fn deliver(source: &HostSource, run: &str, body: &str, receipt: Option<&std::path::Path>) -> Result<Box<RawValue>, ApplyFailure> {
     let body: WriteBody = serde_json::from_str(body)
         .context("mcp_write_body_invalid")
         .map_err(ApplyFailure::Refused)?;
     let host = source.resolve().map_err(|refusal| ApplyFailure::Refused(refusal.into()))?;
+    // `payer` is who the card named, or null: the Index server refuses when another one would pay now.
+    // Older bodies requested write checks. A new read must still be a read in the host's pinned catalog.
+    let class = body.pinned_class.unwrap_or(ToolClass::Write);
     let request = to_raw_value(&json!({"server": body.server, "tool": body.tool, "arguments": body.arguments,
-                                       "digest": body.catalog_digest, "class": ToolClass::Write}))
+                                       "digest": body.catalog_digest, "class": class, "payer": body.summary["payer"]}))
         .context("mcp_write_request")
         .map_err(ApplyFailure::Refused)?;
     let timeout = host::write_timeout(&body.server);
-    let caller = Caller { run: run.to_owned(), workspace: body.workspace, role: body.role };
-    match host.run(HostOp::Call, &caller, &request, timeout) {
+    let caller = Caller { run: run.to_owned(), workspace: body.workspace, role: body.role, turn: body.turn };
+    match host.run_with_receipt(HostOp::Call, &caller, &request, timeout, receipt) {
         Ok(reply) => Ok(reply),
         Err(refusal) if refusal.code.pre_send() => Err(ApplyFailure::Refused(refusal.into())),
         Err(refusal) => Err(ApplyFailure::InDoubt(refusal.into())),
+    }
+}
+
+/// Only a complete host reply for this operation and dispatch can end uncertainty.
+/// The host publishes a private file before replying. A lookup never starts a host.
+pub(crate) fn lookup(path: &std::path::Path) -> Option<Result<Box<RawValue>, HostRefusal>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != std::fs::metadata(path.parent()?).ok()?.uid() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take((host::HOST_STDOUT_BYTES_MAX + 66) as u64).read_to_end(&mut bytes).ok()?;
+    let (checksum, payload) = bytes.split_at_checked(65)?;
+    if payload.len() > host::HOST_STDOUT_BYTES_MAX {
+        return None;
+    }
+    let digest = Sha256::new().chain_update(path.file_name()?.as_encoded_bytes()).chain_update(payload);
+    if checksum != format!("{:x}\n", digest.finalize()).as_bytes() {
+        return None;
+    }
+    match host::parse_reply(payload) {
+        Ok(reply) => Some(Ok(reply)),
+        Err(refusal) if refusal.code.pre_send() => Some(Err(refusal)),
+        Err(_) => None,
     }
 }
 
@@ -903,3 +959,7 @@ pub(crate) fn transcript_target(name: &str, arguments: &str) -> String {
 #[cfg(test)]
 #[path = "mcp_bridge/tests.rs"]
 mod tests;
+#[cfg(test)]
+mod lost_tests;
+#[cfg(test)]
+mod results_tests;

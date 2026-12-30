@@ -7,7 +7,7 @@
   "files": [
     {
       "path": "Cargo.toml",
-      "sha256": "1e505d878e3645ff62e3e659d66d1aa33392522e6c0b080e8bcbe6f070eb886f"
+      "sha256": "79763493bdc0104f41b4f34947b010e4fdd8f05c5933fd2c8e9bb85e92bfec5d"
     },
     {
       "path": "LICENSE-APACHE",
@@ -16,6 +16,10 @@
     {
       "path": "LICENSE-MIT",
       "sha256": "7788635ac3a756c711ae328720ba7a8471715983211d805e4f3f828774ca7608"
+    },
+    {
+      "path": "UPSTREAM-Cargo.toml",
+      "sha256": "1e505d878e3645ff62e3e659d66d1aa33392522e6c0b080e8bcbe6f070eb886f"
     },
     {
       "path": "crates/temper-runtime/Cargo.toml",
@@ -428,6 +432,18 @@
     {
       "path": "crates/temper-spec/tests/migration_differential.rs",
       "sha256": "ac98434623cf29218260d26478e3993796f94d6cc1abd37f5f309840264c11d1"
+    },
+    {
+      "path": "test-fixtures/specs/model.csdl.xml",
+      "sha256": "010b8fd70b761dca91f2deaa18e1d784e70be50aa726f5f76c497c0e653fa1cf"
+    },
+    {
+      "path": "test-fixtures/specs/order.ioa.toml",
+      "sha256": "89efc9c47cd85523c51c2644776adf581e4c6c1c454e2076794da27010df3f44"
+    },
+    {
+      "path": "test-fixtures/specs/order.tla",
+      "sha256": "b5f5e10758ba46933099d7be2b654e9654a03a84a02ce8f2d9f8d26efe7b9498"
     }
   ]
 }

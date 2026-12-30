@@ -14,7 +14,7 @@ from pathlib import Path
 
 from synth_code_plugins._sdk.backend_process import BackendRefused
 
-from . import bubblewrap
+from . import bubblewrap, bubblewrap_filter
 from .limits import LIMITS
 from .process_group import signal_group
 from .seatbelt import HOMEBREW_LIBRARIES
@@ -67,7 +67,7 @@ def _command(snapshot: Path, split: str) -> list[str]:
                 command.extend(("--ro-bind", path, path))
         if not any(prefix.is_relative_to(path) for path in system):
             command.extend(("--ro-bind", str(prefix), str(prefix)))
-        return [*command, "--", *entrypoint]
+        return bubblewrap_filter.closed([*command, "--", *entrypoint])
     raise ValueError("evaluator_sandbox_platform_unsupported")
 
 

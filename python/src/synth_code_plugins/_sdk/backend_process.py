@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from synth_code import bubblewrap
+from synth_code import bubblewrap, bubblewrap_filter
 from synth_code.limits import LIMITS
 from synth_code.process_group import signal_group
 from synth_code.seatbelt import HOMEBREW_LIBRARIES
@@ -161,6 +161,11 @@ def _worker_next_action(reported: dict) -> str | None:
     return _UNPRINTABLE.sub("?", action.strip())[:_NEXT_ACTION_CHARS]
 
 
+def _sbpl_quote(path: str | Path) -> str:
+    """Quote a path for a macOS Seatbelt profile without ASCII-escaping non-ASCII UTF-8."""
+    return json.dumps(str(path), ensure_ascii=False)
+
+
 def _command(
     python,
     base,
@@ -211,19 +216,19 @@ def _command(
             HOMEBREW_LIBRARIES,
         ]
         for path in reads:
-            rules.append(f"(allow file-read* (subpath {json.dumps(str(path))}))")
+            rules.append(f"(allow file-read* (subpath {_sbpl_quote(path)}))")
         for path in (private_real, state_real) if writable_state else (private_real,):
-            rules.append(f"(allow file-write* (subpath {json.dumps(str(path))}))")
+            rules.append(f"(allow file-write* (subpath {_sbpl_quote(path)}))")
         rules.append(
-            f"(allow process-exec (literal {json.dumps(str(python.resolve()))}))"
+            f"(allow process-exec (literal {_sbpl_quote(python.resolve())}))"
         )
         # Homebrew's and python.org's Python is a framework: its `python` starts this program of the same install.
         framework = python.resolve().parent.parent / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
         if framework.is_file():
-            rules.append(f"(allow process-exec (literal {json.dumps(str(framework.resolve()))}))")
+            rules.append(f"(allow process-exec (literal {_sbpl_quote(framework.resolve())}))")
         # Every pack may serve and reach Unix sockets in its own state directory only
         # (a detached daemon's control socket); never any other path.
-        own = json.dumps(str(state_real))
+        own = _sbpl_quote(state_real)
         rules.append(f"(allow network-bind (local unix-socket (subpath {own})))")
         rules.append(f"(allow network-outbound (remote unix-socket (subpath {own})))")
         if spawn:
@@ -231,7 +236,7 @@ def _command(
                 [
                     "(allow process-fork)",
                     '(allow file-read* (subpath "/bin") (subpath "/usr/bin"))',
-                    f"(allow process-exec (subpath {json.dumps(str(env_root))}))",
+                    f"(allow process-exec (subpath {_sbpl_quote(env_root)}))",
                     '(allow process-exec (subpath "/usr/bin") (subpath "/bin"))',
                 ]
             )
@@ -239,11 +244,11 @@ def _command(
             # IP traffic and the system resolver; no ambient Unix socket (e.g. Docker's).
             rules.append("(allow network-outbound (remote ip))")
             rules.append(
-                f"(allow network-outbound (remote unix-socket (path-literal {json.dumps(_RESOLVER_SOCKET)})))"
+                f"(allow network-outbound (remote unix-socket (path-literal {_sbpl_quote(_RESOLVER_SOCKET)})))"
             )
         if docker is not None:
-            cli, sock = json.dumps(str(docker.cli)), json.dumps(str(docker.socket))
-            real = json.dumps(str(docker.executable))
+            cli, sock = _sbpl_quote(docker.cli), _sbpl_quote(docker.socket)
+            real = _sbpl_quote(docker.executable)
             rules.extend(
                 [
                     # Only the approved launch spawn (the one granted Docker) starts Hillclimb's
@@ -258,10 +263,10 @@ def _command(
                 ]
             )
         if build_lane is not None:
-            cli, sock = json.dumps(str(build_lane.cli)), json.dumps(str(build_lane.socket))
+            cli, sock = _sbpl_quote(build_lane.cli), _sbpl_quote(build_lane.socket)
             rules.extend(
                 [
-                    f"(allow file-read* (subpath {json.dumps(str(lane_home(state_real)))}))",
+                    f"(allow file-read* (subpath {_sbpl_quote(lane_home(state_real))}))",
                     f"(allow file-read* (literal {cli}))",
                     f"(allow process-exec (literal {cli}))",
                     f"(allow file-read* (literal {sock}))",
@@ -295,6 +300,8 @@ def _command(
         "--unshare-all",
         "--die-with-parent",
         "--new-session",
+        "--cap-drop",
+        "ALL",
         "--proc",
         "/proc",
         "--dev",
@@ -304,6 +311,16 @@ def _command(
     ]
     if network:
         command += ["--share-net"]
+        for etc_path in (
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/ssl",
+            "/etc/pki/tls",
+            "/etc/pki/ca-trust",
+            "/etc/ca-certificates",
+        ):
+            command += ["--ro-bind-try", etc_path, etc_path]
     for path in (
         "/usr",
         "/lib",
@@ -350,7 +367,11 @@ def _command(
         str(int(spawn)),
         str(int(network)),
     ]
-    return command
+    # Without the network the bootstrap refuses every socket. With `--share-net` the host
+    # network namespace is shared (including Linux abstract AF_UNIX sockets), so apply the
+    # AF_UNIX seccomp filter whenever network is granted unless an explicit host Unix socket
+    # (Docker or build lane) was approved for this spawn.
+    return bubblewrap_filter.closed(command) if network and docker is None and build_lane is None else command
 
 
 def invoke_backend(
@@ -412,13 +433,14 @@ def invoke_backend(
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pack-") as directory:
         private = Path(directory).resolve()
+        locale = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
         environment = {
             "HOME": str(private),
             "TMPDIR": str(private),
             "XDG_CACHE_HOME": str(private),
             "PATH": "/usr/bin:/bin",
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
+            "LANG": locale,
+            "LC_ALL": locale,
             # A spawned interpreter (no `-I`) neither writes nor reads bytecode caches in
             # the sealed environment; the worker itself gets the same via `-B -X`.
             "PYTHONDONTWRITEBYTECODE": "1",

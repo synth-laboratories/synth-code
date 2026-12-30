@@ -56,12 +56,15 @@ class ServiceChange:
 _TURNED_ON_BY_ENABLING = (PackageAvailability.OFF, PackageAvailability.UNAPPROVED, PackageAvailability.REVOKED)
 
 
+_Seen = tuple[bytes | None, bytes | None, bytes | None, tuple[int, int, int] | None]
+
+
 class InstalledServices:
     def __init__(self, workspace: Path, store: PackageManager, registry: ServiceRegistry) -> None:
         self._workspace = workspace
         self._store = store
         self._registry = registry
-        self._seen: tuple[bytes | None, bytes | None, bytes | None] | None = None
+        self._seen: _Seen | None = None
         self._blocked: Mapping[str, BlockedPackage] = MappingProxyType({})
 
     def blocked(self, plugin_id: str) -> BlockedPackage | None:
@@ -77,18 +80,33 @@ class InstalledServices:
         )
         return admit(packages).blocked.get(plugin_id)
 
-    def reconcile(self) -> ServiceChange:
-        """Stop what may no longer run, then start what now can. Unchanged state does nothing."""
-        seen = (
+    def _capture(self) -> _Seen:
+        return (
             project_file.read(self._store.store_root, STATE_FILE, limit=STATE_BYTES_MAX),
             project_switches(self._workspace),
-            self._store.approvals.raw(self._store.store_root),
+            *self._store.approvals.capture(self._store.store_root),
         )
+
+    def reconcile(self) -> ServiceChange:
+        """A withdrawn approval invalidates old handles even if identical bytes return."""
+        try:
+            seen = self._capture()
+            change = self._apply(seen)
+            if seen != self._capture():
+                raise ValueError("package authority changed during activation")
+            return change
+        except (OSError, ValueError):
+            self._seen = None
+            self._stop_all_but(admit(()))
+            raise
+
+    def _apply(self, seen: _Seen) -> ServiceChange:
         if seen == self._seen:
             return ServiceChange()
         packages = {package.plugin_id: package for package in self._packages()}
         admission = admit(packages.values())
-        stopped = self._stop_all_but(admission)
+        replaced = self._seen is not None and self._seen[2] == seen[2] and self._seen[3] != seen[3]
+        stopped = self._stop_all_but(admit(()) if replaced else admission)
         started: list[str] = []
         failed: dict[str, BlockedPackage] = {}
         while True:

@@ -5,19 +5,19 @@ import asyncio
 import hashlib
 import json
 import os
-from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
 import time
-import shlex
+from pathlib import Path
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python/src"))
-from synth_code.client import Client
-from fixture_provider import Fixture
 import sample_repo
+from fixture_provider import Fixture
+from synth_code.client import Client
 
 
 def write_prompt(request, stage):
@@ -107,9 +107,7 @@ def main():
     expected = DIGESTS.get(executable.name)
     if expected is None or hashlib.sha256(executable.read_bytes()).hexdigest() != expected:
         parser.error("Bombadil binary must match the pinned official v0.7.10 asset digest")
-    launcher = Path(os.environ.get("SYNTH_BUILD_LAUNCHER", str(ROOT.parent / "synth-dev/local_dev/scripts/core_dev_build.py")))
-    if not launcher.is_file() and "SYNTH_BUILD_LAUNCHER" not in os.environ:
-        launcher=ROOT/"scripts/public_build_guard.py"
+    launcher = Path(os.environ.get("SYNTH_BUILD_LAUNCHER", ROOT / "scripts/public_build_guard.py"))
     if not launcher.is_file():
         parser.error("maintained process/admission launcher required")
     run = (args.output or ROOT / "artifacts/terminal" / str(uuid4())).resolve()

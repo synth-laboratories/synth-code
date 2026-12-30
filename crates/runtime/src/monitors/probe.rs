@@ -191,7 +191,11 @@ pub(crate) fn deliver(tx: &Transaction, run: &str, body: &str) -> Result<Result<
     let written = match proposal.op {
         ProbeOp::Create => {
             let monitor = Monitor { id: proposal.id.clone(), owner_role: proposal.owner.clone(), spec: proposal.spec.clone() };
-            store::create(tx, run, &monitor)?
+            let written = store::create(tx, run, &monitor)?;
+            if matches!(written, Ok(()) | Err(MonitorRefusal::ProbeNeedsApproval { .. })) {
+                super::facts::record_created(tx, run, &monitor)?;
+            }
+            written
         }
         ProbeOp::Update => {
             let manage = super::tools::manage_for(tx, run, &proposal.actor)?;

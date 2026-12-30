@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TypeAlias
 
@@ -19,6 +19,7 @@ __all__ = (
     "MAX_PAYLOAD_BYTES",
     "PUBLIC_SDK_API_VERSION",
     "ActivationMode",
+    "AgentDiscoveryContract",
     "AgentRoleContract",
     "ApprovalTier",
     "Capability",
@@ -30,6 +31,7 @@ __all__ = (
     "GrantRequestSpec",
     "JsonObject",
     "JsonValue",
+    "McpSurfaceContract",
     "PlatformTarget",
     "PluginKind",
     "PluginManifest",
@@ -400,6 +402,8 @@ class ToolContract:
     input_schema_ref: str
     output_schema_ref: str
     compute_exposure: str = "none"
+    aliases: tuple[str, ...] = ()
+    intents: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,6 +414,35 @@ class SkillContract:
     path: str
     audience: str
     description: str
+    uri: str | None = None
+    sha256: str | None = None
+    size_bytes: int | None = None
+    references: tuple[str, ...] = ()
+    reference_digests: Mapping[str, str] = field(default_factory=dict)
+    reference_sizes: Mapping[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentDiscoveryContract:
+    """Opt-in `[agent]` discovery metadata for natural-language tool routing."""
+
+    summary: str
+    intents: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()
+    limitations: tuple[str, ...] = ()
+    default_skill: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class McpSurfaceContract:
+    """Opt-in `[mcp]` export surface declarations for agent-usable plugins."""
+
+    tools: tuple[str, ...] = ()
+    docs: tuple[str, ...] = ()
+    skills: tuple[str, ...] = ()
+    ui_apps: tuple[str, ...] = ()
+    resources: tuple[str, ...] = ()
+    expose: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,8 +566,16 @@ class PluginManifest:
     projections: tuple[ProjectionContract, ...]
     policies: tuple[PolicyConstraintContract, ...]
     schemas: Mapping[str, JsonObject]
+    agent: AgentDiscoveryContract | None = None
+    mcp: McpSurfaceContract | None = None
 
     @property
     def executable(self) -> bool:
         return self.entrypoint is not None
+
+    def supports_host_version(self, host_version: str) -> bool:
+        """Return True iff host_version satisfies this manifest's min_host_version."""
+        return parse_semver(host_version, plugin_id=self.id, field="host_version") >= parse_semver(
+            self.min_host_version, plugin_id=self.id, field="min_host_version"
+        )
 

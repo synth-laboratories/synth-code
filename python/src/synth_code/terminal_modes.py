@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import curses
+import sys
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -11,24 +12,135 @@ from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, TypeAlias
 
-from . import commands, model_refresh, permission_mode, slash, subscriptions, terminal_layout, ui_trace
+from . import commands, permission_mode, slash, terminal_layout, ui_trace
 from .client import bound_workspace
-from .edition import EditionUnavailable, Feature, require_feature
+from .edition import EditionUnavailable, Feature, auto_approve_available, require_feature
 from .fault_words import failed_line, notice, why
 from .limits import LIMITS
 from .mention_completion import PathChoice, accept_mention
-from .model_picker import ModelPicker, ServiceTierPicker, refresh_picker
 from .permission_mode import PermissionMode
 from .render_types import Row
 from .terminal_blocks import Blocks, OpenBlocks
 from .terminal_journal import JOURNAL_ERRORS
 from .terminal_panel_script import PanelScript, entry
-from .terminal_plugins import OpenPlugins, Plugins
 from .ui_worker import PENDING, CallKind, Done, UiJob, UiWorker, WorkerBusy
 
 if TYPE_CHECKING:
     from .account_usage import UsagePorts, UsageReading
     from .terminal_mcp import McpPicker, ServerRow
+
+
+def _subscriptions():
+    mod = globals().get("subscriptions")
+    if mod is None:
+        from . import subscriptions as mod
+
+        globals()["subscriptions"] = mod
+    return mod
+
+
+def _model_refresh():
+    mod = globals().get("model_refresh")
+    if mod is None:
+        from . import model_refresh as mod
+
+        globals()["model_refresh"] = mod
+    return mod
+
+
+def _model_picker_cls():
+    cls = globals().get("ModelPicker")
+    if cls is None:
+        from .model_picker import ModelPicker as cls
+
+        globals()["ModelPicker"] = cls
+    return cls
+
+
+def _service_tier_picker_cls():
+    cls = globals().get("ServiceTierPicker")
+    if cls is None:
+        from .model_picker import ServiceTierPicker as cls
+
+        globals()["ServiceTierPicker"] = cls
+    return cls
+
+
+def _refresh_picker():
+    fn = globals().get("refresh_picker")
+    if fn is None:
+        from .model_picker import refresh_picker as fn
+
+        globals()["refresh_picker"] = fn
+    return fn
+
+
+def _plugins_cls():
+    cls = globals().get("Plugins")
+    if cls is None:
+        from .terminal_plugins import Plugins as cls
+
+        globals()["Plugins"] = cls
+    return cls
+
+
+def _open_plugins_cls():
+    cls = globals().get("OpenPlugins")
+    if cls is None:
+        from .terminal_plugins import OpenPlugins as cls
+
+        globals()["OpenPlugins"] = cls
+    return cls
+
+
+def _is_model_picker(mode: object) -> bool:
+    cls = globals().get("ModelPicker")
+    if cls is None:
+        mod = sys.modules.get("synth_code.model_picker")
+        cls = getattr(mod, "ModelPicker", None)
+    return cls is not None and isinstance(mode, cls)
+
+
+def _is_service_tier_picker(mode: object) -> bool:
+    cls = globals().get("ServiceTierPicker")
+    if cls is None:
+        mod = sys.modules.get("synth_code.model_picker")
+        cls = getattr(mod, "ServiceTierPicker", None)
+    return cls is not None and isinstance(mode, cls)
+
+
+def _is_plugins(mode: object) -> bool:
+    cls = globals().get("Plugins")
+    if cls is None:
+        mod = sys.modules.get("synth_code.terminal_plugins")
+        cls = getattr(mod, "Plugins", None)
+    return cls is not None and isinstance(mode, cls)
+
+
+def _is_open_plugins(value: object) -> bool:
+    cls = globals().get("OpenPlugins")
+    if cls is None:
+        mod = sys.modules.get("synth_code.terminal_plugins")
+        cls = getattr(mod, "OpenPlugins", None)
+    return cls is not None and isinstance(value, cls)
+
+
+def __getattr__(name: str):
+    if name == "subscriptions":
+        return _subscriptions()
+    if name == "model_refresh":
+        return _model_refresh()
+    if name == "ModelPicker":
+        return _model_picker_cls()
+    if name == "ServiceTierPicker":
+        return _service_tier_picker_cls()
+    if name == "refresh_picker":
+        return _refresh_picker()
+    if name == "Plugins":
+        return _plugins_cls()
+    if name == "OpenPlugins":
+        return _open_plugins_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class Quiet(Enum):
@@ -126,9 +238,7 @@ class Usage:
     ports: UsagePorts
 
 
-AccountOutcome: TypeAlias = (
-    subscriptions.AccountStatus | subscriptions.SlotStatus | subscriptions.AccountUnavailable
-)
+AccountOutcome: TypeAlias = object
 AccountCheck: TypeAlias = Callable[[], AccountOutcome]
 
 
@@ -143,31 +253,31 @@ def account_check(check: AccountCheck) -> AccountOutcome:
         AuthorityRefused,  # Lazy: keeps httpx/pydantic off startup.
     )
 
+    subs = _subscriptions()
     try:
         return check()
     except AuthorityRefused as error:
-        return _unavailable(subscriptions.AccountCheckFault.AUTHORITY_REFUSED, error)
+        return _unavailable(subs.AccountCheckFault.AUTHORITY_REFUSED, error)
     except OSError as error:
-        return _unavailable(subscriptions.AccountCheckFault.CREDENTIAL_IO, error)
+        return _unavailable(subs.AccountCheckFault.CREDENTIAL_IO, error)
 
 
-def _unavailable(
-    fault: subscriptions.AccountCheckFault, error: BaseException
-) -> subscriptions.AccountUnavailable:
-    return subscriptions.AccountUnavailable(fault, why(error))
+def _unavailable(fault, error: BaseException):
+    return _subscriptions().AccountUnavailable(fault, why(error))
 
 
 def _settled(request: Future) -> Future:
     """A cancelled or failed request is replaced by a resolved typed outcome."""
     if not request.done() or (not request.cancelled() and request.exception() is None):
         return request
+    subs = _subscriptions()
     settled = Future()
     settled.set_result(
-        subscriptions.AccountUnavailable(
-            subscriptions.AccountCheckFault.CANCELED, "Not checked"
+        subs.AccountUnavailable(
+            subs.AccountCheckFault.CANCELED, "Not checked"
         )
         if request.cancelled()
-        else _unavailable(subscriptions.AccountCheckFault.RAISED, request.exception())
+        else _unavailable(subs.AccountCheckFault.RAISED, request.exception())
     )
     return settled
 
@@ -207,23 +317,37 @@ class Mcp:
             self.stale = failed_line("Stale", error)
 
 
-UiMode: TypeAlias = Permissions | Accounts | Usage | ModelPicker | ServiceTierPicker | Mcp | Plugins | Blocks | PanelScript | None
-Opened: TypeAlias = OpenPlugins | OpenBlocks
+class _OpenedMeta(type):
+    def __instancecheck__(cls, instance: object) -> bool:
+        return isinstance(instance, OpenBlocks) or _is_open_plugins(instance)
+
+
+class Opened(metaclass=_OpenedMeta):
+    """Runtime-checkable union of `OpenPlugins | OpenBlocks` without eagerly loading plugins."""
+
+
+UiMode: TypeAlias = object
 
 
 def wait_ms(mode: UiMode) -> int | None:
     """The longest the loop may sleep: these lists show what another process changed."""
-    return round(LIMITS.journal_poll_seconds * 1000) if isinstance(mode, (Blocks, Plugins, Mcp)) else None
+    if mode is None:
+        return None
+    return round(LIMITS.journal_poll_seconds * 1000) if (isinstance(mode, (Blocks, Mcp)) or _is_plugins(mode)) else None
 
 
 def _mode_name(mode):
-    if isinstance(mode, ModelPicker):
+    if mode is None:
+        return "composer"
+    if _is_model_picker(mode):
         return f"model_{mode.step.value}"
-    if isinstance(mode, Plugins):
+    if _is_service_tier_picker(mode):
+        return "service_tier"
+    if _is_plugins(mode):
         return "plugins_list" if mode.at_list else "plugins_page"
     return {
-        type(None): "composer", Permissions: "permissions",
-        Accounts: "accounts", Usage: "usage", ServiceTierPicker: "service_tier", Mcp: "mcp",
+        Permissions: "permissions",
+        Accounts: "accounts", Usage: "usage", Mcp: "mcp",
         Blocks: "blocks", PanelScript: "panel_script",
     }[type(mode)]
 
@@ -247,7 +371,7 @@ def back(mode: UiMode, finish: Callable, *, cancel: bool = False) -> UiMode:
     """Escape steps back within model selection. Interrupt closes the whole picker."""
     source = _observe(mode)
     action = "back_interrupt" if cancel else "back_escape"
-    if isinstance(mode, (ModelPicker, ServiceTierPicker)):
+    if _is_model_picker(mode) or _is_service_tier_picker(mode):
         if not cancel and mode.back():
             return _trace(source, action, mode)
         finish({"outcome": "Unchanged"})
@@ -258,9 +382,11 @@ def back(mode: UiMode, finish: Callable, *, cancel: bool = False) -> UiMode:
     elif isinstance(mode, Mcp):
         finish({"outcome": "Viewed MCP servers"})
     elif isinstance(mode, Blocks):
+        if not cancel and mode.back():
+            return mode  # the filter line closed; the mode is the same
         if mode.by_command:
             finish({"outcome": mode.outcome})
-    elif isinstance(mode, Plugins):
+    elif _is_plugins(mode):
         if not cancel and mode.back():
             return _trace(source, action, mode)
         mode.close()
@@ -268,14 +394,14 @@ def back(mode: UiMode, finish: Callable, *, cancel: bool = False) -> UiMode:
     return _trace(source, action, None)
 
 def rows(mode: UiMode, client, profile, width, finish, status, *, height: int = 24):
-    if isinstance(mode, (Plugins, PanelScript)):
+    if isinstance(mode, PanelScript) or _is_plugins(mode):
         return mode.rows(width, height), mode, status
     if isinstance(mode, Blocks):
         shown = mode.rows(width, height)
         return ([], back(mode, finish), status) if mode.finished else (shown, mode, status)
-    if isinstance(mode, (ModelPicker, ServiceTierPicker)):
+    if _is_model_picker(mode) or _is_service_tier_picker(mode):
         source = _observe(mode)
-        result = refresh_picker(mode, finish, status)
+        result = _refresh_picker()(mode, finish, status)
         _trace(source, "refresh", result[1])
         return result
     if isinstance(mode, (Accounts, Permissions)):
@@ -287,9 +413,10 @@ def rows(mode: UiMode, client, profile, width, finish, status, *, height: int = 
             return [], _trace(source, "refresh", None), settled.status
         mode.decision = settled
     if isinstance(mode, Accounts):
+        subs = _subscriptions()
         mode.requests = [_settled(request) for request in mode.requests]
-        choices = subscriptions.picker_lines(
-            mode.requests, mode.index, profile, subscriptions.ACTIONS[mode.action]
+        choices = subs.picker_lines(
+            mode.requests, mode.index, profile, subs.ACTIONS[mode.action]
         )
         return (
             terminal_layout.account_rows(choices, width) + decision_rows(mode.decision), mode, status
@@ -302,10 +429,18 @@ def rows(mode: UiMode, client, profile, width, finish, status, *, height: int = 
         return terminal_layout.account_rows(lines, width), mode, status
     if isinstance(mode, Permissions):
         choices = slash.permission_modes(client.edition)
+        auto_offered = auto_approve_available(client.edition)
+        script_index = len(choices) + int(auto_offered)
         return (
-            terminal_layout.permission_rows(profile, mode.index, choices)
+            terminal_layout.permission_rows(
+                profile,
+                mode.index,
+                choices,
+                auto_allow=getattr(client, "auto_allow", False) is True,
+                auto_allow_offered=auto_offered,
+            )
             + ([] if mode.script is None else
-               [Row("selection" if mode.index == len(choices) else "detail", mode.script.label)])
+               [Row("selection" if mode.index == script_index else "detail", mode.script.label)])
             + decision_rows(mode.decision),
             mode, status,
         )
@@ -316,13 +451,20 @@ def permission_key(mode: Permissions, key, client, profile, revision, status, wo
     """Enter sends `configure` on the worker; the picker shows "Applying…" until it settles."""
     source = _observe(mode)
     choices = slash.permission_modes(client.edition)
+    auto_offered = auto_approve_available(client.edition)
+    option_count = len(choices) + int(auto_offered)
     if isinstance(mode.decision, Applying):
         return _trace(source, "ignored", mode), status  # one decision in flight at a time
     if key in (curses.KEY_UP, curses.KEY_DOWN, 9):
-        mode.index = (mode.index + (-1 if key == curses.KEY_UP else 1)) % (len(choices) + (mode.script is not None))
+        mode.index = (mode.index + (-1 if key == curses.KEY_UP else 1)) % (option_count + (mode.script is not None))
         mode.decision = QUIET
-    elif key in (10, 13) and mode.index == len(choices):
+    elif key in (10, 13) and mode.index == option_count and mode.script is not None:
         return _trace(source, "confirm", mode.script), status
+    elif key in (10, 13) and auto_offered and mode.index == len(choices):
+        mode.decision = _begin(
+            worker, "Auto-allow", lambda: slash.permissions(client, profile, revision, "auto-allow")
+        )
+        return _trace(source, "confirm", mode), status
     elif key in (10, 13):
         choice = choices[mode.index]
         mode.decision = _begin(
@@ -359,18 +501,20 @@ def account_key(mode: Accounts, key, client, profile, revision, finish, status, 
         mode.index = (mode.index + (-1 if key == curses.KEY_UP else 1)) % len(mode.requests)
         mode.decision = QUIET
     elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+        subs = _subscriptions()
         delta = -1 if key == curses.KEY_LEFT else 1
-        mode.action = (mode.action + delta) % len(subscriptions.ACTIONS)
+        mode.action = (mode.action + delta) % len(subs.ACTIONS)
     elif key in (10, 13):
-        label, provider, _ = subscriptions.OPTIONS[mode.index]
-        action = subscriptions.ACTIONS[mode.action]
+        subs = _subscriptions()
+        label, provider, _ = subs.OPTIONS[mode.index]
+        action = subs.ACTIONS[mode.action]
         if action == "login":
             finish({"outcome": f"Selected {label}"})
             return _trace(source, "confirm", None), status, "/login " + provider
         arguments = f"set {provider} {action}"
         mode.decision = _begin(
-            worker, subscriptions.ROLE_LABELS[action],
-            lambda: subscriptions.assign(client, arguments, profile, revision),
+            worker, subs.ROLE_LABELS[action],
+            lambda: subs.assign(client, arguments, profile, revision),
         )
         return _trace(source, "confirm", mode), status, None
     return _trace(source, _key_action(key), mode), status, None
@@ -417,16 +561,16 @@ def mcp_key(mode: Mcp, key, finish, status):
     return _trace(source, _key_action(key), mode), status, None
 
 
-def open_mode(result: Opened, worker: UiWorker) -> Plugins | Blocks:
+def open_mode(result: Opened, worker: UiWorker):
     if isinstance(result, OpenBlocks):
         result.pane.worker = worker
         return _trace(_observe(None), "open_blocks", result.pane)
-    return _trace(_observe(None), "open_plugins", Plugins(result.panel))
+    return _trace(_observe(None), "open_plugins", _plugins_cls()(result.panel))
 
 
 def mode_key(mode, key, client, profile, revision, finish, status, worker: UiWorker):
     """Give KEY to the open mode: the mode after it, the status, and a replacement draft or None."""
-    if isinstance(mode, (ModelPicker, ServiceTierPicker)):
+    if _is_model_picker(mode) or _is_service_tier_picker(mode):
         return *model_key(mode, key, finish, status), None
     if isinstance(mode, Mcp):
         return mcp_key(mode, key, finish, status)
@@ -449,7 +593,7 @@ def mode_key(mode, key, client, profile, revision, finish, status, worker: UiWor
     return _trace(source, _key_action(key), mode), status, None
 
 
-PICKER_COMMANDS = frozenset({"model", "service-tier", "permissions", "yolo", "providers", "mcp", "usage"})
+PICKER_COMMANDS = frozenset({"model", "service-tier", "permissions", "yolo", "auto-allow", "providers", "mcp", "usage"})
 
 
 def open_picker(command, client, submit, workspace, profile, revision, status):
@@ -467,18 +611,28 @@ def open_picker(command, client, submit, workspace, profile, revision, status):
 
 def _open_picker(command, client, submit, workspace, profile, revision, status):
     if command.name == "model":
-        read_models = partial(model_refresh.selectable_models, client)
-        return ModelPicker(client, submit, command.rest, workspace, read_models=read_models), "", None
+        read_models = partial(_model_refresh().selectable_models, client)
+        return _model_picker_cls()(client, submit, command.rest, workspace, read_models=read_models, across=True), "", None
     if command.name == "service-tier":
-        return ServiceTierPicker(client, submit, command.rest, workspace), "", None
-    if command.name in ("permissions", "yolo"):
-        mode = PermissionMode.YOLO.value if command.name == "yolo" else command.rest
+        return _service_tier_picker_cls()(client, submit, command.rest, workspace), "", None
+    if command.name in ("permissions", "yolo", "auto-allow"):
+        if command.name == "auto-allow":
+            mode = "auto-allow"
+        elif command.name == "yolo":
+            mode = PermissionMode.YOLO.value
+        else:
+            mode = command.rest
         if mode:
             return None, slash.permissions(client, profile, revision, mode), None
         choices = slash.permission_modes(client.edition)
-        current = permission_mode.current(profile)
+        auto_offered = auto_approve_available(client.edition)
+        if auto_offered and getattr(client, "auto_allow", False) is True:
+            selected_index = len(choices)
+        else:
+            current = permission_mode.current(profile)
+            selected_index = choices.index(current) if current in choices else 0
         script = None if client.viewer is not None else entry(bound_workspace(client))
-        return Permissions(choices.index(current) if current in choices else 0,
+        return Permissions(selected_index,
                            script=None if script is None else PanelScript(script)), "", None
     if command.name == "mcp":
         if client.viewer is not None:
@@ -502,12 +656,13 @@ def _open_picker(command, client, submit, workspace, profile, revision, status):
         raise ValueError(f"Unknown picker: {command.name}")
     if client.viewer is not None:
         raise ValueError("Providers requires the owner terminal")
+    subs = _subscriptions()
     if command.rest:
-        return None, status, subscriptions.assign(client, command.rest, profile, revision)
+        return None, status, subs.assign(client, command.rest, profile, revision)
     return Accounts(
         [
-            submit(account_check, partial(check, subscriptions.selected(profile, key)))
-            for _, key, check in subscriptions.OPTIONS
+            submit(account_check, partial(check, subs.selected(profile, key)))
+            for _, key, check in subs.OPTIONS
         ]
     ), "", None
 

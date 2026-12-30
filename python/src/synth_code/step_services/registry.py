@@ -71,6 +71,11 @@ class StepServices:
         self._uses: list[ServiceUse] = []
 
     @classmethod
+    def none(cls, workspace: Path, scratch: Path) -> StepServices:
+        """The shipped prompt, tools, loop and model, whatever the project has."""
+        return cls(workspace, scratch, None, MappingProxyType({}))
+
+    @classmethod
     def open(cls, workspace: Path, scratch: Path) -> StepServices:
         workspace, scratch = workspace.resolve(), scratch.resolve()
         try:

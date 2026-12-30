@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import account, codex_sub, enrollment, oauth, shoal, side_enrollment
+from ..account_check import AccountCheck, sign_in_undecided, still_signed_in
 from ..account_http import (
     INKLING,
     SERVICE_HTTP,
@@ -17,10 +19,19 @@ from ..account_http import (
     sanitize_error_code,
     sanitize_reason_category,
     sanitize_request_id,
+    sign_in_error,
 )
 from ..edition import beta_env
-from ..shoal import EXPIRED_SESSION_CODES
-from .classify import SIDE_ROLES, classify_error, evaluate_model_eligibility, recovery_state_for_reason
+from ..shoal import EXPIRED_SESSION_CODES, SESSION_EXPIRED
+from ..sign_in_token import SIGN_IN_OVER, AuthorityRefused
+from ..synth_authority import SynthAuthority, gives_a_token
+from .classify import (
+    RENEWS_ON_USE,
+    SIDE_ROLES,
+    classify_error,
+    evaluate_model_eligibility,
+    recovery_state_for_reason,
+)
 from .locking import AccountGenerationStore
 from .oauth_flow import OAuthResult, commit_oauth_token, run_device_flow, run_pkce_flow
 from .profiles import (
@@ -47,16 +58,49 @@ from .schema import (
 __all__ = [
     "CHATGPT_ORIGIN",
     "AuthSessionPorts",
+    "call_with_sdk",
     "chatgpt_local_snapshot",
     "doctor_live_chatgpt",
     "doctor_live_synth",
     "failed_event",
+    "refused_event",
     "safe_identity_label",
     "synth_lease_model_ids",
     "synth_local_snapshot",
 ]
 
 CHATGPT_ORIGIN = codex_sub.CHATGPT_CODEX_ORIGIN
+
+
+def _default_enroll_free(*, renew: bool = False, sdk: Any = None) -> dict[str, Any]:
+    return enrollment.enroll(None, False, renew=renew, sdk=sdk)
+
+
+def _default_enroll_paid(cap: int, *, renew: bool = False, sdk: Any = None) -> dict[str, Any]:
+    return enrollment.enroll(cap, True, renew=renew, sdk=sdk)
+
+
+def _default_active_lease(*, include_model_catalog: bool = True, sdk: Any = None) -> tuple[str, dict[str, Any]]:
+    return enrollment.active(include_model_catalog=include_model_catalog, sdk=sdk)
+
+
+def _default_own_lease(*, sdk: Any = None) -> tuple[Any, dict[str, Any]]:
+    return enrollment.own_record(sdk=sdk)
+
+
+def _default_forget_leases(*, base: str | None = None, bearer: str | None = None, sdk: Any = None) -> dict[str, Any]:
+    return enrollment.forget(base=base, bearer=bearer, sdk=sdk)
+
+
+def call_with_sdk(fn: Callable[..., Any], sdk: Any, *args: Any, **kwargs: Any) -> Any:
+    """Pass profile-bound `sdk` when the port accepts it, preserving narrow test fakes."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if "sdk" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs, sdk=sdk)
+    return fn(*args, **kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,17 +113,11 @@ class AuthSessionPorts:
     device_login: Callable[..., OAuthResult] = run_device_flow
     commit_oauth: Callable[[Any, OAuthResult], None] = commit_oauth_token
     account_receipt: Callable[[str, str], dict[str, Any]] = account.account_receipt
-    enroll_free: Callable[..., dict[str, Any]] = (
-        lambda *, renew=False: enrollment.enroll(None, False, renew=renew)
-    )
-    enroll_paid: Callable[..., dict[str, Any]] = (
-        lambda cap, *, renew=False: enrollment.enroll(cap, True, renew=renew)
-    )
-    active_lease: Callable[..., tuple[str, dict[str, Any]]] = (
-        lambda *, include_model_catalog=True: enrollment.active(include_model_catalog=include_model_catalog)
-    )
-    own_lease: Callable[[], tuple[Any, dict[str, Any]]] = enrollment.own_record
-    forget_leases: Callable[..., dict[str, Any]] = enrollment.forget
+    enroll_free: Callable[..., dict[str, Any]] = _default_enroll_free
+    enroll_paid: Callable[..., dict[str, Any]] = _default_enroll_paid
+    active_lease: Callable[..., tuple[str, dict[str, Any]]] = _default_active_lease
+    own_lease: Callable[..., tuple[Any, dict[str, Any]]] = _default_own_lease
+    forget_leases: Callable[..., dict[str, Any]] = _default_forget_leases
     check_free_eligibility: Callable[[str, str], Mapping[str, Any]] = enrollment.check_free_eligibility
     check_side_eligibility: Callable[[str, str], Mapping[str, Any]] = side_enrollment.check_side_eligibility
     read_codex_auth: Callable[[Path | None], codex_sub.CodexAuth] = codex_sub.read_auth
@@ -144,8 +182,26 @@ def failed_event(
     )
 
 
+def refused_event(
+    refusal: AuthorityRefused, operation: AuthOperation, provider: AuthProvider | None, **known: Any
+) -> FinalAuthEvent:
+    """The final answer when the saved sign-in gives no token: a new sign-in, or another try."""
+    error = sign_in_error(refusal)
+    reason, action = classify_error(error.code)
+    return failed_event(
+        operation, provider, reason=reason, action=action, authenticated=refusal.code not in SIGN_IN_OVER,
+        detail=still_signed_in(error.kind) if sign_in_undecided(error.kind) else f"{AccountCheck.of(error.kind).cause}.",
+        **known,
+    )
+
+
+def _ahead(moment: float | None, now: float) -> float | None:
+    """MOMENT while it is still to come. The app takes a sign-in whose end has passed for none at all."""
+    return moment if moment is not None and moment > now else None
+
+
 def _local_synth_lease(
-    ports: AuthSessionPorts, now: float
+    ports: AuthSessionPorts, sdk: Any, now: float
 ) -> tuple[str, FundingKind, float | None, list[str], str | None]:
     explicit = bool(
         beta_env("SYNTH_CODE_INFERENCE_SESSION") or beta_env("SYNTH_CODE_INFERENCE_GRANT_FILE")
@@ -153,7 +209,7 @@ def _local_synth_lease(
     if explicit:
         return "configured_unverified", FundingKind.CONFIGURED, None, [INKLING], None
     try:
-        record, meta = ports.own_lease()
+        record, meta = call_with_sdk(ports.own_lease, sdk)
     except AdapterError as error:
         return error.code, FundingKind.UNKNOWN, None, [], None
     if record is None:
@@ -167,7 +223,12 @@ def _local_synth_lease(
     binding = meta.get("binding")
     org_id = binding.get("org_id") if isinstance(binding, Mapping) else None
     if type(expires_at) in (int, float) and expires_at <= now:
-        return "shoal_session_expired", funding, float(expires_at), [], org_id
+        # An hour's session ends in every pause. That is a reason to sign in again only when the sign-in is over too.
+        base = sdk.status().base_url
+        signed_in = sdk.read_tokens().get(base)
+        if signed_in is not None and gives_a_token(signed_in, now):
+            return RENEWS_ON_USE, funding, None, [INKLING], org_id
+        return SESSION_EXPIRED, funding, None, [], org_id
     return (
         "verified",
         funding,
@@ -185,7 +246,7 @@ def synth_local_snapshot(
     """Build local-only Synth status snapshot without network calls."""
     state = store.read(AuthProvider.SYNTH)
     sdk = ports.authority_for_profile(profile)
-    auth = sdk.status()
+    auth = sdk.local_status() if type(sdk) is SynthAuthority else sdk.status()
     authenticated = bool(auth.authenticated or beta_env("SYNTH_CODE_CUSTOMER_KEY"))
     now = ports.clock()
 
@@ -235,7 +296,7 @@ def synth_local_snapshot(
             effective_model_eligibility=[],
             funding=FundingKind.NONE,
             allowance_state="account_only",
-            expires_at=auth.expires_at,
+            expires_at=_ahead(auth.expires_at, now),
             last_verified_at=state.last_verified_at,
             account_generation=state.account_generation,
             recovery_state=RecoveryState.GRANT_REQUIRED,
@@ -246,7 +307,7 @@ def synth_local_snapshot(
             shared_sdk_logout_scope=dict(SHARED_SDK_LOGOUT_SCOPE),
         )
 
-    grant, funding, lease_exp, models, lease_org = _local_synth_lease(ports, now)
+    grant, funding, lease_exp, models, lease_org = _local_synth_lease(ports, sdk, now)
     ready, eligible, reason, action = evaluate_model_eligibility(
         provider=AuthProvider.SYNTH,
         role="core",
@@ -270,8 +331,8 @@ def synth_local_snapshot(
         inference_grant=grant,
         effective_model_eligibility=eligible,
         funding=funding,
-        allowance_state="available" if ready else "unverified",
-        expires_at=lease_exp if lease_exp is not None else auth.expires_at,
+        allowance_state="available" if ready and grant != RENEWS_ON_USE else "unverified",
+        expires_at=lease_exp if lease_exp is not None else _ahead(auth.expires_at, now),
         last_verified_at=state.last_verified_at,
         account_generation=state.account_generation,
         recovery_state=recovery_state_for_reason(reason, authenticated=True),
@@ -300,6 +361,8 @@ def chatgpt_local_snapshot(
         else None
     )
     try:
+        if auth_file is None:
+            raise shoal.ShoalError("codex_auth_missing")
         codex_auth = ports.read_codex_auth(auth_file)
     except shoal.ShoalError as error:
         reason, action = classify_error(error.code)
@@ -324,7 +387,9 @@ def chatgpt_local_snapshot(
             external_codex_choices=choices,
         )
 
-    plan = codex_auth.plan or state.plan or "ChatGPT"
+    # An external profile may change independently of the saved login record.
+    plan = codex_auth.plan or "ChatGPT"
+    same_account = codex_auth.account_id is not None and codex_auth.account_id == state.organization_id
     return ProviderSnapshot(
         provider=AuthProvider.CHATGPT,
         authenticated=True,
@@ -332,13 +397,15 @@ def chatgpt_local_snapshot(
         profile_name=profile.name,
         profile_mode=profile.mode,
         origin=CHATGPT_ORIGIN,
-        organization_id=codex_auth.account_id or state.organization_id,
+        # An external profile can switch without changing our account generation.
+        # Only the current local status may identify the owner of a desktop draft.
+        organization_id=codex_auth.account_id,
         plan=plan,
         inference_grant="chatgpt_subscription",
         effective_model_eligibility=list(codex_sub.MODELS),
         funding=FundingKind.CHATGPT_SUBSCRIPTION,
         allowance_state="available",
-        last_verified_at=state.last_verified_at,
+        last_verified_at=state.last_verified_at if same_account else None,
         account_generation=state.account_generation,
         recovery_state=RecoveryState.NONE,
         reason_category=ReasonCategory.OK,
@@ -575,7 +642,10 @@ def doctor_live_synth(
 
     sdk = ports.authority_for_profile(profile)
     try:
-        base, bearer = sdk.credentials()
+        try:
+            base, bearer = sdk.credentials()
+        except AuthorityRefused as refusal:
+            raise sign_in_error(refusal) from refusal
         if not bearer:
             return local_snap.model_copy(
                 update={
@@ -595,7 +665,7 @@ def doctor_live_synth(
             uncertain=error.uncertain,
             reason_category=error.reason_category,
         )
-        authenticated = error.kind.status != 401
+        authenticated = error.kind.status != 401 and error.kind.detail not in SIGN_IN_OVER
         return local_snap.model_copy(
             update={
                 "authenticated": authenticated,
@@ -631,7 +701,7 @@ def doctor_live_synth(
     oauth_token_present = (
         sdk.status().source == "oauth" and not beta_env("SYNTH_CODE_CUSTOMER_KEY")
     )
-    record, _ = ports.own_lease()
+    record, _ = call_with_sdk(ports.own_lease, sdk)
     if record is None:
         if oauth_token_present:
             projection, elig_error = _query_core_eligibility(ports, base, bearer, request.role)
@@ -663,7 +733,7 @@ def doctor_live_synth(
         ), False
 
     try:
-        _, lease_info = ports.active_lease(include_model_catalog=True)
+        _, lease_info = call_with_sdk(ports.active_lease, sdk, include_model_catalog=True)
     except AdapterError as error:
         if oauth_token_present and error.kind.base in (
             *EXPIRED_SESSION_CODES,
@@ -761,6 +831,8 @@ def doctor_live_chatgpt(
     if not local_snap.authenticated:
         return local_snap, False
     auth_file, _ = resolve_chatgpt_auth_path(profile=profile, config_root=config_root)
+    if auth_file is None:
+        return chatgpt_local_snapshot(profile, store, ports, config_root=config_root), False
     codex_auth = ports.read_codex_auth(auth_file)
     plan, limits = ports.probe_codex_usage(codex_auth)
     allowance_state = "available" if limits is not None else "usage_unavailable"

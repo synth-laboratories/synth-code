@@ -13,10 +13,13 @@ import struct
 import sys
 import tempfile
 import zlib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from . import notebook_receipts
+from .limits import LIMITS
+from .limits_python import LIMITS as PY_LIMITS
 from .notebook_conjecture import validate_notes
 from .notebook_handoff_archive import (
     archive_bytes,
@@ -26,6 +29,7 @@ from .notebook_handoff_archive import (
 )
 from .notebook_outline import _depths
 from .notebook_package import ARTIFACT_BYTES_MAX, PACKAGE_BYTES_MAX, _path
+from .notebook_path_scrub import machine_paths, readings
 from .notebook_project import Block, NotebookProject, Page, _decode, _payload
 from .notebook_view_freeze import opened_views
 
@@ -49,11 +53,8 @@ _SECRET = re.compile(
     rb"password|client[_-]?secret|authorization)\s*[\"']?\s*[:=]\s*[\"']?[^\s,\"'}]{4,}|"
     rb"\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|fixture-private-[A-Za-z0-9_-]+))"
 )
-# "http://" in an embedded font licence is not a Windows drive path.
-# Control bytes cannot start a Windows filename in an embedded font program.
 _MACHINE = re.compile(
-    rb"(?i)(?:/(?:Users|home|private|tmp|var|etc|Volumes)/|"
-    rb"(?<![A-Z0-9_])[A-Z]:[\\/](?![/\x00-\x1f])|file://)"
+    rb"(?i)(?:/(?:Users|home|private|tmp|var|etc|Volumes)/|file://)"
 )
 _PDF_METADATA = re.compile(
     rb"/(?:Author|Creator|Producer|Title|Subject|Keywords|Metadata|Info|EmbeddedFiles|"
@@ -128,10 +129,10 @@ def _privacy_issues(path: str, data: bytes) -> list[dict]:
         or suffix == ".log"
     ):
         findings.append("private_cache_log_or_credentials")
-    # Search both the literal and JSON-escaped machine forms in exported text.
-    if _SECRET.search(data) or _SECRET.search(path.encode()):
+    texts = readings(data)
+    if any(map(_SECRET.search, (*texts, path.encode()))):
         findings.append("credential_marker")
-    if _MACHINE.search(data) or re.search(rb"[A-Za-z]:\\\\", data):
+    if any(_MACHINE.search(text) or any(machine_paths(text.decode("latin-1"))) for text in texts):
         findings.append("machine_path")
     if suffix == ".pdf":
         if not _safe_pdf(data):
@@ -151,40 +152,128 @@ def _privacy_issues(path: str, data: bytes) -> list[dict]:
     return [{"path": path, "code": finding} for finding in findings]
 
 
+_PDF_ACTIVE = re.compile(rb"/(?:Encrypt|RichMedia|AcroForm|XFA|AA)\b")
+_PDF_STREAM_RE = re.compile(rb"endstream\b|stream[ \t\f\x00]*(?:\r\n|\n|\r)")
+_PDF_FLATE = re.compile(rb"\s*(?:/FlateDecode(?=[\s<>/])|\[\s*/FlateDecode\s*\])")
+_PDF_NAME_ESCAPE_RE = re.compile(rb"#([0-9a-fA-F]{2})")
+_PDF_EXPANDED_MAX = min(ARTIFACT_BYTES_MAX, LIMITS.notebook_pdf_max_bytes)
+_FLATE_CHUNK_BYTES = PY_LIMITS.pdf_inflate_bytes
+
+
+def _unescape_pdf_names(raw: bytes) -> bytes:
+    return _PDF_NAME_ESCAPE_RE.sub(lambda match: bytes.fromhex(match.group(1).decode("ascii")), raw)
+
+
+def _is_zlib_header(raw: bytes) -> bool:
+    if len(raw) < 2:
+        return False
+    cmf, flg = raw[0], raw[1]
+    return (cmf & 0x0F) == 0x08 and (cmf >> 4) <= 7 and ((cmf << 8) + flg) % 31 == 0
+
+
+def _decompress_flate_bounded(content: bytes, limit: int) -> bytes | None:
+    if limit < 0:
+        return None
+    decompressor = zlib.decompressobj()
+    chunks: list[bytes] = []
+    total = 0
+    view = memoryview(content)
+    try:
+        for offset in range(0, len(view), _FLATE_CHUNK_BYTES):
+            part: bytes | memoryview = view[offset : offset + _FLATE_CHUNK_BYTES]
+            while part:
+                remaining = limit - total
+                step = min(remaining + 1, _FLATE_CHUNK_BYTES)
+                out = decompressor.decompress(part, step)
+                total += len(out)
+                if total > limit:
+                    return None
+                if out:
+                    chunks.append(out)
+                if decompressor.eof:
+                    return b"".join(chunks)
+                part = decompressor.unconsumed_tail
+        remaining = limit - total
+        tail = decompressor.flush(remaining + 1)
+        total += len(tail)
+        if not decompressor.eof or total > limit:
+            return None
+        if tail:
+            chunks.append(tail)
+        return b"".join(chunks)
+    except zlib.error:
+        return None
+
+
+def _strip_stream_eol(content: bytes) -> bytes:
+    if content.endswith(b"\r\n"):
+        return content[:-2]
+    if content.endswith((b"\n", b"\r")):
+        return content[:-1]
+    return content
+
+
+def _pdf_streams(data: bytes) -> Iterator[tuple[bytes, bool]]:
+    """Pair delimiters in one pass. A decoy must never consume a later stream."""
+    opening = None
+    for token in _PDF_STREAM_RE.finditer(data):
+        if token[0] != b"endstream":
+            if opening is not None:
+                raise ValueError("ambiguous PDF stream")
+            opening = token
+            continue
+        if opening is None:
+            raise ValueError("unmatched PDF stream end")
+        start = opening.start()
+        header_start = data.rfind(b"<<", max(0, start - 4096), start)
+        header = _unescape_pdf_names(data[header_start if header_start >= 0 else max(0, start - 512):start])
+        content = _strip_stream_eol(data[opening.end():token.start()])
+        yield content, b"/FlateDecode" in header or _is_zlib_header(content)
+        opening = None
+    if opening is not None:
+        raise ValueError("unterminated PDF stream")
+
+
 def _safe_pdf(data: bytes) -> bool:
     # Conservative screening: reject opaque object streams, embedded files,
     # metadata and actions. A metadata-free static substitute can be selected.
     if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
         return False
     # PDF name escapes can encode metadata or action names.
-    decoded = re.sub(
-        rb"#([0-9a-fA-F]{2})", lambda match: bytes.fromhex(match.group(1).decode("ascii")), data
-    )
-    if _PDF_METADATA.search(decoded) or re.search(
-        rb"/(?:Encrypt|RichMedia|AcroForm|XFA|AA)\b", decoded
-    ):
+    decoded = _unescape_pdf_names(data)
+    if _PDF_METADATA.search(decoded) or _PDF_ACTIVE.search(decoded):
         return False
     if _SECRET.search(decoded) or _MACHINE.search(decoded):
         return False
     # Compressed PDF streams may contain content and metadata. Refuse unknown
     # filters rather than treat unchecked binary data as screened.
-    filters = re.findall(rb"/Filter\s*(\[[^]]*\]|/[^\s<>()/]+)", decoded)
-    if any(value not in (b"/FlateDecode", b"[/FlateDecode]") for value in filters):
+    if any(not _PDF_FLATE.match(decoded, key.end()) for key in re.finditer(rb"/Filter\b", decoded)):
         return False
-    for match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.DOTALL):
-        if len(match.group(1)) > ARTIFACT_BYTES_MAX:
+    try:
+        return _safe_pdf_streams(data)
+    except ValueError:
+        return False
+
+
+def _safe_pdf_streams(data: bytes) -> bool:
+    total_expanded = 0
+    for content, is_flate in _pdf_streams(data):
+        if len(content) > ARTIFACT_BYTES_MAX:
             return False
-        content = match.group(1)
-        if not content.startswith((b"x\x01", b"x\x5e", b"x\x9c", b"x\xda")):
+        if not is_flate:
             continue
-        try:
-            decompressor = zlib.decompressobj()
-            expanded = decompressor.decompress(content, ARTIFACT_BYTES_MAX + 1)
-            if not decompressor.eof or len(expanded) > ARTIFACT_BYTES_MAX:
-                return False
-        except zlib.error:
+        expanded = _decompress_flate_bounded(content, _PDF_EXPANDED_MAX - total_expanded)
+        if expanded is None:
             return False
-        if _PDF_METADATA.search(expanded) or _SECRET.search(expanded) or _MACHINE.search(expanded):
+        total_expanded += len(expanded)
+        expanded_decoded = _unescape_pdf_names(expanded)
+        if (
+            _PDF_METADATA.search(expanded_decoded)
+            or _PDF_ACTIVE.search(expanded_decoded)
+            or _SECRET.search(expanded)
+            or _MACHINE.search(expanded)
+            or any(machine_paths(expanded.decode("latin-1")))
+        ):
             return False
     return True
 

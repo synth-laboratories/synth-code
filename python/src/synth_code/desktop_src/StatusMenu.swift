@@ -3,12 +3,12 @@ import AppKit
 /// What the menu bar menu offers for one state of the app. What waits for the owner stands first, the rest by what
 /// it acts on, so the first level stays short however many sessions there are.
 enum StatusMenu {
-  enum Command: Equatable {
+  enum Command: Equatable, Sendable {
     case decide, openApp, pill
     case session(Destination)
     case newSession, meteredSession, attachProject, sessionList, stopReview, detach
     case panels, hiddenPanels, reviewSelection
-    case settings, plugins, usage, projectContext, update, commandLine, connections
+    case settings, plugins, usage, projectContext, update, commandLine, connections, notifications
     case quit
   }
 
@@ -31,10 +31,11 @@ enum StatusMenu {
     /// Whether connections are remembered. None: a rule decides it, not the owner.
     var remembers: Bool?
     var projectContext = false
+    var notifications = true
   }
 
-  struct Entry: Equatable {
-    enum Kind: Equatable { case command(Command), fact, group([Entry]), line }
+  struct Entry: Equatable, Sendable {
+    enum Kind: Equatable, Sendable { case command(Command), fact, group([Entry]), line }
     let title: String
     let kind: Kind
     var symbol: String?
@@ -100,6 +101,7 @@ enum StatusMenu {
       Entry(title: "Access and usage", kind: .command(.usage)),
     ] + (state.projectContext ? [Entry(title: "Project context…", kind: .command(.projectContext))] : []) + [
       .line,
+      Entry(title: "Notifications", kind: .command(.notifications), checked: state.notifications),
       Entry(title: tool.words, kind: tool.managed ? .fact : .command(.commandLine)),
     ] + (state.remembers.map {
       [Entry(title: $0 ? "Forget saved connections" : "Remember connections", kind: .command(.connections))]

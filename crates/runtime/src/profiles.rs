@@ -4,13 +4,13 @@ use crate::turn_actor::JobPhase;
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::advice::facts::{ConfigField, ConfigScope, config_changed, rule_paused};
-use crate::models::{Provider, SideModelBinding};
+use crate::models::{InitialCoreModel, Provider, SideModelBinding};
 
 pub const DEFAULT_ATTENTION_MIN_DELTA: f64 = 0.0;
 pub const DEFAULT_ATTENTION_NOTIFY: bool = false;
@@ -233,13 +233,19 @@ pub(crate) struct ConfigureReceipt {
     seq: Option<i64>,
 }
 
+#[derive(Default)]
+pub(crate) struct InitialModels<'a> {
+    pub core: Option<&'a InitialCoreModel>,
+    pub side: &'a [SideModelBinding],
+}
+
 pub fn configure(
     db: &mut Connection,
     run: &str,
     profile: Profile,
     expected_revision: Option<&str>,
 ) -> Result<ConfigureReceipt> {
-    configure_with_initial_models(db, run, profile, expected_revision, &[])
+    configure_with_initial_models(db, run, profile, expected_revision, InitialModels::default())
 }
 
 pub(crate) fn configure_with_initial_models(
@@ -247,7 +253,21 @@ pub(crate) fn configure_with_initial_models(
     run: &str,
     profile: Profile,
     expected_revision: Option<&str>,
-    initial_side_models: &[SideModelBinding],
+    initial: InitialModels<'_>,
+) -> Result<ConfigureReceipt> {
+    let tx = db.transaction()?;
+    let receipt = configure_in(&tx, run, profile, expected_revision, initial)?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+/// As [`configure_with_initial_models`], in a transaction that the caller commits.
+pub(crate) fn configure_in(
+    tx: &Transaction<'_>,
+    run: &str,
+    profile: Profile,
+    expected_revision: Option<&str>,
+    initial: InitialModels<'_>,
 ) -> Result<ConfigureReceipt> {
     ensure!(
         profile.protocol == 1,
@@ -319,7 +339,6 @@ pub(crate) fn configure_with_initial_models(
     )?;
     let config = serde_json::to_string(&profile)?;
     let revision = format!("{:x}", Sha256::digest(config.as_bytes()));
-    let tx = db.transaction()?;
     let prev = tx
         .query_row(
             "SELECT rev FROM profiles WHERE run=? ORDER BY seq DESC LIMIT 1",
@@ -328,7 +347,11 @@ pub(crate) fn configure_with_initial_models(
         )
         .optional()?;
     ensure!(
-        initial_side_models.is_empty() || prev.is_none(),
+        initial.core.is_none() || prev.is_none(),
+        DomainRefusalCode::StaleProfileRevision.required(Some(run), "initial_core_model_requires_new_run")
+    );
+    ensure!(
+        initial.side.is_empty() || prev.is_none(),
         DomainRefusalCode::StaleProfileRevision.required(Some(run), "initial_side_models_require_new_run")
     );
     if let Some(expected) = expected_revision {
@@ -345,7 +368,7 @@ pub(crate) fn configure_with_initial_models(
     let scope = ConfigScope::Run { run };
     let old_profile = prev
         .as_deref()
-        .map(|rev| load_revision(&tx, run, rev))
+        .map(|rev| load_revision(tx, run, rev))
         .transpose()?;
     let previous = prev
         .as_deref()
@@ -385,7 +408,7 @@ pub(crate) fn configure_with_initial_models(
             r.get(0)
         })?;
         let cursor = rule_paused(
-            &tx,
+            tx,
             run,
             source,
             "panel.changed",
@@ -393,7 +416,7 @@ pub(crate) fn configure_with_initial_models(
             json!({"revision": revision, "cause": "self_trigger", "rule": "panel.changed"}),
         )?;
         config_changed(
-            &tx,
+            tx,
             run,
             Some(cursor),
             scope,
@@ -413,17 +436,26 @@ pub(crate) fn configure_with_initial_models(
                 seq: None,
             });
         }
-        let active: u64 = tx.query_row(
-            "SELECT count(*) FROM jobs WHERE run=?1 AND phase IN (?2,?3)",
-            params![run, JobPhase::Running.as_str(), JobPhase::Stopping.as_str()],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            active == 0,
-            DomainRefusalCode::ProfileBoundaryBusy.limit(Some(run), "active_jobs_eq", 0, active)
-        );
+        // Permission-only changes (`manual` <-> `yolo`) take effect at once, even while a job runs:
+        // `step_loop::turn_workspace_write` reads the latest profile on each tool call.
+        let permissions_only = old_profile
+            .as_ref()
+            .map(|old| only_changes_permissions(old, &profile))
+            .transpose()?
+            == Some(true);
+        if !permissions_only {
+            let active: u64 = tx.query_row(
+                "SELECT count(*) FROM jobs WHERE run=?1 AND phase IN (?2,?3)",
+                params![run, JobPhase::Running.as_str(), JobPhase::Stopping.as_str()],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                active == 0,
+                DomainRefusalCode::ProfileBoundaryBusy.limit(Some(run), "active_jobs_eq", 0, active)
+            );
+        }
         let seq = config_changed(
-            &tx,
+            tx,
             run,
             None,
             scope,
@@ -431,9 +463,13 @@ pub(crate) fn configure_with_initial_models(
             previous,
             Some(candidate),
         )?;
-        let subagents_ended = crate::delegation::waiting_wake(&tx, run)?;
+        if permissions_only {
+            tx.execute("INSERT INTO profiles VALUES(?,?,?,?)", params![run, seq, revision, config])?;
+            return Ok(ConfigureReceipt { revision, active: true, seq: Some(seq) });
+        }
+        let subagents_ended = crate::delegation::waiting_wake(tx, run)?;
         crate::composition::install(
-            &tx,
+            tx,
             run,
             &revision,
             seq,
@@ -443,19 +479,35 @@ pub(crate) fn configure_with_initial_models(
             "INSERT INTO profiles VALUES(?,?,?,?)",
             params![run, seq, revision, config],
         )?;
-        crate::wakes::policy::configure_agents(&tx, run, &profile)?;
+        crate::wakes::policy::configure_agents(tx, run, &profile)?;
         if let Some(after_pause_of) = subagents_ended {
-            crate::delegation::wake_under_profile(&tx, run, seq, after_pause_of.as_deref())?;
+            crate::delegation::wake_under_profile(tx, run, seq, after_pause_of.as_deref())?;
         }
-        crate::models::apply_initial_side_models(&tx, run, profile.side, initial_side_models)?;
+        crate::models::apply_initial_side_models(tx, run, profile.side, initial.side)?;
+        if let Some(choice) = initial.core {
+            ensure!(
+                choice.provider == profile.core,
+                DomainRefusalCode::ModelProviderMismatch.required(Some(run), "provider_matches_role")
+            );
+            crate::models::continue_core(tx, run, profile.core, &choice.model, choice.effort.as_deref())?;
+        }
         seq
     };
-    tx.commit()?;
     Ok(ConfigureReceipt {
         revision,
         active: profile.wake != "panel.changed",
         seq: Some(seq),
     })
+}
+
+/// The owner can switch permissions in either direction without changing the running job.
+fn only_changes_permissions(old: &Profile, new: &Profile) -> anyhow::Result<bool> {
+    let rest = |profile: &Profile| -> anyhow::Result<serde_json::Value> {
+        let mut rest = serde_json::to_value(profile)?;
+        rest.as_object_mut().context("profile_object")?.remove("permissions");
+        Ok(rest)
+    };
+    Ok(old.permissions != new.permissions && rest(old)? == rest(new)?)
 }
 
 #[cfg(test)]
@@ -524,6 +576,73 @@ mod tests {
         crate::journal::append_test_fact(&tx, run, "run.started", 0, json!({}))?;
         tx.commit()?;
         Ok(TempJournal { dir, db })
+    }
+
+    #[test]
+    fn chatgpt_subagent_default_starts_with_core_and_remains_independent() -> Result<()> {
+        use crate::models::{SideModelScope, resolve_binding, set};
+
+        let run = "new-chatgpt-thread";
+        let mut journal = open_test_journal("new-thread", run)?;
+        let provider = Provider::ChatGptSubscription;
+        let model = "gpt-6.3-astra";
+        let profile = serde_json::from_value(json!({
+            "protocol": 1, "core": provider, "side": provider, "wake": "manual",
+            "subagents": "on"
+        }))?;
+        let core = InitialCoreModel {
+            provider,
+            model: model.into(),
+            effort: Some("low".into()),
+        };
+        let side = [SideModelBinding {
+            scope: SideModelScope::AllSideAgents,
+            provider,
+            model: model.into(),
+            effort: Some("high".into()),
+        }];
+        let initial = InitialModels {
+            core: Some(&core),
+            side: &side,
+        };
+        let receipt = configure_with_initial_models(&mut journal.db, run, profile, None, initial)?;
+        for (role, effort) in [("core", "low"), ("@children", "low"), ("side", "high")] {
+            let selected = resolve_binding(&journal.db, run, role, provider.id())?;
+            assert_eq!(selected.model.as_deref(), Some(model), "{role}");
+            assert_eq!(selected.effort.as_deref(), Some(effort), "{role}");
+        }
+
+        set(
+            &mut journal.db,
+            run,
+            "@children",
+            provider,
+            Some(model),
+            Some("medium"),
+        )?;
+        let (_, mut profile) = load_active(&journal.db, run)?;
+        profile.permissions = Some(WorkspacePermissions::Manual);
+        configure(&mut journal.db, run, profile, Some(&receipt.revision))?;
+        let children = resolve_binding(&journal.db, run, "@children", provider.id())?;
+        let core = resolve_binding(&journal.db, run, "core", provider.id())?;
+        assert_eq!(children.effort.as_deref(), Some("medium"));
+        assert_eq!(core.effort.as_deref(), Some("low"));
+        Ok(())
+    }
+
+    #[test]
+    fn chatgpt_subagent_default_requires_an_initial_core_selection() -> Result<()> {
+        let run = "chatgpt-no-selection";
+        let mut journal = open_test_journal("no-selection", run)?;
+        let profile = serde_json::from_value(json!({
+            "protocol": 1, "core": "chatgpt-subscription", "side": "inkling-2-mini",
+            "wake": "manual"
+        }))?;
+        configure(&mut journal.db, run, profile, None)?;
+        let (_, profile) = load_active(&journal.db, run)?;
+        let state = crate::models::snapshot(&journal.db, run, Some(&profile))?;
+        assert!(!state.overrides.contains_key("@children"));
+        Ok(())
     }
 
     fn profile_with_agents(subagents: Option<&str>, prompt_text: &str, tool: &str, cadence_s: u64) -> Result<Profile> {

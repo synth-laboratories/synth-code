@@ -24,10 +24,12 @@ __all__ = [
     "AuthProfile",
     "authority_for_profile",
     "detect_external_codex_auth",
+    "disconnect_chatgpt_profile",
     "external_codex_dir",
     "read_chatgpt_profile_choice",
     "resolve_chatgpt_auth_path",
     "resolve_profile",
+    "select_owned_chatgpt_profile",
     "synth_chatgpt_dir",
     "synth_code_config_root",
     "trusted_profiles_config_path",
@@ -145,21 +147,47 @@ def detect_external_codex_auth() -> tuple[bool, Path]:
         os.close(fd)
 
 
-def read_chatgpt_profile_choice(*, config_root: Path | None = None) -> ChatGPTProfileChoice | None:
-    """Read the user's explicit ChatGPT profile choice without touching external credentials."""
+def _saved_selection(config_root: Path | None) -> tuple[ChatGPTProfileChoice | None, bool]:
     doc = _read_private_json(
         _chatgpt_choice_path(config_root=config_root),
         error_code="chatgpt_profile_config_invalid",
     )
     if doc is None:
-        return None
+        return None, False
+    if "disconnected" in doc:
+        if (
+            doc != {"schema": 1, "choice": ChatGPTProfileChoice.SYNTH_PROFILE.value, "disconnected": True}
+            or doc["disconnected"] is not True
+        ):
+            raise AuthContractError("chatgpt_profile_config_invalid", "Invalid disconnected profile.")
+        return None, True
     raw_choice = doc.get("choice")
-    if not isinstance(raw_choice, str):
-        return None
+    if raw_choice is None:
+        return None, False
     try:
-        return ChatGPTProfileChoice(raw_choice)
-    except ValueError:
-        return None
+        return ChatGPTProfileChoice(raw_choice), False
+    except ValueError as error:
+        raise AuthContractError(
+            "chatgpt_profile_config_invalid",
+            f"Unsupported ChatGPT profile choice {raw_choice!r}.",
+        ) from error
+
+
+def read_chatgpt_profile_choice(*, config_root: Path | None = None) -> ChatGPTProfileChoice | None:
+    """Read the user's explicit ChatGPT profile choice without touching external credentials."""
+    return _saved_selection(config_root)[0]
+
+
+def disconnect_chatgpt_profile(*, config_root: Path | None = None) -> None:
+    """Detach from standalone Codex without selecting any other stored account."""
+    target = _chatgpt_choice_path(config_root=config_root)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Readers predating disconnect must at least avoid rediscovering standalone Codex.
+    atomic_write_json(
+        target.parent, target.name,
+        {"schema": 1, "choice": ChatGPTProfileChoice.SYNTH_PROFILE.value, "disconnected": True},
+        prefix="chatgpt_profile",
+    )
 
 
 def write_chatgpt_profile_choice(
@@ -177,16 +205,22 @@ def write_chatgpt_profile_choice(
     return target
 
 
+def select_owned_chatgpt_profile() -> None:
+    """Pin the shared profile for direct CLI login and removal."""
+    write_chatgpt_profile_choice(ChatGPTProfileChoice.SYNTH_PROFILE)
+
+
 def resolve_chatgpt_auth_path(
     *,
     profile: AuthProfile | None = None,
     explicit_choice: ChatGPTProfileChoice | None = None,
     config_root: Path | None = None,
     for_login: bool = False,
-) -> tuple[Path, str]:
+) -> tuple[Path | None, str]:
     """Resolve the active ChatGPT `auth.json` path and its source label.
 
     - Isolated profiles (`staging`, `isolated`) strictly use their own `chatgpt_codex_dir`.
+    - Disconnected clients have no active path until an explicit sign-in or selection.
     - Explicit `CODEX_HOME` environment variable is honoured for Desktop launchers and tests.
     - Explicit user preference (`use_external_codex` vs `sign_in_synth_profile`) is honoured
       without ever copying credential files between directories.
@@ -195,26 +229,26 @@ def resolve_chatgpt_auth_path(
     if profile is not None and profile.isolated:
         return profile.chatgpt_codex_dir / "auth.json", profile.mode.value
 
-    configured_home = os.environ.get("CODEX_HOME")
+    # Re-read the decision even for a long-lived client with an older AuthProfile.
+    saved, disconnected = _saved_selection(config_root)
+    if disconnected and not for_login:
+        return None, "disconnected"
+    configured_home = (os.environ.get("CODEX_HOME") or "").strip()
     if configured_home:
         return Path(configured_home).expanduser() / "auth.json", "env_codex_home"
 
-    choice = explicit_choice
-    if choice is None:
-        choice = (
-            profile.chatgpt_choice if profile is not None
-            else read_chatgpt_profile_choice(config_root=config_root)
-        )
-
+    choice = explicit_choice or saved
+    if choice is None and profile is not None and not disconnected:
+        choice = profile.chatgpt_choice
     synth_dir = profile.chatgpt_codex_dir if profile is not None else synth_chatgpt_dir(config_root=config_root)
     synth_auth = synth_dir / "auth.json"
     ext_auth = external_codex_dir() / "auth.json"
 
+    if for_login and explicit_choice is None:
+        return synth_auth, "synth_profile"
     if choice is ChatGPTProfileChoice.EXTERNAL_CODEX:
         return ext_auth, "external_codex"
     if choice is ChatGPTProfileChoice.SYNTH_PROFILE:
-        return synth_auth, "synth_profile"
-    if for_login:
         return synth_auth, "synth_profile"
     if synth_auth.exists():
         return synth_auth, "synth_profile"
@@ -242,7 +276,7 @@ def _validate_profile_name(name: str) -> str:
 def _reject_repo_overrides(repo_config: Mapping[str, Any] | None) -> None:
     if not repo_config:
         return
-    present = sorted(_FORBIDDEN_REPO_KEYS.intersection(str(k).lower() for k in repo_config.keys()))
+    present = sorted(_FORBIDDEN_REPO_KEYS.intersection(str(k).lower() for k in repo_config))
     if present:
         raise AuthContractError(
             "repo_issuer_override_refused",

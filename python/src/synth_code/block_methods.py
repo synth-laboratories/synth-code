@@ -12,6 +12,7 @@ from typing import Final
 from .block_memory import memory_text
 from .block_text import plain_line
 from .limits import LIMITS
+from .panel_pill import PillState
 
 __all__ = ["LABEL_BYTES", "METHODS", "Effect", "Method", "MethodName", "Param", "ParamKind", "SortBy"]
 
@@ -35,6 +36,7 @@ class MethodName(StrEnum):
     DRAFT = "draft"
     DROP_DRAFT = "drop_draft"
     REMEMBER = "remember"
+    PILL = "pill"
 
 
 class SortBy(StrEnum):
@@ -68,6 +70,12 @@ class Param:
         if self.max_bytes is not None:
             body["maxLength"] = self.max_bytes
         return body
+
+    def expected(self) -> str:
+        """What this argument takes, for a refusal."""
+        if self.choices:
+            return ", ".join(self.choices)
+        return self.kind.value if self.max_bytes is None else f"{self.kind.value} of 1 to {self.max_bytes} bytes"
 
     def valid(self, value: object) -> bool:
         if self.kind is ParamKind.FLAG:
@@ -127,5 +135,13 @@ METHODS: tuple[Method, ...] = (
     Method(MethodName.REMEMBER, "Keep a script's values with the view", Effect.LOCAL_VIEW, (
         Param("values", "Every value to keep", ParamKind.OBJECT, required=True),
         Param("revision", "Revision the script read", ParamKind.COUNT),
+    )),
+    # It only says what the panel's pill shows. Keeping a panel as a pill, and where, is the person's own action.
+    Method(MethodName.PILL, "Say what the panel's pill shows", Effect.LOCAL_VIEW, (
+        Param("name", "Short name", ParamKind.TEXT, required=True, max_bytes=LIMITS.pill_name_bytes),
+        Param("state", "State", ParamKind.TEXT, required=True, choices=tuple(PillState)),
+        Param("value", "One number", ParamKind.NUMBER),
+        Param("unit", "Unit of the number", ParamKind.TEXT, max_bytes=LIMITS.block_unit_bytes),
+        Param("since", "UTC time, shown as how long ago, in place of the number", ParamKind.TEXT, max_bytes=40),
     )),
 )

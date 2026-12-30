@@ -26,8 +26,9 @@ import sqlite3
 import struct
 import sys
 import time
+from contextlib import closing
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 
 from .limits import LIMITS
@@ -37,6 +38,7 @@ from .transport import connect_socket
 PACKAGE = "synth-code"
 SOCKET_TIMEOUT_SECONDS = LIMITS.runtimes_socket_timeout_seconds
 STOP_WAIT_SECONDS = LIMITS.runtimes_stop_wait_seconds
+UNUSED_CHECK_SECONDS = LIMITS.daemon_connect_retry_seconds
 DESCRIBE_REPLY_BYTES_MAX = LIMITS.runtimes_describe_reply_bytes_max
 JOURNAL_TIMEOUT_SECONDS = LIMITS.runtimes_journal_timeout_seconds
 STARTUP_NOTICE_BUDGET_SECONDS = LIMITS.runtimes_startup_notice_budget_seconds
@@ -53,6 +55,7 @@ class Busy(Enum):
     CADENCE_REVIEW = "cadence_review"
     EFFECT_APPLYING = "effect_applying"
     SCRIPT_RUNNING = "script_running"
+    OUTSIDE_AGENT_WORKING = "outside_agent_working"
     AUTOMATION_WAITING = "automation_waiting"
     STATE_UNREADABLE = "state_unreadable"
 
@@ -62,6 +65,7 @@ BUSY_TEXT = {
     Busy.CADENCE_REVIEW.value: "a side agent's periodic review is running",
     Busy.EFFECT_APPLYING.value: "an approved action is being applied",
     Busy.SCRIPT_RUNNING.value: "a launched script is still running",
+    Busy.OUTSIDE_AGENT_WORKING.value: "an outside agent works in its box",
     Busy.AUTOMATION_WAITING.value: "an automation is waiting for its time or event",
     Busy.STATE_UNREADABLE.value: "its state could not be read",
 }
@@ -388,6 +392,53 @@ def stop_if_folder_replaced(state: Path, workspace: Path) -> bool:
                                                       "Wait for the work to finish.")
         _end(connection, pid, workspace)
     return True
+
+
+class HeldBy(StrEnum):
+    """What keeps the runtime of another version, by the code that a person's words are found with."""
+
+    CLIENT = "runtime_identity_mismatch"
+    WORK = "runtime_other_version_works"
+    APPROVAL = "runtime_other_version_approval"
+    AUTOMATION = "runtime_other_version_automation"
+    JOURNAL = "runtime_journal_other_format"
+
+
+def stop_other_version(state: Path) -> HeldBy | None:
+    """Stop the runtime of STATE that another version started, or say what holds it. None: it has ended.
+
+    The caller has closed its own connection, which the runtime counts until it notices.
+    """
+    if (held := _journal_holds(state)) is not None:
+        return held
+    deadline = time.monotonic() + SOCKET_TIMEOUT_SECONDS
+    while (runtime := probe(state)) is not None:
+        if runtime.busy:
+            return HeldBy.AUTOMATION if runtime.busy == (Busy.AUTOMATION_WAITING.value,) else HeldBy.WORK
+        if runtime.idle:
+            stop(runtime)
+            return None
+        if runtime.clients is None or time.monotonic() >= deadline:
+            return HeldBy.CLIENT
+        time.sleep(UNUSED_CHECK_SECONDS)
+    return None
+
+
+def _journal_holds(state: Path) -> HeldBy | None:
+    from .installer import JOURNAL_APPLICATION_ID, JOURNAL_VERSION, InstallRefused, require_quiet
+
+    uri = (state / "journal.sqlite").as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=JOURNAL_TIMEOUT_SECONDS)) as database:
+            written = tuple(database.execute(f"PRAGMA {name}").fetchone()[0] for name in ("application_id", "user_version"))
+            if written != (JOURNAL_APPLICATION_ID, JOURNAL_VERSION):
+                return HeldBy.JOURNAL
+            require_quiet(database)
+    except sqlite3.Error:
+        return HeldBy.CLIENT  # Nothing is known about it, and a stop needs to know.
+    except InstallRefused as refused:
+        return HeldBy.APPROVAL if refused.code == "update_approval_pending" else HeldBy.WORK
+    return None
 
 
 def _age(seconds: float) -> str:

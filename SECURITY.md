@@ -12,6 +12,7 @@ The four workspace tools are `read_file`, `count_bytes`, `create_file`, and `rep
 - `create_file` and `replace_file` propose changes. You can approve or deny each change, including a restore of an earlier edit. A denial leaves the file untouched.
 - Core can run a confined shell command. A read-only command runs without an approval card when it requests no writable workspace paths and no network access. It can write to its private temporary directory.
 - Commands that request workspace writes or network access require approval. The card shows the command, working directory, timeout, writable paths and network setting.
+- When a Manager message wakes Core, that turn reaches only the project until you send a message into it. Its read-only commands read the project, their temporary folder, the system and installed tools. Earlier auto-approvals do not apply, and subagents and MCP tools are not available. The turn that starts because a job of such a turn failed is limited too. Other turns that a failed job, a monitor or a schedule starts are not.
 
 ### What the command sandbox does not cover
 

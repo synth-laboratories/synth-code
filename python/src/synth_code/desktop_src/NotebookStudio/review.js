@@ -196,7 +196,7 @@
       return groups.length ? [{...proposal, groups}] : [];
     }) : all;
     if (scope) {
-      root.append(card("Selected block", h("blockquote", {}, scope.excerpt),
+      root.append(card("Selected block", h("blockquote", {}, NotebookQuote.shown(h, scope)),
         row(scope.revision !== project.revision ? status("Selection changed", "warn") : null,
           button("All proposals", () => { state.blockScope = null; return refresh(); }, "quiet"))));
     }
@@ -435,6 +435,7 @@
             }, "quiet") : null
           ),
           pictures.get(hunk.hunk_index) || null,
+          hunk.claims?.length ? NotebookClaimChanges(ui, hunk.claims) : null,
           structured[edit?.kind] ? h("details", {open: !!(state.definitions ??= {})[key],
             ontoggle: event => { state.definitions[key] = event.currentTarget.open; }},
             h("summary", {}, "Details"), defined ? layoutTabs() : null, diffView) : diffView,

@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import stat
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -33,6 +34,9 @@ OWNER_ACTOR = "owner"
 _DATABASE = "notebook-views.sqlite"
 _KEPT_MAX = LIMITS.notebook_views_store_kept_max
 _RECORDS_MAX = LIMITS.notebook_views_store_records_max
+_SCHEMA_VERSION = 2
+_INITIALIZED_LOCK = threading.Lock()
+_INITIALIZED_STORES: dict[Path, tuple[int, int, int]] = {}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS kept (
  project TEXT NOT NULL, source TEXT NOT NULL, digest TEXT NOT NULL,
@@ -57,6 +61,9 @@ CREATE TABLE IF NOT EXISTS action_request (
  agent TEXT NOT NULL, view_revision TEXT NOT NULL, control_values TEXT NOT NULL,
  state TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(project, id)
 );
+CREATE INDEX IF NOT EXISTS kept_project_used ON kept(project, used DESC);
+CREATE INDEX IF NOT EXISTS action_run_project_view_started ON action_run(project, view, started, run);
+PRAGMA user_version = 2;
 """
 
 
@@ -113,21 +120,37 @@ class ViewStore:
         self._project = project_id
 
     @contextmanager
-    def _open(self) -> Iterator[sqlite3.Connection]:
+    def _open(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
         info = self._owner.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise _storage("owner store must be a private directory")
         database = self._owner / _DATABASE
+        resolved = self._owner.resolve() / _DATABASE
+        initialized = False
         if os.path.lexists(database):
             meta = database.lstat()
             if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.getuid():
                 raise _storage("view store is not a private regular file")
+            if meta.st_size > 0:
+                with _INITIALIZED_LOCK:
+                    initialized = _INITIALIZED_STORES.get(resolved) == (meta.st_dev, meta.st_ino, _SCHEMA_VERSION)
+        timeout_ms = max(1, int(LIMITS.notebook_database_wait_seconds * 1000))
         try:
             with closing(sqlite3.connect(database, timeout=LIMITS.notebook_database_wait_seconds)) as connection:
                 connection.row_factory = sqlite3.Row
-                connection.executescript(_SCHEMA)
+                connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
+                if not initialized:
+                    version = connection.execute("PRAGMA user_version").fetchone()[0]
+                    if version != _SCHEMA_VERSION:
+                        connection.execute("PRAGMA journal_mode=WAL")
+                        connection.executescript(_SCHEMA)
+                    post_meta = database.lstat()
+                    with _INITIALIZED_LOCK:
+                        _INITIALIZED_STORES[resolved] = (post_meta.st_dev, post_meta.st_ino, _SCHEMA_VERSION)
+                if not write:
+                    connection.execute("PRAGMA query_only=ON")
                 with connection:
-                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     yield connection
         except sqlite3.Error as exc:
             raise _storage("view store failed", exc) from exc
@@ -164,7 +187,7 @@ class ViewStore:
         return None if row is None else row["rows"]
 
     def state(self, view: str, actor: str) -> StoredState | None:
-        with self._open() as connection:
+        with self._open(write=False) as connection:
             return self._state(connection, view, actor)
 
     def _state(self, connection: sqlite3.Connection, view: str, actor: str) -> StoredState | None:
@@ -200,7 +223,7 @@ class ViewStore:
             )
 
     def markers(self, view: str) -> tuple[Marker, ...]:
-        with self._open() as connection:
+        with self._open(write=False) as connection:
             rows = connection.execute(
                 "SELECT agent, source, digest, row_key FROM marker WHERE project=? AND view=? ORDER BY agent",
                 (self._project, view),
@@ -225,7 +248,7 @@ class ViewStore:
             )
 
     def runs(self, view: str) -> tuple[ActionRun, ...]:
-        with self._open() as connection:
+        with self._open(write=False) as connection:
             rows = connection.execute(
                 "SELECT action, run, started FROM action_run WHERE project=? AND view=? ORDER BY started, run",
                 (self._project, view),
@@ -260,14 +283,14 @@ class ViewStore:
         return None if row is None else _request_record(row)
 
     def request(self, identifier: str) -> ActionRequest:
-        with self._open() as connection:
+        with self._open(write=False) as connection:
             found = self._request(connection, identifier)
         if found is None:
             raise ViewError(ViewErrorCode.REQUEST_MISSING, ViewStage.ACTION, "unknown action request")
         return found
 
     def requests(self, view: str | None, state: RequestState) -> tuple[ActionRequest, ...]:
-        with self._open() as connection:
+        with self._open(write=False) as connection:
             rows = connection.execute(
                 "SELECT * FROM action_request WHERE project=? AND state=? ORDER BY created, id",
                 (self._project, str(state)),

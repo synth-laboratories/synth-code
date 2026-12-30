@@ -23,9 +23,15 @@ final class UsageReader {
   static let limit: TimeInterval = 45
   static let interval: TimeInterval = 120
 
+  #if SYNTH_NOTEBOOK && SYNTH_DEVELOPMENT_CONTROL
+  // A missing inspection profile cannot fall back to an attached account.
+  var environment: [String: String] = (try? ClientEnvironment.forLaunch()) ?? ["SYNTH_CODE_OFFLINE": "1"]
+  #else
   var environment: [String: String] = ProcessInfo.processInfo.environment
+  #endif
   var arguments: [String] = CommandLine.arguments
-  var offline = false
+  /// A start that knows no signed-in account asks for nothing by itself. What a person asks for is still read.
+  var accountless = false
   var onChange: () -> Void = {}
 
   private(set) var epoch: UInt64 = 1
@@ -43,7 +49,7 @@ final class UsageReader {
   }
 
   var blocked: Bool {
-    offline || environment["SYNTH_CODE_OFFLINE"] == "1" || arguments.contains("--offline")
+    environment["SYNTH_CODE_OFFLINE"] == "1" || arguments.contains("--offline")
   }
 
   /// The account home of an attached Codex CLI, whose sign-in is not this app's own.
@@ -67,7 +73,7 @@ final class UsageReader {
   }
 
   func refresh(core: String?, force: Bool, client: () throws -> URL?) {
-    guard !blocked, process == nil, force || isDue else { return }
+    guard !blocked, process == nil, force || (!accountless && isDue) else { return }
     checked = Date()
     guard let cli = try? client() else {
       fault = .noClient
@@ -108,10 +114,10 @@ final class UsageReader {
     DispatchQueue.global(qos: .utility).async { [weak self] in
       let data = pipe.fileHandleForReading.readDataToEndOfFile()
       task.waitUntilExit()
-      let reply = task.terminationStatus == 0
-        ? (try? JSONSerialization.jsonObject(with: data)) as? Object : nil
-      DispatchQueue.main.async {
+      DispatchQueue.main.async { [weak self] in
         guard let self, self.process === task else { return }
+        let reply = task.terminationStatus == 0
+          ? (try? JSONSerialization.jsonObject(with: data)) as? Object : nil
         self.process = nil
         if let reply { self.apply(reply, core: core) } else { self.fault = .notRead }
         self.onChange()
@@ -156,6 +162,6 @@ final class UsageReader {
 
   func accounts(core: String?) -> CoreUsageRingModel {
     CoreUsageRingModel(
-      core: core ?? "none", accounts: document?.accounts ?? [], observedAt: document?.observedAt)
+      core: core ?? "none", accounts: document?.accounts ?? [], keyAccounts: document?.keyAccounts ?? [], observedAt: document?.observedAt)
   }
 }

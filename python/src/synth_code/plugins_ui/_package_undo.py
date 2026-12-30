@@ -71,8 +71,10 @@ def undo_package(store: PackageManager | None, plugin_id: str, *, expected: str 
         raise PluginsUiError("preview_stale", "commit", "the earlier version changed since the preview")
     widens = _widens(store, earlier)
     try:
-        return store.rollback(plugin_id), widens
+        return store.rollback(plugin_id, expected_digest=expected), widens
     except PackageError as error:
+        if error.code is PackageErrorCode.DIGEST_MISMATCH and "rollback target digest changed" in error.detail:
+            raise PluginsUiError("preview_stale", "commit", "the earlier version changed since the preview") from error
         raise PluginsUiError(error.code.value, "commit", error.detail) from error
 
 

@@ -6,10 +6,12 @@ import base64
 import hashlib
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 from . import notebook_review as review
 from .limits import LIMITS
+from .notebook_page_images import page_image
 from .notebook_project import NotebookProject, new_id
 
 __all__ = ("FileError", "handle", "inventory")
@@ -47,10 +49,23 @@ class FileError(ValueError):
         super().__init__(code)
 
 
-def inventory(project: NotebookProject) -> tuple[list[str], bool]:
+def inventory(
+    project: NotebookProject, *, progress: Callable[[int, int], None] | None = None
+) -> tuple[list[str], bool]:
+    """Report counts only. A directory entry is not necessarily an eligible file."""
     paths = []
     visits = 0
+    reported = 0
     limited = False
+
+    def report(*, final: bool = False) -> None:
+        nonlocal reported
+        if progress is None or visits <= reported:
+            return
+        # At most 43 frames at the 32,768-entry traversal limit, including the last update.
+        if final or visits % 1024 == 0 or (visits & (visits - 1)) == 0:
+            progress(visits, len(paths))
+            reported = visits
 
     def visit(parts):
         nonlocal visits, limited
@@ -59,12 +74,12 @@ def inventory(project: NotebookProject) -> tuple[list[str], bool]:
             return
         with review._directory(project.root, parts) as directory, os.scandir(directory) as scan:
             for entry in scan:
-                if limited and (visits >= _MAX_VISITS or len(paths) >= _MAX_FILES):
-                    return
-                visits += 1
-                if visits > _MAX_VISITS or len(paths) >= _MAX_FILES:
+                if progress is not None:
+                    report()
+                if visits >= _MAX_VISITS or len(paths) >= _MAX_FILES:
                     limited = True
                     return
+                visits += 1
                 name = entry.name
                 if name.startswith(".") or name in _OMIT or ":" in name or "\\" in name:
                     continue
@@ -81,6 +96,7 @@ def inventory(project: NotebookProject) -> tuple[list[str], bool]:
                         paths.append("/".join((*parts, name)))
 
     visit(())
+    report(final=True)
     return sorted(paths, key=str.casefold), limited
 
 
@@ -110,6 +126,8 @@ def _create(root: Path, path: str, text: str):
 
 def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> dict:
     path = params["path"]
+    if action == "image":
+        return page_image(project, path)
     if not isinstance(path, str) or len(path) > 1024:
         raise FileError("invalid_native_path")
     if action in {"check", "asset"}:

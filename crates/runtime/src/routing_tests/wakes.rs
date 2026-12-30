@@ -14,6 +14,9 @@ use serde_json::json;
 )]
 type WireJson = serde_json::Value;
 
+#[path = "wakes/idle.rs"]
+mod idle;
+
 const RUN: &str = "routing";
 const ROLE: &str = "watcher";
 
@@ -104,12 +107,12 @@ fn deadline_fires_at_observed_time_not_before() -> Result<()> {
     assert_eq!(early.next_due_ms, Some(1_000));
     let due = tick(&mut db, 1_000)?;
     assert_eq!(due.fired.len(), 1);
-    assert_eq!(due.fired[0].trigger, Trigger::Deadline { at_ms: 1_000 });
+    assert_eq!(due.fired[0].trigger, Trigger::Deadline { at_ms: 1_000, by: Some(wakes::WokenBy::Time) });
     assert_eq!(due.next_due_ms, None);
     assert_eq!(
         fired_facts(&db)?,
         vec![json!({"key":"check","role":ROLE,"observed_at":1_000,
-                    "trigger":{"deadline":{"at_ms":1_000}}})]
+                    "trigger":{"deadline":{"at_ms":1_000,"by":"time"}}})]
     );
     Ok(())
 }
@@ -428,7 +431,7 @@ fn fired_deadline_wake_starts_exactly_one_side_turn_across_restart() -> Result<(
         let dispatch = serde_json::to_value(&work)?;
         let context = dispatch["context"].as_str().context("turn context")?;
         let woken = json!({"wake":{"key":"check-in","observed_at":500,
-                                   "trigger":{"deadline":{"at_ms":500}}}});
+                                   "trigger":{"deadline":{"at_ms":500,"by":"time"}}}});
         assert!(context.contains(&woken.to_string()), "{context}");
         assert!(crate::input_queue::claim(&mut db)?.is_none(), "one wake claimed twice");
     }
@@ -640,6 +643,33 @@ mod runstart {
         tick(&mut db, 0)?;
         assert!(live(&db)?.is_empty(), "{:?}", live(&db)?);
         assert!(store::active(&db, RUN)?.is_some_and(|set| set.agents.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn disabling_a_seeded_pack_retires_side_wakes_before_the_first_deadline() -> Result<()> {
+        let mut db = configured(None)?;
+        assert_eq!(tick(&mut db, 1_000)?.next_due_ms, Some(121_000));
+        let core = Condition::Deadline { at_ms: 950_000 };
+        register_as(&mut db, "core", "review", &core)?;
+        request(&mut db, json!({"op":"configure","profile":{
+            "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual",
+            "subagents":"off","advisor":false
+        }}))?;
+        assert!(store::active(&db, RUN)?.is_some_and(|set| set.agents.is_empty()));
+        let late = tick(&mut db, 930_000)?;
+        assert!(late.fired.is_empty(), "retired cadence fired: {late:?}");
+        assert_eq!(live(&db)?, vec![("core".to_owned(), "review".to_owned(), core)]);
+        assert_eq!(armed_count(&db)?, 2);
+        assert_eq!(tick(&mut db, 950_000)?.fired.len(), 1);
+        assert_eq!(armed_count(&db)?, 2, "repeated ticks must not rearm retired roles");
+
+        request(&mut db, json!({"op":"configure","profile":{
+            "protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual",
+            "subagents":"on"
+        }}))?;
+        assert_eq!(tick(&mut db, 960_000)?.next_due_ms, Some(1_080_000));
+        assert_eq!(armed_count(&db)?, 3);
         Ok(())
     }
 

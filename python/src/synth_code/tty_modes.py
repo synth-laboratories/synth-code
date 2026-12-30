@@ -8,15 +8,18 @@ handlers that restore the terminal and then re-deliver the signal with its defau
 """
 from __future__ import annotations
 
+import errno
 import os
 import signal
+import termios
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
-__all__ = ["RESTORE_SIGNALS", "EnabledModes", "TtyMode", "signal_restore"]
+__all__ = ["RESTORE_SIGNALS", "SYNC_OUTPUT_END", "EnabledModes", "TtyMode", "signal_restore"]
 
+SYNC_OUTPUT_END = b"\x1b[?2026l"
 BRACKETED_PASTE_ENABLE = b"\x1b[?2004h"
 BRACKETED_PASTE_DISABLE = b"\x1b[?2004l"
 # X10 button reports plus SGR encoding (so wheel columns past 223 survive).
@@ -47,6 +50,7 @@ class EnabledModes:
     palette_slots: tuple[int, ...] = ()
     # Restores that are not escape bytes (curses/termios), run after the modes are off.
     teardown: list[Callable[[], None]] = field(default_factory=list)
+    _restored: bool = field(default=False, init=False, repr=False)
 
     def enable(self, mode: TtyMode, *, palette_slots: tuple[int, ...] = ()) -> None:
         if mode is TtyMode.PALETTE:
@@ -56,12 +60,28 @@ class EnabledModes:
             os.write(self.fd, _ENABLE[mode])
         self.enabled.append(mode)
 
-    def restore(self) -> None:
+    def restore(self, *, hangup: bool = False) -> None:
         """Disable every enabled mode in reverse order, then run teardowns; idempotent."""
+        if not self._restored or self.enabled or self.teardown:
+            self._restored = True
+            try:
+                os.write(self.fd, SYNC_OUTPUT_END)
+            except OSError:
+                pass
+        has_teardown = bool(self.teardown)
         while self.enabled:
-            os.write(self.fd, self._disable_bytes(self.enabled.pop()))
+            disable = self._disable_bytes(self.enabled.pop())
+            try:
+                os.write(self.fd, disable)
+            except OSError as error:
+                # Still run registered curses/termios cleanup after losing the PTY.
+                if not has_teardown and not (hangup and error.errno == errno.EIO):
+                    raise
         while self.teardown:
-            self.teardown.pop()()
+            try:
+                self.teardown.pop()()
+            except (OSError, termios.error):
+                pass
 
     def _disable_bytes(self, mode: TtyMode) -> bytes:
         if mode is TtyMode.PALETTE:
@@ -82,7 +102,7 @@ def signal_restore(modes: EnabledModes) -> Iterator[None]:
     def on_signal(signum: int, _frame: object) -> None:
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
         signal.setitimer(signal.ITIMER_REAL, LEAVE_SECONDS_MAX)
-        modes.restore()
+        modes.restore(hangup=signum == signal.SIGHUP)
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)

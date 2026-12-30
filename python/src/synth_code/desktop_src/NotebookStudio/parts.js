@@ -45,8 +45,34 @@ const NotebookParts = (() => {
   const DIGEST = /^(sha256:)?[0-9a-f]{10,}$/;
   const isRecord = (label, value) => label === "Details" || (typeof value === "string" ? DIGEST.test(value)
     : !/\d/.test(label) && !(Array.isArray(value) && value.every(item => typeof item === "string")));
+  // The app writes the pasteboard, so that a page of the notebook knows where the words come from.
+  let app = null;
+  const copiesWith = send => { app = send; };
+  const put = (text, from = null) => app ? app(text, from) : navigator.clipboard.writeText(text);
+  // The chosen lines with what is below them, as the app reads who wrote them.
+  function copiedLines({ blocks, revision }, selectedIds) {
+    const lines = NotebookOutline.topLevelSelected(blocks, selectedIds).flatMap(root => {
+      const at = blocks.findIndex(block => block.id === root.id);
+      return blocks.slice(at, NotebookOutline.subtreeEnd(blocks, at));
+    });
+    return { kind: "notebook", revision, lines: lines.map(({ id, text }) => ({ id, text })) };
+  }
+  // Words that are chosen in a panel. `data-from` names the message or the line they stand in.
+  function onCopy(event) {
+    if (event.defaultPrevented || event.target?.closest?.("textarea,input")) return;
+    const chosen = document.getSelection();
+    if (!chosen?.rangeCount || chosen.isCollapsed) return;
+    const formulas = NotebookMath.copied(chosen), at = chosen.getRangeAt(0).commonAncestorContainer;
+    const text = formulas ?? (app ? chosen.toString() : "");
+    if (!text) return;
+    const from = (at.nodeType === 1 ? at : at.parentElement)?.closest("[data-from]")?.dataset.from;
+    event.clipboardData?.setData("text/plain", text);
+    event.preventDefault();
+    if (app) void app(text, from ? JSON.parse(from) : null);
+  }
+  if (typeof document !== "undefined" && document.addEventListener) document.addEventListener("copy", onCopy);
   async function copy(text, shown) {
-    try { await navigator.clipboard.writeText(text); }
+    try { await put(text); }
     catch {
       const range = document.createRange(), selection = window.getSelection();
       range.selectNodeContents(shown);
@@ -156,7 +182,44 @@ const NotebookParts = (() => {
     return { caption, named, origin };
   })();
 
-  return { author, elapsed, facts, isRecord, limited, loadAuthor, menu, part, popover, promotion, record, recordParts };
+  // Words that only the name of their field made secret. The person sees each and decides.
+  function removedWords(ui, plan) {
+    const { state, call, h, row, button, status, refresh } = ui;
+    const kept = plan.keep_words || [];
+    const again = async keep_words => {
+      const request = { ...state.request, keep_words };
+      const next = await call("agent/preview", request);
+      if (state.plan !== plan) return;
+      Object.assign(state, { plan: next, request });
+      return refresh();
+    };
+    return [
+      ...(plan.removed_words || []).map(item => row(status("Removed · " + item.name, "warn"),
+        h("span", { class: "grow small mono" }, item.text),
+        button("Send as written", () => again([...kept, item.id]), "quiet"))),
+      kept.length ? row(status("Sent as written · " + kept.length, "warn"), button("Remove again", () => again([]), "quiet")) : null,
+      ...(plan.hidden_words || []).map(item => row(status("Still hidden · " + item.name, "warn"),
+        h("span", { class: "grow small" }, "This looks like a key, so no model gets it: "), h("span", { class: "small mono" }, item.text))),
+    ];
+  }
+
+  // Which companies get the words, and whether the person lets them for this folder. The answer names that question.
+  function closedModel(plan) { return (plan.model_access?.access || "open") !== "open"; }
+  function modelAccess(ui, plan) {
+    const { state, call, h, row, button, status, refresh } = ui;
+    const asked = plan.model_access;
+    if (!closedModel(plan)) return [];
+    if (asked.access === "closed") return [row(status("Model closed", "warn"), h("span", { class: "grow small" }, asked.text))];
+    const allow = async () => {
+      const answer = await call("agent/allow_model", { provider: plan.provider, model: plan.model_id, shown: asked.shown });
+      if (state.plan !== plan) return;
+      state.plan = { ...plan, model_access: answer.model_access };
+      return refresh();
+    };
+    return [row(status(asked.title, "warn"), h("span", { class: "grow small" }, asked.text), button("Allow for this project", allow, "quiet"))];
+  }
+
+  return { author, closedModel, copiedLines, copiesWith, elapsed, facts, isRecord, limited, loadAuthor, menu, modelAccess, part, popover, promotion, put, record, recordParts, removedWords };
 })();
 if (typeof globalThis !== "undefined") globalThis.NotebookParts = NotebookParts;
 
@@ -173,7 +236,29 @@ const NotebookQuote = {
     if (kind === "theorem" && filters?.declaration) return filters.declaration + " · " + target_id;
     return target_id;
   },
-  text({kind, excerpt}) {
+  // A note and an answer are prose and may hold formulas. A file, a theorem and a plot are shown as they are.
+  shown(h, context) {
+    return ["block", "thread"].includes(context.kind) ? NotebookMath.inline(h, context.excerpt) : this.text(context);
+  },
+  attachment(h, context) {
+    const quote = this.text(context);
+    if (context.kind !== "trial" || !quote.startsWith("Saved trial · ")) return h("blockquote", {}, quote);
+    const lines = quote.split("\n");
+    const body = [lines[1].replace(/^Result candidate · /, ""), ...lines.slice(3)].join("\n");
+    return h("div", { class: "stack" }, h("blockquote", {}, body),
+      h("details", {}, h("summary", {}, "Trial source"), h("blockquote", {}, [lines[0], lines[2]].join("\n"))));
+  },
+  text({kind, excerpt, filters}) {
+    if (kind === "theorem" && filters?.check) return excerpt + "\n\n" + filters.check.text;
+    if (kind === "trial" && filters?.source_digest && excerpt?.startsWith("{")
+        && typeof NotebookExperimentAnswer !== "undefined") {
+      try {
+        const data = JSON.parse(excerpt);
+        if (data.run_id === filters.run_id && Array.isArray(data.rows)) {
+          return NotebookExperimentAnswer.line({ ...data, source_digest: filters.source_digest }, filters.pair, true);
+        }
+      } catch { /* A historical quote without a structured comparison stays readable as recorded. */ }
+    }
     if (kind !== "plot" || !excerpt.startsWith("{")) return excerpt;
     const {rows, x_min: from, x_max: to} = JSON.parse(excerpt);
     const range = from === null && to === null ? [] : [`X ${from ?? "…"} to ${to ?? "…"}`];

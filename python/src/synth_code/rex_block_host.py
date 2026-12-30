@@ -27,6 +27,7 @@ from typing import IO, TYPE_CHECKING, Final, TypeAlias, assert_never
 
 from .block_session import call_block, read_block
 from .blocks import METHODS, Block, BlockId, BlockRefused, EventName, MethodName, changes, describe, event_payload
+from .cells import clean_line
 from .client import Client
 from .labels import refusal_words
 from .limits import LIMITS
@@ -61,7 +62,9 @@ _CHORD: Final = re.compile(r"alt\+([a-z0-9])")
 _KEYS: Final[Mapping[str, int]] = {
     "up": curses.KEY_UP, "down": curses.KEY_DOWN, "left": curses.KEY_LEFT, "right": curses.KEY_RIGHT, "tab": 9,
     "enter": 10, "backspace": curses.KEY_BACKSPACE, "delete": curses.KEY_DC,
+    "pageup": curses.KEY_PPAGE, "pagedown": curses.KEY_NPAGE, "home": curses.KEY_HOME, "end": curses.KEY_END,
 }
+_ESCAPE: Final = "escape"
 
 
 class HostCode(StrEnum):
@@ -375,6 +378,10 @@ class _Screen:
                     loop.chord(chord[1])
                 elif key in _KEYS:
                     loop.key(None, _KEYS[key])
+                elif key == _ESCAPE:
+                    loop.back()
+                elif len(key) == 1 and key.isprintable():
+                    loop.key(None, key)
             case Ask():
                 self._answer(session, pane, order)
             case Viewers():
@@ -386,7 +393,7 @@ class _Screen:
         return True
 
     def _paint(self, pieces: tuple[Piece, ...], width: int, height: int) -> None:
-        self.say({"say": "picture", "lines": [[piece.role, piece.text] for piece in pieces[:height]]})
+        self.say({"say": "picture", "lines": [[piece.role, clean_line(piece.text)] for piece in pieces[:height]]})
 
     def _tell(self, pane: object) -> None:
         """Say what changed in the block on screen, whoever changed it: a key here, the Mac app or a script."""
@@ -395,7 +402,7 @@ class _Screen:
         if now is None or now == self.seen:
             return
         if self.seen is None or self.seen.title != now.title or self.seen.id != now.id:
-            self.say({"say": "title", "text": now.title})
+            self.say({"say": "title", "text": clean_line(now.title)})
         if self.seen is not None and self.seen.id == now.id:
             for event in changes(self.seen, now):
                 self.say({"say": "event", "event": event_payload(event)})

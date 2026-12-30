@@ -24,12 +24,11 @@ from uuid import uuid4
 
 from . import notebook_local_runtime as local_runtime
 from . import notebook_model_providers as model_providers
-from . import notebook_transport as transport
 from .limits import LIMITS
 from .seatbelt import HOMEBREW_LIBRARIES
 
 __all__ = (
-    "DEFAULT_IDLE_TTL_SECONDS", "ModelError", "describe", "generate",
+    "DEFAULT_IDLE_TTL_SECONDS", "ModelError", "describe", "describe_bundled", "generate",
     "shutdown_workers", "stream_generate", "worker_status",
 )
 
@@ -184,10 +183,10 @@ while True:
             emit({'event': 'error', 'request_id': req_id, 'code': 'model_input_limit'})
             continue
         pieces = []
-        output_tokens = 0
+        output_tokens = None
         for step in mlx_stream_generate(mlx_model, mlx_tokenizer, prompt=prompt, max_tokens=limit):
             chunk = getattr(step, 'text', str(step))
-            output_tokens = int(getattr(step, 'generation_tokens', output_tokens + 1))
+            output_tokens = getattr(step, 'generation_tokens', None)
             if chunk:
                 pieces.append(chunk)
                 emit({'event': 'delta', 'request_id': req_id, 'delta': chunk, 'output_tokens': output_tokens})
@@ -222,11 +221,9 @@ while True:
                 pass
     worker_thread = threading.Thread(target=_run_generate, daemon=True)
     worker_thread.start()
-    streamed = 0
     for chunk in streamer:
         if chunk:
-            streamed += 1
-            emit({'event': 'delta', 'request_id': req_id, 'delta': chunk, 'output_tokens': streamed})
+            emit({'event': 'delta', 'request_id': req_id, 'delta': chunk, 'output_tokens': None})
     worker_thread.join()
     if 'error' in holder or 'output' not in holder:
         emit({'event': 'error', 'request_id': req_id, 'code': 'local_model_failed'})
@@ -317,6 +314,11 @@ def _describe_bundled() -> dict[str, Any]:
         }
     except (OSError, ModelError, RuntimeError):
         return {"available": False, "network": False}
+
+
+def describe_bundled() -> dict[str, Any]:
+    """Inspect only the sandboxed weights, regardless of the selected provider."""
+    return _describe_bundled()
 
 
 def describe(
@@ -650,6 +652,7 @@ def _stream_bundled(
     )
     keep_warm = False
     try:
+        check()
         worker.send_request(payload)
         streamed_bytes = 0
         while True:
@@ -664,9 +667,16 @@ def _stream_bundled(
                 streamed_bytes += len(delta.encode("utf-8"))
                 if streamed_bytes > _MAX_OUTPUT_BYTES * 2:
                     raise ModelError("invalid_model_output")
+                raw_out_tokens = event.get("output_tokens")
+                if raw_out_tokens is None:
+                    out_tokens: int | None = None
+                elif type(raw_out_tokens) is int and raw_out_tokens >= 0:
+                    out_tokens = raw_out_tokens
+                else:
+                    raise ModelError("invalid_model_output")
                 yield {
                     "event": "delta", "request_id": request_id, "delta": delta,
-                    "output_tokens": int(event.get("output_tokens", 0)),
+                    "output_tokens": out_tokens,
                 }
                 continue
             if kind == "error":
@@ -714,18 +724,19 @@ def _resolve_remote_provider(
     owner: Path, *, provider: str | None, model_name: str | None,
     runtime_config: local_runtime.LocalRuntimeConfig | None, offline: bool,
 ) -> tuple[str | None, str | None]:
+    non_local = ("local_loopback", "bundled", "")
     if provider is not None:
         raw = provider.strip().lower()
-        return (raw, model_name) if raw in ("codex", "inkling") else (None, model_name)
+        return (raw, model_name) if raw not in non_local else (None, model_name)
     if runtime_config is not None or "SYNTH_NOTEBOOK_MODEL_RUNTIME" in os.environ or "SYNTH_NOTEBOOK_MODEL_URL" in os.environ:
         return None, model_name
     if (env_p := (os.environ.get("SYNTH_NOTEBOOK_PROVIDER") or "").strip().lower()):
-        return (env_p, model_name) if env_p in ("codex", "inkling") else (None, model_name)
+        return (env_p, model_name) if env_p not in non_local else (None, model_name)
     if "SYNTH_NOTEBOOK_MODEL" in os.environ:
         return None, model_name
     cat = model_providers.describe_catalog(owner=owner, model_name=model_name, offline=offline)
     sel = str(cat["selected_provider"])
-    return (sel, model_name or str(cat["selected_model"])) if sel in ("codex", "inkling") else (None, model_name)
+    return (sel, model_name or str(cat["selected_model"])) if sel not in non_local else (None, model_name)
 
 
 def stream_generate(
@@ -734,8 +745,9 @@ def stream_generate(
     timeout_seconds: float = 150.0, runtime_config: local_runtime.LocalRuntimeConfig | None = None,
     cancel_event: threading.Event | None = None, steer_queue: Any = None,
     fallback_to_bundled: bool = True, provider: str | None = None, model_name: str | None = None,
-    offline: bool = False, codex_executor: Callable[..., Any] | None = None,
-    shoal_executor: Callable[..., Any] | None = None,
+    offline: bool = False, approval_id: str | None = None, codex_executor: Callable[..., Any] | None = None,
+    shoal_executor: Callable[..., Any] | None = None, expected_codex_binding: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Run inference on Codex/GPT, Inkling (Shoal/Synth), loopback runtime, or explicit weights."""
     remote_provider, eff_model = _resolve_remote_provider(
@@ -743,9 +755,9 @@ def stream_generate(
     )
     if remote_provider is not None:
         yield from model_providers.stream_provider_generate(
-            messages, provider=remote_provider, model_id=eff_model, limit=limit, check=check,
-            cancel_event=cancel_event, timeout_seconds=timeout_seconds, offline=offline,
-            codex_executor=codex_executor, shoal_executor=shoal_executor,
+            messages, project=project_root, provider=remote_provider, model_id=eff_model, limit=limit, check=check,
+            cancel_event=cancel_event, timeout_seconds=timeout_seconds, offline=offline, owner=owner,
+            reasoning_effort=reasoning_effort, approval_id=approval_id, expected_codex_binding=expected_codex_binding, codex_executor=codex_executor, shoal_executor=shoal_executor,
         )
         return
     cfg = runtime_config if runtime_config is not None else local_runtime.config_from_env()
@@ -754,12 +766,11 @@ def stream_generate(
         return
     emitted = False
     try:
-        if transport.is_offline_process():
-            from . import notebook_provider_worker as provider_worker
-
-            stream_iter = provider_worker.stream_provider_subprocess(provider="local_loopback", model_id=model_name, messages=messages, limit=limit, timeout_seconds=timeout_seconds, check=check, cancel_event=cancel_event, env=os.environ, offline=offline, runtime_config=cfg, steer_queue=steer_queue)
-        else:
-            stream_iter = local_runtime.stream_chat_completions(cfg, messages, limit=limit, check=check, cancel_event=cancel_event, steer_queue=steer_queue, timeout_seconds=timeout_seconds)
+        stream_iter = model_providers.stream_provider_generate(
+            messages, project=project_root, provider="local_loopback", model_id=model_name, limit=limit, check=check,
+            cancel_event=cancel_event, steer_queue=steer_queue, timeout_seconds=timeout_seconds, offline=offline,
+            owner=owner, runtime_config=cfg,
+        )
         for ev in stream_iter:
             emitted = True
             yield ev

@@ -105,7 +105,10 @@ async fn loop_settles_refused_call_and_finishes() -> Result<()> {
     let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
     let registry = ToolRegistry::new(ToolSurface::Workspace);
     let mut adapter = FakeAdapter {
-        script: vec![r#"{"call_id":"c1","name":"no_such_tool","arguments":"{}"}"#],
+        script: vec![concat!(
+            r#"{"call_id":"c1","name":"no_such_tool","arguments":"{}"},"#,
+            r#"{"call_id":"c2","name":"read_file","arguments":"{\"path\":7}"}"#,
+        )],
         requests: Vec::new(),
     };
     let spec = turn(&journal, &user);
@@ -119,6 +122,7 @@ async fn loop_settles_refused_call_and_finishes() -> Result<()> {
     assert!(second.contains(r#""type":"function_call","call_id":"c1""#), "{second}");
     assert!(second.contains(r#""type":"function_call_output","call_id":"c1""#), "{second}");
     assert!(second.contains("unknown_tool"), "{second}");
+    assert!(second.contains("path must be string, not the number 7"), "{second}");
     assert!(second.contains(r#""max_output_tokens":32768"#), "{second}");
     // Resume after finish is a no-op: nothing is re-sent.
     let again = drive(&journal.db, &registry, &spec, &mut adapter).await?;
@@ -237,7 +241,8 @@ impl Drop for Workspace {
 }
 
 fn bind_workspace(journal: &Journal) -> Result<Workspace> {
-    let guard = CWD.lock().map_err(|_| anyhow::anyhow!("cwd_lock_poisoned"))?;
+    // Each holder sets the directory itself, so a test that failed under the lock spoils nothing for the next.
+    let guard = CWD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let previous = std::env::current_dir()?;
     let root = journal.dir.join("workspace");
     std::fs::create_dir_all(root.join("notes"))?;
@@ -1133,6 +1138,67 @@ async fn a_writing_command_still_parks_for_the_owner() -> Result<()> {
     Ok(())
 }
 
+/// Guard: without the newest profile in `turn_workspace_write` the running turn goes on under YOLO.
+#[cfg(not(feature = "public-edition"))]
+#[tokio::test]
+async fn a_running_turn_asks_again_once_the_owner_left_yolo() -> Result<()> {
+    let journal = journal("yolo-left")?;
+    let _workspace = bind_workspace(&journal)?;
+    choose(&journal, "yolo")?;
+    let reservation = append_reserved(&journal, "core", true)?;
+    locked(&journal.db, |db| {
+        db.execute("INSERT INTO jobs(run,id,phase) VALUES(?1,'other-job','running')", [RUN])?;
+        Ok(())
+    })?;
+    choose(&journal, "manual")?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"go"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = FakeAdapter { script: vec![CREATE], requests: Vec::new() };
+    let spec = StepTurn { cause: reservation, ..turn(&journal, &user) };
+    let card = parked(drive(&journal.db, &registry, &spec, &mut adapter).await?)?;
+    assert_eq!(card.len(), 1);
+    // The turn is taken up again, as after a restart: the card still waits for the owner.
+    assert_eq!(parked(drive(&journal.db, &registry, &spec, &mut adapter).await?)?, card);
+    assert_eq!(approvals(&journal)?, 0);
+    Ok(())
+}
+
+/// YOLO and back while a card waits: the card is the owner's to answer, before and after.
+#[cfg(not(feature = "public-edition"))]
+#[tokio::test]
+async fn a_card_that_waits_is_not_answered_by_a_change_of_the_mode() -> Result<()> {
+    let journal = journal("yolo-card")?;
+    let _workspace = bind_workspace(&journal)?;
+    choose(&journal, "manual")?;
+    let reservation = append_reserved(&journal, "core", false)?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"go"}"#.to_owned())?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut adapter = FakeAdapter { script: vec![CREATE], requests: Vec::new() };
+    let spec = StepTurn { cause: reservation, ..turn(&journal, &user) };
+    let card = parked(drive(&journal.db, &registry, &spec, &mut adapter).await?)?;
+    for mode in ["yolo", "manual"] {
+        choose(&journal, mode)?;
+        assert_eq!(parked(drive(&journal.db, &registry, &spec, &mut adapter).await?)?, card, "{mode}");
+        assert_eq!(approvals(&journal)?, 0, "{mode}");
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "public-edition"))]
+fn choose(journal: &Journal, permissions: &str) -> Result<()> {
+    let profile = serde_json::from_value(serde_json::json!({
+        "protocol": 1, "core": "inkling-2-mini", "side": "inkling-2-mini", "wake": "manual", "permissions": permissions,
+    }))?;
+    locked(&journal.db, |db| crate::profiles::configure(db, RUN, profile, None).map(drop))
+}
+
+#[cfg(not(feature = "public-edition"))]
+fn approvals(journal: &Journal) -> Result<i64> {
+    locked(&journal.db, |db| {
+        Ok(db.query_row("SELECT count(*) FROM events WHERE run=? AND kind='effect.approved'", [RUN], |row| row.get(0))?)
+    })
+}
+
 /// Delegated turns never receive YOLO auto-approval even if a reservation carries `workspace_write`.
 #[tokio::test]
 async fn delegated_turn_never_gets_yolo_auto_approve() -> Result<()> {
@@ -1742,6 +1808,71 @@ fn delegation_capacity_turns_refusal_names_the_delegated_parent() -> Result<()> 
     }), false)
 }
 
+#[test]
+fn cancel_turn_skips_dispatching_and_in_doubt_effects_and_denies_siblings() -> Result<()> {
+    let journal = journal("cancel-dispatching")?;
+    let user = RawValue::from_string(r#"{"type":"message","role":"user","content":"hi"}"#.to_owned())?;
+    let spec = turn(&journal, &user);
+    locked(&journal.db, |db| {
+        let tx = db.transaction()?;
+        for (effect, name) in [("eff-disp", "notes/disp.txt"), ("eff-doubt", "notes/doubt.txt"), ("eff-open", "notes/open.txt")] {
+            crate::effect_delivery::propose(
+                &tx,
+                RUN,
+                crate::journal::ProposalInput {
+                    cause: journal.cause,
+                    origin: crate::effect_delivery::ProposalOrigin::Turn { id: TURN, actor: "core" },
+                    action: crate::files::Action::Create,
+                    before: None,
+                    effect: effect.to_owned(),
+                    name: name.to_owned(),
+                    content: "hello".to_owned(),
+                },
+            )?;
+        }
+        tx.execute(
+            "UPDATE effects SET phase=?1 WHERE run=?2 AND id='eff-disp'",
+            params![engine_core::lifecycle::EffectPhase::Dispatching.as_str(), RUN],
+        )?;
+        tx.execute(
+            "UPDATE effects SET phase=?1 WHERE run=?2 AND id='eff-doubt'",
+            params![engine_core::lifecycle::EffectPhase::InDoubt.as_str(), RUN],
+        )?;
+        tx.execute(
+            "INSERT INTO turn_steps(run,turn,step,request_digest,idempotency_key,state,requested_seq,answered_seq)
+             VALUES(?1,?2,0,'dig','idem-0','answered',1,1)",
+            params![RUN, TURN],
+        )?;
+        for (ordinal, call_id, effect) in [(0, "c-disp", "eff-disp"), (1, "c-doubt", "eff-doubt"), (2, "c-open", "eff-open")] {
+            tx.execute(
+                "INSERT INTO turn_step_calls(run,turn,step,ordinal,call_id,name,arguments,state,effect_id,output)
+                 VALUES(?1,?2,0,?3,?4,'create_file','{}',?5,?6,NULL)",
+                params![RUN, TURN, ordinal, call_id, CallState::AwaitingApproval.as_str(), effect],
+            )?;
+        }
+        tx.commit()?;
+
+        let outcome = cancel_turn(db, &spec, None)?;
+        let StepLoopOutcome::Cancelled { denied_effect_ids } = outcome else {
+            anyhow::bail!("expected Cancelled outcome");
+        };
+        assert_eq!(denied_effect_ids, vec!["eff-open".to_owned()]);
+        let phase_of = |effect: &str| -> Result<String> {
+            Ok(db.query_row("SELECT phase FROM effects WHERE run=?1 AND id=?2", params![RUN, effect], |r| r.get(0))?)
+        };
+        assert_eq!(phase_of("eff-disp")?, engine_core::lifecycle::EffectPhase::Dispatching.as_str());
+        assert_eq!(phase_of("eff-doubt")?, engine_core::lifecycle::EffectPhase::InDoubt.as_str());
+        assert_eq!(phase_of("eff-open")?, engine_core::lifecycle::EffectPhase::Denied.as_str());
+        let open_state: String = db.query_row(
+            "SELECT state FROM turn_step_calls WHERE run=?1 AND turn=?2 AND effect_id='eff-open'",
+            params![RUN, TURN],
+            |r| r.get(0),
+        )?;
+        assert_eq!(open_state, CallState::Settled.as_str());
+        Ok(())
+    })
+}
+
 #[path = "step_loop_supersede_tests.rs"]
 mod supersede;
 
@@ -1758,3 +1889,9 @@ mod tool_rows;
 mod revision_tests;
 #[path = "step_loop_upgrade_tests.rs"]
 mod upgrade;
+#[path = "credential_read_step_tests.rs"]
+mod credential_read;
+#[path = "advisor_read_step_tests.rs"]
+mod advisor_read;
+#[path = "manager_reach_step_tests.rs"]
+mod manager_reach;

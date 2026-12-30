@@ -14,12 +14,9 @@ from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from synth_code.limits import LIMITS
-from synth_code_plugins._sdk.contracts import (
-    ContractError,
-    Health,
-    Refusal,
-    RefusalCode,
-)
+
+from synth_code_plugins._sdk.contracts import Health
+from synth_code_plugins._sdk.source_adapter import export_required
 
 from .canvas import canvas
 
@@ -140,19 +137,7 @@ def _recorded(source, endpoint: str) -> None:
     try:
         mode = os.fstat(fd).st_mode
         if stat.S_ISDIR(mode):
-            raise ContractError(
-                Refusal(
-                    RefusalCode.PAYLOAD_INVALID,
-                    "hillclimb",
-                    "results_export_required",
-                    "Export the run with the Hillclimb version that created it. "
-                    "For 0.1.0 run `hillclimb status RUN_ID --directory RUN_DIR --offline --json`. "
-                    'Wrap the status in {"schema_version":"hillclimb.cli.results.v1",'
-                    '"run_id":RUN_ID,"summary":STATUS}, then attach it with --results-file.',
-                    expected="hillclimb.cli.results.v1 file",
-                    actual="run directory",
-                )
-            )
+            raise export_required("run directory")
         if not stat.S_ISREG(mode):
             raise ValueError("Hillclimb results require a regular file")
         with os.fdopen(fd, "rb", closefd=False) as stream:
@@ -162,6 +147,12 @@ def _recorded(source, endpoint: str) -> None:
     if len(raw) > _DOCUMENT_BYTES_MAX:
         raise ValueError("Hillclimb results exceed the document budget")
     receipt = json.loads(raw)
+    if (
+        isinstance(receipt, dict)
+        and "schema_version" not in receipt
+        and {"run_id", "status", "rollouts_completed", "spent_micros"} <= receipt.keys()
+    ):
+        raise export_required("legacy status")
     if not isinstance(receipt, dict) or receipt.get("schema_version") != "hillclimb.cli.results.v1":
         raise ValueError("Unsupported Hillclimb results schema")
     summary = receipt.get("summary")

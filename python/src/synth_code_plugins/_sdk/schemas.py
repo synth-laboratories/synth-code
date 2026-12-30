@@ -6,8 +6,6 @@ import json
 import math
 from collections.abc import Mapping
 
-from jsonschema import Draft202012Validator, SchemaError, ValidationError
-
 from .contracts import ContractError, JsonObject, JsonValue, Refusal, RefusalCode
 
 _DRAFT = "https://json-schema.org/draft/2020-12/schema"
@@ -149,6 +147,8 @@ def encode_object(
 
 class SchemaCatalog:
     def __init__(self, plugin: str, schemas: Mapping[str, JsonObject]) -> None:
+        from jsonschema import Draft202012Validator, SchemaError
+
         self._plugin = plugin
         self._validators: dict[str, Draft202012Validator] = {}
         if len(schemas) > _SCHEMA_MAX_COUNT:
@@ -192,6 +192,8 @@ class SchemaCatalog:
             )
 
     def encode(self, schema_ref: str, subject: str, value: object, max_bytes: int) -> bytes:
+        from jsonschema import ValidationError
+
         self.require(schema_ref, subject)
         encoded = encode_object(value, plugin=self._plugin, subject=subject, max_bytes=max_bytes)
         try:

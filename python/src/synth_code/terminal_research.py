@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import curses
 import os
-from collections.abc import Callable, Mapping, Sequence
+import re
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from . import index_target
 from .cells import cell_width, sanitize_text
 from .commands import AskFiles
 from .labels import code_label
@@ -28,7 +28,9 @@ from .research_lite import (
     ResearchSidebarEntry,
     ResearchStatus,
     linked_from_lines,
+    open_hit,
 )
+from .research_lite_types import research_status_label
 from .terminal_automations import (
     COLLAPSED,
     COLLAPSED_RIGHT,
@@ -37,9 +39,34 @@ from .terminal_automations import (
     _format_aligned_row,
     _format_header_pair,
 )
-from .terminal_index_ask import IndexAskView
-from .trial_answers import model_line
 from .view import _SPLIT_KEYS
+
+if TYPE_CHECKING:
+    from .terminal_index_ask import IndexAskView
+    from .terminal_trials import EvidenceCursor
+
+
+def __getattr__(name: str):
+    if name in ("EvidenceCursor", "progress_lines", "replay_matches", "rollouts", "trace_summary"):
+        from . import terminal_trials
+
+        value = getattr(terminal_trials, name)
+    elif name == "_render_rhodes_detail":
+        from .terminal_trials import render_rhodes_detail as value
+    elif name in ("IndexAskView", "typed_command"):
+        from . import terminal_index_ask
+
+        value = getattr(terminal_index_ask, name)
+    elif name == "index_target":
+        from . import index_target as value
+    elif name in ("NO_MATCH", "about_hits", "exact_place", "hit_details", "mark", "not_shown"):
+        from . import research_index_text
+
+        value = getattr(research_index_text, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
 
 __all__ = [
     "ResearchActionOutcome", "ResearchPane", "experiments_disclosure_label", "register_research_keys",
@@ -71,9 +98,9 @@ class ResearchActionOutcome:
     close_panel: bool = False
     notice: str = ""
     opened_surface: str | None = None
+    command: str | None = None  # A slash command that was typed here, for the terminal to run.
 
 
-def _format_score(score: Any) -> str: return "Exact match —" if score is None else f"Exact match {round(float(score) * 100)}%"
 def _trial_style(state: str, *, selected: bool, focused: bool) -> str:
     return "selection" if (selected and focused) else {"running": "task-running", "completed": "task-done", "failed": "task-failed"}.get(state, "muted")
 def _ordered_entries(status: ResearchStatus | None) -> tuple[ResearchSidebarEntry, ...]:
@@ -117,11 +144,15 @@ def render_research_section(status: ResearchStatus | None, width: int, *, collap
 
 def render_experiments_rows(
     projection: ExperimentsDisclosureProjection | None, width: int, *, selected_id: str | None = None,
-    detail: Mapping[str, Any] | None = None, replay_status: str | None = None, focused: bool = True,
+    cursor: EvidenceCursor | None = None, detail: Mapping[str, Any] | None = None, replay_status: str | None = None, focused: bool = True, controls: bool = True,
 ) -> list[tuple[str, str]]:
     """Render Rhodes experiment rows or an opened experiment detail view."""
     if width <= 0 or projection is None or not projection.enabled: return []
-    if detail is not None: return _render_rhodes_detail(detail, width, replay_status=replay_status)
+    if detail is not None:
+        from .terminal_trials import EvidenceCursor
+        from .terminal_trials import render_rhodes_detail as _render_rhodes_detail
+
+        return _render_rhodes_detail(detail, width, cursor=cursor or EvidenceCursor(), replay_status=replay_status, controls=controls)
     if not projection.rows: return [("muted", _fit_ellipsis("  No experiments", width))]
     return [
         (_trial_style(item.state, selected=(item.id == selected_id), focused=focused),
@@ -129,23 +160,6 @@ def render_experiments_rows(
                              f"{item.id}{item.answers_from.said} · {item.finished}/{item.total}" + (f" · {round(item.score * 100)}%" if item.score is not None else ""), item.state_label, width))
         for idx, item in enumerate(projection.rows)
     ]
-
-
-def _render_rhodes_detail(detail: Mapping[str, Any], width: int, *, replay_status: str | None = None) -> list[tuple[str, str]]:
-    trial = detail.get("trial") if isinstance(detail.get("trial"), Mapping) else detail
-    state = str(trial.get("state", "unknown"))
-    rows = [("brand", _format_aligned_row("", str(trial.get("id", "")), state.capitalize(), width))]
-    _append_wrapped(rows, "detail", f"{int(trial.get('finished', 0))}/{int(trial.get('total', 0))} rollouts · {_format_score(trial.get('score'))}", width)
-    steps = trace if isinstance(trace := detail.get("trace"), Sequence) and not isinstance(trace, (str, bytes)) else ()
-    if trial.get("model"): _append_wrapped(rows, "muted", model_line(trial, [s for s in steps if isinstance(s, Mapping)]), width)
-    if isinstance(ctrl := detail.get("orchestra"), Mapping):
-        _append_wrapped(rows, "detail", f"Controller · {str(ctrl.get('decision', '')).capitalize()} · #{ctrl.get('sequence', 0)}", width)
-    if replay_status: _append_wrapped(rows, "task-done" if replay_status.startswith("Replay verified") else "task-failed", replay_status, width)
-    _append_wrapped(rows, "status", " · ".join(["v verify replay", "r reconcile", *(["x cancel"] if state == "running" else [])]), width)
-    for step in steps:
-        if isinstance(step, Mapping):
-            _append_wrapped(rows, "muted", f"Rollout {int(step.get('step', 0)) + 1} · {'Passed' if step.get('matched') else 'Missed'} · {int(step.get('elapsed_ms', 0))} ms", width, indent="  ")
-    return rows
 
 
 def _fetch_snapshot(workspace: Path, environ: Mapping[str, str] | None, hillclimb_enabled: bool, read_only: bool) -> tuple[ResearchStatus, ExperimentsDisclosureProjection]:
@@ -160,15 +174,26 @@ def _same_row(before: list[Any], cursor: int, after: list[Any]) -> int:
     return max(0, min(cursor, len(after) - 1))
 
 
-_Listed = tuple[list[dict[str, Any]], ExperimentsDisclosureProjection | None]
+@dataclass(frozen=True, slots=True)
+class _TrialRead:
+    identity: str
+    detail: dict[str, Any]
 
 
-def _fetch_list(workspace: Path, environ: Mapping[str, str] | None, surface: str, read_only: bool) -> _Listed:
+_Listed = tuple[list[dict[str, Any]], ExperimentsDisclosureProjection | None] | _TrialRead
+
+
+def _fetch_list(
+    workspace: Path, environ: Mapping[str, str] | None, surface: str, read_only: bool, trial: str | None,
+) -> _Listed:
     client = ResearchLiteClient(workspace, environ=environ, read_only=read_only)
     match surface:
+        case "trace":
+            assert trial
+            return _TrialRead(trial, client.rhodes_export(trial))
         case "forge": return client.forge_list(), None
         case "index": return client.index_list(), None
-        case _: return client.rhodes_list(), client.experiments_projection()
+        case _: return [], client.experiments_projection()
 
 
 class ResearchPane:
@@ -182,18 +207,61 @@ class ResearchPane:
         self.is_open = self.focused = self.collapsed = self.forge_show_history = self.forge_show_graph = self.index_searched = self.index_searching = False
         self.active_surface: str | None = None
         self.selected_entry = self.offset = self.forge_index = self.forge_history_index = self.rhodes_index = self.index_index = 0
-        self.notice = self.index_query_buf = ""
+        self.notice = self.index_query_buf = self.index_failure = ""
         self._refresh_at, self._snapshot_key, self._pending = 0.0, None, None
+        self._evidence: EvidenceCursor | None = None
+        self._evidence_path: Path | None = None
+        self.composing = False
+        self._follow_evidence = False
+        self._snapshot_stale = False
         self._list_stale = ""
         self._list_at, self._list_pending = 0.0, None  # type: float, tuple[str, Future[_Listed]] | None
         self.forge_records: list[dict[str, Any]] = []
         self.forge_graph: list[dict[str, Any]] = []
         self.forge_detail: ForgeInspection | None = None
-        self.rhodes_trials: list[dict[str, Any]] = []
+        self._selected_trial: str | None = None
+        self._mismatches: dict[str, str] = {}
+        self._detail_stale = ""
+        self._revision = self._poll_revision = self._list_revision = 0
         self.rhodes_detail: dict[str, Any] | None = None
         self.rhodes_replay_status: str | None = None
         self.index_session, self.index_sources = IndexSearchSession(), []
-        self.index_ask, self.index_typing_question = IndexAskView(), False
+        self._index_ask: IndexAskView | None = None
+        self.index_typing_question, self.index_line = False, 0
+
+    @property
+    def evidence(self) -> EvidenceCursor:
+        if self._evidence is None:
+            from .terminal_trials import EvidenceCursor
+
+            self._evidence = EvidenceCursor(path=self._evidence_path)
+        return self._evidence
+
+    @evidence.setter
+    def evidence(self, value: EvidenceCursor) -> None:
+        self._evidence = value
+
+    def bind_evidence(self, path: Path) -> None:
+        """Remember the owner bookmark without constructing an unused trial view."""
+        self._evidence_path = path
+        if self._evidence is not None:
+            self._evidence.path = path
+
+    @property
+    def index_ask(self) -> IndexAskView:
+        if self._index_ask is None:
+            from .terminal_index_ask import IndexAskView
+
+            self._index_ask = IndexAskView()
+        return self._index_ask
+
+    @index_ask.setter
+    def index_ask(self, value: IndexAskView) -> None:
+        self._index_ask = value
+
+    def leave_index(self) -> None:
+        if self._index_ask is not None:
+            self._index_ask.leave()
 
     def _client(self) -> ResearchLiteClient:
         if self.workspace is None: raise ResearchLiteError("workspace_required")
@@ -204,66 +272,137 @@ class ResearchPane:
     def has_experiments(self) -> bool: return self.experiments.enabled
     def is_typing_query(self) -> bool: return self.is_open and self.active_surface == "index" and self.index_searching
     def open_experiments(self) -> None: self.open("experiments")
-    def close(self) -> None: self.is_open = self.focused = self.index_searching = False; self.offset = 0
+    def close(self) -> None:
+        self._revision += 1
+        self.is_open = self.focused = self.index_searching = False
+        self.offset = 0
     def toggle_collapsed(self) -> bool: self.collapsed = not self.collapsed; return self.collapsed
 
     def set_hillclimb_enabled(self, enabled: bool) -> None:
         if enabled != self.hillclimb_enabled: self.hillclimb_enabled, self._refresh_at = enabled, 0.0
 
+    def position(self) -> dict[str, object] | None:
+        """Store only navigation in the named view. Opening a view never issues a trial action."""
+        if not self._selected_trial:
+            return None
+        target = self.evidence.selected
+        step = target[1] if target and target[0] == self._selected_trial else None
+        return {"trial": self._selected_trial, "rollout": step}
+
+    def restore_position(self, saved: object) -> None:
+        if not isinstance(saved, dict) or self.read_only:
+            return
+        trial, number = saved.get("trial"), saved.get("rollout")
+        if not isinstance(trial, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,96}", trial):
+            return
+        if number is not None and (type(number) is not int or number < 1):
+            return
+        self._selected_trial = trial
+        self.evidence.selected = (trial, number) if number is not None else None
+
+    def _replace_trials(self, experiments: ExperimentsDisclosureProjection) -> None:
+        ids = [row.id for row in experiments.rows]
+        if self._selected_trial is None and ids and self._listed_surface() == "rhodes":
+            # Background snapshots before first open have no user selection.
+            self._selected_trial = ids[0]
+        if self._selected_trial is None:
+            self.rhodes_index = _same_row([r.id for r in self.experiments.rows], self.rhodes_index, ids)
+        else:
+            # An absent selection must not silently move to its former neighbour.
+            self.rhodes_index = ids.index(self._selected_trial) if ids.count(self._selected_trial) == 1 else -1
+        self.experiments = experiments
+
     def _apply_snapshot(self, status: ResearchStatus, experiments: ExperimentsDisclosureProjection) -> bool:
-        self.status, self.experiments = status, experiments
+        self._replace_trials(experiments)
+        self.status = status
         entries = self.entries()
         self.selected_entry = max(0, min(len(entries) - 1, self.selected_entry)) if entries else 0
         key = (status.installed, status.enabled, experiments.enabled, tuple((r.id, r.state, r.finished, r.total, r.score) for r in experiments.rows))
-        changed, self._snapshot_key = (key != self._snapshot_key), key
+        changed, self._snapshot_key = (key != self._snapshot_key or self._snapshot_stale), key
+        self._snapshot_stale = False
         return changed
 
     def refresh_sync(self) -> bool:
         if self.workspace is None: return False
         try: return self._apply_snapshot(*_fetch_snapshot(self.workspace, os.environ if self._environ is None else self._environ, self.hillclimb_enabled, self.read_only))
-        except (ResearchLiteError, OSError, ValueError): return False
+        except (ResearchLiteError, OSError, ValueError):
+            self._snapshot_stale = True
+            return False
     def poll(self, submit: Callable[..., Future[Any]], now: float) -> bool:
-        changed = self.index_ask.poll(submit, self.workspace, os.environ if self._environ is None else self._environ)
+        changed = self._index_ask is not None and self._index_ask.poll(
+            submit, self.workspace, os.environ if self._environ is None else self._environ
+        )
         if self._pending is not None and self._pending.done():
-            try: changed |= self._apply_snapshot(*self._pending.result())
-            except (ResearchLiteError, OSError, ValueError): pass
-            self._pending, self._refresh_at = None, now + _REFRESH_SECONDS
+            # Do not paint an older snapshot over a fresh synchronous action.
+            if self._poll_revision == self._revision:
+                try:
+                    changed |= self._apply_snapshot(*self._pending.result())
+                except (ResearchLiteError, OSError, ValueError):
+                    changed |= not self._snapshot_stale
+                    self._snapshot_stale = True
+                self._refresh_at = now + _REFRESH_SECONDS
+            self._pending = None
         if self._pending is None and now >= self._refresh_at and self.workspace is not None:
-            self._pending = submit(_fetch_snapshot, self.workspace, dict(os.environ if self._environ is None else self._environ), self.hillclimb_enabled, self.read_only)
+            self._poll_revision = self._revision
+            env = dict(os.environ if self._environ is None else self._environ)
+            self._pending = submit(_fetch_snapshot, self.workspace, env, self.hillclimb_enabled, self.read_only)
         return self._poll_list(submit, now) or changed
 
     def _listed_surface(self) -> str | None:
-        """The surface whose list is on screen; a record or a trial that is open is not read again."""
+        """Use one foreground read at a time. Only the displayed trial needs its full trace."""
         match self.active_surface:
             case "forge" if self.is_open and self.forge_detail is None: return "forge"
-            case "rhodes" | "experiments" if self.is_open and self.rhodes_detail is None: return "rhodes"
+            case "rhodes" | "experiments" if self.is_open:
+                if self.rhodes_detail is None:
+                    return "rhodes"
+                return "trace" if self._selected_trial else None
             case "index" if self.is_open: return "index"
             case _: return None
 
     def _poll_list(self, submit: Callable[..., Future[Any]], now: float) -> bool:
         surface, changed = self._listed_surface(), False
         if self._list_pending is not None and self._list_pending[1].done():
-            (read, answer), self._list_pending, self._list_at = self._list_pending, None, now + _LIST_SECONDS
-            if read == surface: changed = self._take_list(read, answer)
+            (read, answer), self._list_pending = self._list_pending, None
+            if read == surface and self._list_revision == self._revision:
+                changed = self._take_list(read, answer)
+                self._list_at = now + _LIST_SECONDS
         if surface is not None and self._list_pending is None and now >= self._list_at and self.workspace is not None:
-            self._list_pending = surface, submit(_fetch_list, self.workspace, dict(os.environ if self._environ is None else self._environ), surface, self.read_only)
+            env = dict(os.environ if self._environ is None else self._environ)
+            self._list_revision = self._revision
+            self._list_pending = surface, submit(
+                _fetch_list, self.workspace, env, surface, self.read_only, self._selected_trial,
+            )
         return changed
 
     def _take_list(self, surface: str, answer: Future[_Listed]) -> bool:
-        """The last good rows stay when a read fails, and say that they are old."""
-        changed = False
-        try: changed = self._apply_list(surface, *answer.result())
+        """Retain a failed read's last view but retire its authority to issue controls."""
+        try:
+            result = answer.result()
         except (ResearchLiteError, OSError, ValueError) as exc:
-            stale = f"Stale · {exc.status_label}" if isinstance(exc, ResearchLiteError) else "Stale"
-        else: stale = ""
-        changed, self._list_stale = changed or stale != self._list_stale, stale
+            reason = exc.code if isinstance(exc, ResearchLiteError) else "read_failed"
+            if surface == "trace":
+                changed = not self._detail_stale
+                self._stale_detail(reason)
+                return changed
+            stale = f"Stale · {research_status_label(reason)}"
+            changed, self._list_stale = self._list_stale != stale, stale
+            return changed
+        if isinstance(result, _TrialRead):
+            if result.identity != self._selected_trial:
+                return False
+            if result.detail == self.rhodes_detail and not self._detail_stale:
+                return False
+            if self._accept_detail(result.identity, result.detail):
+                self._revision += 1
+            return True
+        changed = self._apply_list(surface, *result) or bool(self._list_stale)
+        self._list_stale = ""
         return changed
 
     def _apply_list(self, surface: str, rows: list[dict[str, Any]], experiments: ExperimentsDisclosureProjection | None) -> bool:
         if experiments is not None:
-            changed = (rows, experiments) != (self.rhodes_trials, self.experiments)
-            self.rhodes_index = _same_row([r.id for r in self.experiments.rows], self.rhodes_index, [r.id for r in experiments.rows])
-            self.rhodes_trials, self.experiments = rows, experiments
+            changed = experiments != self.experiments
+            self._replace_trials(experiments)
         elif surface == "forge":
             changed = rows != self.forge_records
             self.forge_index = _same_row([r.get("id") for r in self.forge_records], self.forge_index, [r.get("id") for r in rows])
@@ -286,29 +425,61 @@ class ResearchPane:
 
     def toggle_open(self) -> bool:
         if self.is_open: self.close()
-        else: self.refresh_sync(); self.open()
+        else:
+            self.refresh_sync()
+            self.open()
+            if self.rhodes_detail is not None:
+                trial = self.rhodes_detail.get("trial", self.rhodes_detail)
+                self.open_rhodes_trial(str(trial.get("id", "")))
         return self.is_open
 
     def title(self, *, width: int | None = None) -> str:
         base = _TITLES.get(self.active_surface or "", "Research")
+        if self.rhodes_detail and self.active_surface in ("rhodes", "experiments"):
+            if self._detail_stale:
+                base = "Stale"
+            elif self.rhodes_replay_status and self.rhodes_replay_status.startswith("Replay mismatch"):
+                base = "Replay mismatch"
+            elif self.evidence.selected and self.evidence.index >= 0:
+                rollout = f"Rollout {self.evidence.selected[1]}"
+                full = f"{base} · {rollout}"
+                base = full if width is None or cell_width(full + " · Esc back") <= width else rollout
         cand = f"{base} · {'Esc stop' if self.index_ask.visible and self.index_ask.busy else 'Esc back' if self.active_surface else 'j/k · Enter open'}"
         return cand if width is None or cell_width(cand) <= width else _fit_ellipsis(base, width)
 
+    def progress(self, width: int, room: int):
+        if self.is_open or not self.experiments.enabled:
+            return []
+        from .terminal_trials import progress_lines
+
+        return progress_lines(self.experiments, width=width, room=room, stale=self._snapshot_stale)
+
     def composer_disclosure_row(self, width: int, *, automations_summary: str = "", automations_open: bool = False) -> tuple[str, str] | None:
+        if self.experiments.enabled and self._snapshot_stale:
+            return "task-failed", _fit_ellipsis("Experiments · stale", width)
+        if self.experiments.enabled and not automations_summary and self.experiments.rows:
+            failed = sum(row.state == "failed" for row in self.experiments.rows)
+            active = sum(row.active for row in self.experiments.rows)
+            if failed or active:
+                label = f"{active} active" + (f" · {failed} failed" if failed else "")
+                title = "F5 Experiments" if width >= len(label) + 15 else "F5"
+                return "side", _format_aligned_row("", title, label, width)
         return render_composer_disclosure_row(width, automations_summary=automations_summary, automations_open=automations_open,
                                               experiments=self.experiments, experiments_open=self.is_open and self.active_surface == "experiments")
 
     def _open_surface(self, surface: str) -> None:
+        self._revision += 1
         self.active_surface, self.offset, self.notice, self._list_stale = surface, 0, "", ""
         try:
             if surface == "forge":
                 self.forge_detail, self.forge_show_history, self.forge_show_graph, self.forge_index = None, False, False, 0
                 self.forge_records = self._client().forge_list()
             elif surface in ("rhodes", "experiments"):
-                self.rhodes_detail, self.rhodes_replay_status, self.rhodes_index = None, None, 0
-                c = self._client(); self.rhodes_trials, self.experiments = c.rhodes_list(), c.experiments_projection()
+                self.rhodes_detail, self.rhodes_replay_status = None, None
+                self._detail_stale = ""
+                self._replace_trials(self._client().experiments_projection())
             elif surface == "index":
-                self.index_searching = False
+                self.index_searching, self.index_failure = False, ""
                 self.index_sources = [str(r["path"]) for r in self._client().index_list() if "path" in r]
                 self._sync_index_cursor()
         except ResearchLiteError as exc: self.notice = exc.status_label
@@ -319,27 +490,117 @@ class ResearchPane:
             return self.forge_detail
         except ResearchLiteError as exc: self.notice = exc.status_label; return None
 
-    def open_rhodes_trial(self, trial_id: str) -> dict[str, Any] | None:
+    @property
+    def showing_trial(self) -> bool:
+        return self.is_open and self.active_surface in ("rhodes", "experiments") and self.rhodes_detail is not None
+
+    def _controls_visible(self) -> bool:
+        return self.showing_trial and self.focused and self.rhodes_index >= 0 and not (
+            self.read_only or self.composing or self._detail_stale or self._snapshot_stale or self._list_stale
+        )
+
+    def _can_control(self, trial: str) -> bool:
+        rows = self._rhodes_rows()
+        return (self._controls_visible() and self.rhodes_index < len(rows)
+                and rows[self.rhodes_index].id == self._selected_trial == trial)
+
+    def _stale_detail(self, reason: str) -> None:
+        self._revision += 1
+        self._detail_stale = self.notice = f"Stale · {research_status_label(reason)}"
+        if self.rhodes_replay_status and self.rhodes_replay_status.startswith("Replay verified"):
+            self.rhodes_replay_status = "Replay unverified"
+        self.offset = 0
+
+    def _accept_detail(self, trial_id: str, detail: dict[str, Any]) -> bool:
+        trial = detail.get("trial", detail)
+        if not isinstance(trial, Mapping) or not trial_id or trial.get("id") != trial_id:
+            self._stale_detail("trial_identity_mismatch")
+            return False
         try:
-            self.rhodes_detail, self.rhodes_replay_status, self.offset, self.notice = self._client().rhodes_export(trial_id), None, 0, ""
-            return self.rhodes_detail
-        except ResearchLiteError as exc: self.notice = exc.status_label; return None
+            current = ExperimentRow.read(trial)
+        except (TypeError, ValueError, OverflowError):
+            self._stale_detail("invalid_progress")
+            return False
+        from .terminal_trials import rollouts, trace_summary
+
+        previous = self.rhodes_detail
+        self.rhodes_detail, self._selected_trial, self._detail_stale = detail, trial_id, ""
+        self.notice = self.evidence.restore(trial_id, rollouts(detail), str(trial.get("hash", "")))
+        if self._mismatches.get(trial_id) == self.evidence.trial_hash:
+            self.rhodes_replay_status = "Replay mismatch"
+        elif previous != detail:
+            self.rhodes_replay_status = None
+        if previous and previous != detail:
+            steps = rollouts(detail)
+            style, summary = trace_summary(trial, steps)
+            pin = self.evidence.status(trial_id, steps)
+            if style == "task-failed" or pin.startswith(("Changed", "Missing")):
+                self.offset, self._follow_evidence = 0, False
+                self.notice = summary if style == "task-failed" else pin
+        # A completed cancellation must not reappear as running in the list.
+        if self.experiments.enabled:
+            rows = tuple(current if row.id == trial_id else row for row in self.experiments.rows)
+            self._replace_trials(ExperimentsDisclosureProjection(True, rows))
+        return True
+
+    def open_rhodes_trial(self, trial_id: str) -> dict[str, Any] | None:
+        self._revision += 1
+        self.offset = 0
+        if self._selected_trial != trial_id:
+            self.rhodes_detail, self.rhodes_replay_status = None, None
+        try:
+            detail = self._client().rhodes_export(trial_id)
+        except ResearchLiteError as exc:
+            self._stale_detail(exc.code)
+            return None
+        return detail if self._accept_detail(trial_id, detail) else None
 
     def verify_replay(self) -> str:
-        if self.rhodes_detail is None: return ""
-        trial = self.rhodes_detail.get("trial") if isinstance(self.rhodes_detail.get("trial"), Mapping) else self.rhodes_detail
-        if not (tid := str(trial.get("id", ""))): return ""
-        try: r = self._client().rhodes_replay(tid)
-        except ResearchLiteError as exc: self.rhodes_replay_status = self.notice = exc.status_label; return self.rhodes_replay_status
-        self.rhodes_replay_status = self.notice = f"{'Replay verified' if r.get('parity') is True else 'Replay mismatch'} · {str(r.get('decision', '')).capitalize()} · #{r.get('sequence', 0)}"
-        return self.rhodes_replay_status
+        if self.rhodes_detail is None:
+            return ""
+        trial = self.rhodes_detail.get("trial", self.rhodes_detail)
+        trial_id = trial.get("id")
+        if not trial_id:
+            return ""
+        self._revision += 1
+        self.offset, self._follow_evidence = 0, False
+        expected = self.evidence.trial_hash
+        try:
+            reply = self._client().rhodes_replay(trial_id)
+        except ResearchLiteError as exc:
+            if exc.code == "orchestra_diverged":
+                self._mismatches[trial_id] = expected
+            mismatch = self._mismatches.get(trial_id) == expected
+            self.rhodes_replay_status = self.notice = "Replay mismatch" if mismatch else exc.status_label
+            return self.notice
+        detail = self.open_rhodes_trial(trial_id)
+        if detail is None:
+            return self.notice
+        from .terminal_trials import replay_matches, rollouts, trace_summary
+
+        current = detail.get("trial", detail)
+        same = expected == self.evidence.trial_hash
+        steps = rollouts(detail)
+        consistent = trace_summary(current, steps)[0] == "detail"
+        if same and reply.get("parity") is False:
+            self._mismatches[trial_id] = expected
+        verdict = "Replay unverified"
+        if same and consistent and replay_matches(current, detail.get("orchestra"), reply):
+            self._mismatches.pop(trial_id, None)
+            verdict = f"Replay verified · {reply['decision'].capitalize()} · #{reply['sequence']}"
+        elif self._mismatches.get(trial_id) == self.evidence.trial_hash:
+            verdict = "Replay mismatch"
+        self.rhodes_replay_status = self.notice = verdict
+        return self.notice
 
     def run_index_search(self, query: str, source: str | None = None) -> tuple[IndexHit, ...]:
         if not (cleaned := query.strip()): return ()
         try: result = self._client().index_search(cleaned, source=source)
-        except ResearchLiteError as exc: self.notice = exc.status_label; return ()
+        except ResearchLiteError as exc:
+            self.index_session.record_failure(cleaned)
+            self.index_searched, self.index_failure, self.notice = False, exc.status_label, exc.status_label; return ()
         self.index_session.record_search(result)
-        self.index_searched, self.index_searching, self.index_query_buf, self.notice = True, False, cleaned, ""
+        self.index_searched, self.index_searching, self.index_query_buf, self.index_failure, self.notice = True, False, cleaned, "", ""
         self._sync_index_cursor(); return result.hits
 
     def ask(self, request: AskFiles) -> str:
@@ -348,8 +609,12 @@ class ResearchPane:
         self.index_session.back_to_results()
         return self.index_ask.start(request)
 
-    def _open_index_hit(self, ref: str, sha: str, offset: int = 0) -> ResearchActionOutcome:
-        try: self.index_session.record_open(ref, self._client().index_open(ref, sha, offset=offset)); self.offset, self.notice = 0, ""
+    def _open_index_hit(self, ref: str, sha: str, offset: int | None = None, line: int = 0, hit: IndexHit | None = None) -> ResearchActionOutcome:
+        """Open the exact revision that was found, at the passage that matched."""
+        try:
+            client = self._client()
+            opened = open_hit(client, hit, self.index_session) if hit else client.index_open(ref, sha, offset=offset)
+            self.index_session.record_open(ref, opened); self.offset, self.index_line, self.notice = 0, line, ""
         except ResearchLiteError as exc: self.notice = exc.status_label
         return ResearchActionOutcome(handled=True, notice=self.notice)
 
@@ -365,10 +630,11 @@ class ResearchPane:
         self.index_session.back_to_results(); self._sync_index_cursor(); self.offset = 0
         shown = next((h for h in self.index_session.hits if h.ref == self.index_session.selected_ref), None)
         if shown is None or shown.ref in self.index_session.stale: return
-        try: self.index_session.checked(shown.ref, self._client().index_open(shown.ref, shown.sha).state)
+        try: self.index_session.checked(shown.ref, open_hit(self._client(), shown, self.index_session).state)
         except ResearchLiteError as exc: self.notice = exc.status_label
 
     def back(self) -> ResearchActionOutcome:
+        self._revision += 1
         s = self.active_surface
         if s == "forge":
             if self.forge_show_graph: self.forge_show_graph = False
@@ -433,24 +699,43 @@ class ResearchPane:
         return ResearchActionOutcome(handled=False)
 
     def _rhodes_rows(self) -> tuple[ExperimentRow, ...]:
-        if self.experiments.rows: return self.experiments.rows
-        return tuple(ExperimentRow.read(r) for r in self.rhodes_trials if isinstance(r, Mapping) and "id" in r)
+        return self.experiments.rows if self.experiments.enabled else ()
 
     def _handle_rhodes_key(self, key: int | str) -> ResearchActionOutcome:
         if self.rhodes_detail is not None:
-            if key in ("v", *_ENTER): return ResearchActionOutcome(handled=True, notice=self.verify_replay())
+            if key in _ENTER:
+                return ResearchActionOutcome(handled=True)
+            if key == "v":
+                return ResearchActionOutcome(handled=True, notice=self.verify_replay())
             trial = self.rhodes_detail.get("trial") if isinstance(self.rhodes_detail.get("trial"), Mapping) else self.rhodes_detail
             tid = str(trial.get("id", ""))
-            if tid and (key == "r" or (key == "x" and str(trial.get("state", "")) == "running")):
+            if key in ("c", "[", "]", " "):
+                from .terminal_trials import rollouts
+
+                self.notice = self.evidence.navigate(key, tid, rollouts(self.rhodes_detail))
+                self._follow_evidence = True
+                return ResearchActionOutcome(handled=True, notice=self.notice)
+            if tid and self._can_control(tid) and (key == "r" or (key == "x" and trial.get("state") == "running")):
                 try:
-                    self._client().rhodes_reconcile(tid) if key == "r" else self._client().rhodes_cancel(tid)
+                    client = self._client()
+                    if key == "r":
+                        client.rhodes_reconcile(tid)
+                    else:
+                        client.rhodes_cancel(tid)
                     self.open_rhodes_trial(tid)
-                except ResearchLiteError as exc: self.notice = exc.status_label
+                except ResearchLiteError as exc:
+                    self._stale_detail(exc.code)
                 return ResearchActionOutcome(handled=True, notice=self.notice)
             return self._scroll(key)
         rows = self._rhodes_rows()
-        if (nxt := _step(self.rhodes_index, len(rows), key)) is not None: self.rhodes_index = nxt; return ResearchActionOutcome(handled=True)
-        if key in _ENTER and rows: self.open_rhodes_trial(rows[max(0, min(len(rows) - 1, self.rhodes_index))].id); return ResearchActionOutcome(handled=True, notice=self.notice)
+        if (nxt := _step(self.rhodes_index, len(rows), key)) is not None:
+            self.rhodes_index, self._selected_trial = nxt, rows[nxt].id
+            return ResearchActionOutcome(handled=True)
+        if key in _ENTER and rows:
+            if not 0 <= self.rhodes_index < len(rows):
+                return ResearchActionOutcome(handled=True, notice="Selected trial unavailable")
+            self.open_rhodes_trial(rows[self.rhodes_index].id)
+            return ResearchActionOutcome(handled=True, notice=self.notice)
         return ResearchActionOutcome(handled=False)
 
     def _handle_index_query_key(self, key: int | str) -> ResearchActionOutcome:
@@ -458,15 +743,22 @@ class ResearchPane:
         elif key in _ENTER and self.index_typing_question:
             self.index_searching = False
             if question := self.index_query_buf.strip(): self.notice = self.index_ask.start(AskFiles(question, self.index_session.source))
-        elif key in _ENTER: self.run_index_search(self.index_query_buf, source=self.index_session.source)
+        elif key in _ENTER:
+            from .terminal_index_ask import typed_command
+
+            if command := typed_command(self.index_query_buf):
+                self.index_searching = False
+                return ResearchActionOutcome(handled=True, command=command)
+            self.run_index_search(self.index_query_buf, source=self.index_session.source)
         elif key in _BACKSPACE: self.index_query_buf = self.index_query_buf[:-1]
         elif isinstance(key, str) and len(key) == 1 and key.isprintable(): self.index_query_buf += key
         return ResearchActionOutcome(handled=True, notice=self.notice)
 
     def _handle_index_key(self, key: int | str) -> ResearchActionOutcome:
-        if self.index_session.opened is not None: return self._scroll(key)
+        if (doc := self.index_session.opened) is not None:
+            return self._open_index_hit(doc.ref, doc.sha) if key == "t" and doc.offset and doc.state is EvidenceState.VERIFIED else self._scroll(key)
         if key == "/":
-            self.index_searching, self.index_typing_question, self.index_query_buf, self.index_ask.visible = True, False, self.index_session.query, False
+            self.index_searching, self.index_typing_question, self.index_query_buf, self.index_ask.visible = True, False, "", False
             return ResearchActionOutcome(handled=True)
         if key == "a":
             if self.index_ask.busy: self.index_ask.visible = True
@@ -475,13 +767,13 @@ class ResearchPane:
         if self.index_ask.visible:
             cited = self.index_ask.citations
             if (nxt := _step(self.index_ask.selected, len(cited), key)) is not None: self.index_ask.selected = nxt; return ResearchActionOutcome(handled=True)
-            if key in _ENTER and cited: return self._open_index_hit(cited[self.index_ask.selected].ref, cited[self.index_ask.selected].sha, cited[self.index_ask.selected].offset)
+            if key in _ENTER and cited: return self._open_index_hit(*(getattr(cited[self.index_ask.selected], name) for name in ("ref", "sha", "offset", "line")))
             return self._scroll(key)
         hits = self.index_session.hits
         if (nxt := _step(self.index_index, len(hits), key)) is not None: self.index_index, self.index_session.selected_ref = nxt, hits[nxt].ref; return ResearchActionOutcome(handled=True)
         if key in _ENTER and hits:
             hit = hits[max(0, min(len(hits) - 1, self.index_index))]
-            return self._open_index_hit(hit.ref, hit.sha)
+            return self._open_index_hit(hit.ref, hit.sha, hit.offset, hit.line, hit)
         return ResearchActionOutcome(handled=False)
 
     @property
@@ -501,16 +793,31 @@ class ResearchPane:
     def rows(self, width: int, *, focused: bool | None = None) -> list[tuple[str, str]]:
         if width <= 0: return []
         shown = self._surface_rows(width, foc=self.focused if focused is None else focused)
-        if self._list_stale and self._listed_surface() is not None: shown.append(("muted", _fit_ellipsis(self._list_stale, width)))
+        if self._follow_evidence and self.rhodes_detail is not None:
+            self.offset = max(0, next((i for i, (style, _) in enumerate(shown) if style == "selection"), 1) - 1)
+            self._follow_evidence = False
+        if self._list_stale and self._listed_surface() not in (None, "trace"):
+            shown.append(("muted", _fit_ellipsis(self._list_stale, width)))
         return shown
 
     def _surface_rows(self, width: int, *, foc: bool) -> list[tuple[str, str]]:
+        if self.is_open and self.active_surface is None and not self.has_entries():
+            return [("muted", _fit_ellipsis("No research tool is on", width)), ("muted", _fit_ellipsis("/research to turn one on", width))]
         if self.active_surface is None: return render_research_section(self.status, width, collapsed=self.collapsed, selected_index=self.selected_entry, focused=foc)
         if self.active_surface == "forge": return self._render_forge(width, focused=foc)
         if self.active_surface in ("rhodes", "experiments"):
             items = self._rhodes_rows()
-            sel = items[max(0, min(len(items) - 1, self.rhodes_index))].id if items else None
-            return render_experiments_rows(ExperimentsDisclosureProjection(enabled=True, rows=items), width, selected_id=sel, detail=self.rhodes_detail, replay_status=self.rhodes_replay_status, focused=foc)
+            sel = items[self.rhodes_index].id if 0 <= self.rhodes_index < len(items) else None
+            rows = render_experiments_rows(
+                ExperimentsDisclosureProjection(enabled=True, rows=items), width, selected_id=sel,
+                detail=self.rhodes_detail, cursor=self.evidence, replay_status=self.rhodes_replay_status,
+                focused=foc, controls=foc and self._controls_visible(),
+            )
+            if self.rhodes_detail is not None and self._detail_stale:
+                rows.insert(0, ("task-failed", _fit_ellipsis(self._detail_stale, width)))
+            elif self.rhodes_detail is None and self._selected_trial and sel is None:
+                rows.insert(0, ("task-failed", _fit_ellipsis("Selected trial unavailable", width)))
+            return rows
         if self.active_surface == "index": return self._render_index(width, focused=foc)
         return [("brand", _fit_ellipsis("Hillclimb", width)), ("detail", _fit_ellipsis("Hillclimb · Active", width))]
 
@@ -549,25 +856,44 @@ class ResearchPane:
              _format_aligned_row(_tree_prefix(i, len(self.forge_records), i == self.forge_index), str(r.get("title", r.get("id", ""))), f"{code_label(r.get('kind') or 'record')} · v{r.get('revision', 1)}", width))
             for i, r in enumerate(self.forge_records))]
 
+    def _typing(self) -> str:
+        """The text being typed, after the name of what Enter does with it."""
+        if self.index_typing_question: return f"Ask · {self.index_query_buf}"
+        from .terminal_index_ask import typed_command
+
+        command = typed_command(self.index_query_buf)
+        return f"Run · {command}" if command else f"Search · {self.index_query_buf}"
+
     def _render_index(self, width: int, *, focused: bool) -> list[tuple[str, str]]:
+        from . import index_target
+        from .research_index_text import NO_MATCH, about_hits, exact_place, hit_details, mark, not_shown
+
         if self.index_session.opened is not None:
             doc = self.index_session.opened
-            rows = [("brand", _fit_ellipsis(index_target.shown_name(doc.ref), width))]
-            if doc.state is not EvidenceState.VERIFIED: rows.append(("task-failed", _fit_ellipsis(doc.state.label, width)))
+            rows = []
+            _append_wrapped(rows, "brand", exact_place(doc.ref, self.index_line), width)
+            if doc.state is not EvidenceState.VERIFIED:
+                for style, text in (("task-failed", doc.state.label), ("detail", not_shown(doc.state, doc.moved_to))): _append_wrapped(rows, style, text, width)
             else:
                 for line in (doc.summary or doc.body or "").splitlines(): _append_wrapped(rows, "detail", line, width)
-            return [*rows, ("muted", _fit_ellipsis("Esc back", width))]
+            return [*rows, ("muted", _fit_ellipsis("[t] Top of file · Esc back" if doc.offset and doc.state is EvidenceState.VERIFIED else "Esc back", width))]
         if self.index_ask.visible and not self.index_searching: return self.index_ask.rows(width, focused=focused)
-        q_row = (("status", _fit_ellipsis(f"{'Ask' if self.index_typing_question else 'Search'} · {self.index_query_buf}█", width)) if self.index_searching
+        q_row = (("status", _fit_ellipsis(f"{self._typing()}█", width)) if self.index_searching
                  else ("muted", _fit_ellipsis(f"Query · {self.index_session.query} · [/] Search", width)) if self.index_session.query
                  else ("muted", _fit_ellipsis("/ search", width)))
         rows = [("brand", _fit_ellipsis("Index", width)), q_row, ("muted", _fit_ellipsis(self.index_ask.status_row(), width))]
-        if self.index_searched and not self.index_session.hits: return [*rows, ("muted", _fit_ellipsis("  No match", width))]
+        if self.index_searching and self.index_typing_question: return rows  # The last search says nothing about this question.
+        if self.index_failure: return [*rows, ("task-failed", _fit_ellipsis(f"  Search failed · {self.index_failure}", width))]
+        if self.index_searching and self.index_session.hits: _append_wrapped(rows, "detail", f"Results for “{self.index_session.query}”", width)
+        if self.index_searched and not self.index_searching and not self.index_session.hits:
+            for style, text in zip(("task-done", "muted"), NO_MATCH, strict=True): _append_wrapped(rows, style, text, width)
+            return rows
+        if note := about_hits(self.index_session.hits): _append_wrapped(rows, "muted", note, width)
         for idx, hit in enumerate(self.index_session.hits):
             sel = idx == self.index_index
-            rows.append(("selection" if (sel and focused) else "detail", _format_aligned_row("› " if sel else "  ", index_target.shown_name(hit.ref), self.index_session.stale[hit.ref].label if hit.ref in self.index_session.stale else "", width)))
-        if (hits := self.index_session.hits) and (excerpt := hits[self.index_index].excerpt) and hits[self.index_index].ref not in self.index_session.stale:
-            _append_wrapped(rows, "muted", " ".join(excerpt.split()), width)
+            rows.append(("selection" if (sel and focused) else "detail", _format_aligned_row("› " if sel else "  ", index_target.shown_name(hit.ref), mark(hit, self.index_session.stale), width)))
+        if (hits := self.index_session.hits) and (hit := hits[self.index_index]).ref not in self.index_session.stale:
+            for text in hit_details(hit): _append_wrapped(rows, "muted", text, width)
         if not hits and self.index_sources:
             rows.append(("muted", _fit_ellipsis("Sources", width)))
             rows.extend(("detail", _fit_ellipsis(f"  {src}", width)) for src in self.index_sources)

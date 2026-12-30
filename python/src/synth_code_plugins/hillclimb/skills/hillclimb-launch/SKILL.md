@@ -17,8 +17,6 @@ Each step is one tool call. The owner approves `enable_pack`, `glyph_mount` and
    to edit one. The file must be a `synth.run.request.v2` request:
    `schema_version = "synth.run.request.v2"`, `[limits]` and `[affordances.target]`.
    For a GEPA launch, set `[execution_override] algorithm = "gepa"`.
-   For staging Craftax, put `shoal = "staging"` inside
-   `[affordances.target.tasks.native_craftax]`, never at the top level.
 3. **Write the view.** Use `create_file` to write `synth-code-view.toml`. Read the
    `glyph-views` guide for its fields.
 4. **Read both back.** Call `read_file` on the request and on

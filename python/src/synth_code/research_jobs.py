@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,14 @@ from pathlib import Path
 from .limits import LIMITS
 
 __all__ = ["Job", "Runner", "WorkflowNode"]
+
+
+def let_go(descriptor: int) -> None:
+    """Release an flock on ``descriptor`` and close it (kept local for pre-notebook scopes)."""
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
 
 SCHEMA = "synth-code.research-job.v1"
 OUTPUT_BYTES_MAX = LIMITS.research_job_output_bytes_max
@@ -411,7 +420,11 @@ class Job:
             ], backend | {"app_id": binding.app_id}
         task, agent = request.arguments
         task = (workspace / task).resolve(strict=True)
-        if not task.is_dir() or not (task / "task.toml").is_file():
+        manifest = task / "task.toml"
+        if (
+            not task.is_relative_to(workspace.resolve(strict=True))
+            or not task.is_dir() or manifest.is_symlink() or not manifest.is_file()
+        ):
             raise ValueError(
                 "Harbor requires a local task directory containing task.toml"
             )
@@ -454,7 +467,7 @@ def encode(value: object) -> bytes:
 
 @contextlib.contextmanager
 def directory_descriptor(path: Path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         yield descriptor
     finally:
@@ -463,8 +476,12 @@ def directory_descriptor(path: Path):
 
 @contextlib.contextmanager
 def lock(path: Path, *, wait: bool = True, exclusive: bool = True):
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(path, flags, 0o600)
     try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError("unsafe research job lock")
         try:
             mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
             fcntl.flock(descriptor, mode | (0 if wait else fcntl.LOCK_NB))
@@ -473,4 +490,4 @@ def lock(path: Path, *, wait: bool = True, exclusive: bool = True):
         else:
             yield True
     finally:
-        os.close(descriptor)
+        let_go(descriptor)

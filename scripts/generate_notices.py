@@ -2,14 +2,12 @@
 """Retain registry dependency license metadata/text without private source paths."""
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
-launcher=Path(os.environ.get("SYNTH_BUILD_LAUNCHER",str(ROOT.parent/"synth-dev/local_dev/scripts/core_dev_build.py")))
-if not launcher.is_file() and "SYNTH_BUILD_LAUNCHER" not in os.environ:
-    launcher=ROOT/"scripts/public_build_guard.py"
+launcher = Path(os.environ.get("SYNTH_BUILD_LAUNCHER", ROOT / "scripts/public_build_guard.py"))
 command=["python3",str(launcher),"--light","--label","synth-code-notices","--",shutil.which("mbx"),"metadata","--locked","--format-version","1","--manifest-path",str(ROOT/"Cargo.toml")]
 result=subprocess.run(command,cwd=ROOT,capture_output=True,text=True,check=True)
 metadata=next(value for line in result.stdout.splitlines() if line.startswith("{") and "packages" in (value:=json.loads(line)))

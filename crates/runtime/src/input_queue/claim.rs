@@ -8,17 +8,18 @@ use super::{
     PENDING_GLOBAL_MAX, duplicates_direct_request, is_model_dispatch_refusal, notice, pause, persist, persist_status,
     require, resolve_parts,
 };
+use crate::accounts::StartedBy;
 use crate::advice::jobs::Claim;
 use crate::fault::Refusal;
 use crate::roles::ProviderDispatch;
 use crate::set_aside::{self, Row, RowKind};
 
-/// Reserves the first eligible input in each target's FIFO; after a provider pause the owner's messages
-/// go before the engine's notices. The same transaction
-/// records the turn and marks the input admitted before a worker can see its payload.
+/// Reserves the first eligible input in each target's FIFO, in the order of the rowid (`give::put_first`
+/// moves a message to the front). After a provider pause the owner's messages go before the engine's notices.
+/// The same transaction records the turn and marks the input admitted before a worker can see its payload.
 pub(crate) fn claim(db: &mut Connection) -> Result<Option<Claim>> {
     let tx = db.transaction()?;
-    let limits = crate::temper_config::load(&tx)?.limits();
+    let limits = crate::capacity::effective_worker_limits(&tx, crate::temper_config::load(&tx)?.limits())?;
     let active_workers: u32 = tx.query_row(
         &format!("SELECT count(*) FROM jobs WHERE phase IN ({})", crate::turn_lifecycle::WORKER_JOB_PHASES_SQL),
         [],
@@ -112,18 +113,22 @@ fn attempt(tx: &Transaction<'_>, run: &str, id: &str) -> Result<Attempt> {
             return Ok(Attempt::Next);
         }
         Gate::Deliver { wake, superseded } => {
+            // A wake whose account is signed out keeps its place, and the sign-in starts it.
+            if !superseded && crate::accounts::waits(tx, run, target, StartedBy::Fact(message_seq))? {
+                return Ok(Attempt::Next);
+            }
             // Today's advice outcomes: profile_superseded blocks before reserve.
             let reserved = if superseded {
                 Err(anyhow::anyhow!("profile_superseded"))
             } else {
-                tx.execute_batch("SAVEPOINT advice_reservation")?;
+                tx.execute("SAVEPOINT advice_reservation", [])?;
                 let reservation = crate::roles::reserve(
                     tx, run, id, &input.entry.submission().target.0, wake, None,
                 );
                 if !matches!(&reservation, Ok(crate::roles::TurnReservation::Dispatch(_))) {
-                    tx.execute_batch("ROLLBACK TO advice_reservation")?;
+                    tx.execute("ROLLBACK TO advice_reservation", [])?;
                 }
-                tx.execute_batch("RELEASE advice_reservation")?;
+                tx.execute("RELEASE advice_reservation", [])?;
                 reservation
             };
             let reason = match reserved {
@@ -167,11 +172,7 @@ fn attempt(tx: &Transaction<'_>, run: &str, id: &str) -> Result<Attempt> {
         }
         Err(error) => return Err(error),
     };
-    if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM provider_pauses WHERE run=? AND provider=?)",
-        params![run, provider],
-        |row| row.get::<_, bool>(0),
-    )? {
+    if crate::accounts::holds(tx, run, role, provider, StartedBy::Fact(message_seq))? {
         return Ok(Attempt::Next);
     }
 
@@ -182,7 +183,7 @@ fn attempt(tx: &Transaction<'_>, run: &str, id: &str) -> Result<Attempt> {
     // must unwind any reservation writes and let unrelated inputs proceed.
     let guarded = role == "core" && crate::model_catalog::table_exists(tx, "model_catalog_dynamic")?;
     if guarded {
-        tx.execute_batch("SAVEPOINT core_route")?;
+        tx.execute("SAVEPOINT core_route", [])?;
     }
     let reservation = crate::roles::reserve(tx, run, &turn.0, role, message_seq, Some(&text));
     if guarded {
@@ -190,12 +191,13 @@ fn attempt(tx: &Transaction<'_>, run: &str, id: &str) -> Result<Attempt> {
             .and_then(|error| error.downcast_ref::<Refusal>())
             .filter(|refusal| is_model_dispatch_refusal(refusal))
         {
-            tx.execute_batch("ROLLBACK TO core_route; RELEASE core_route")?;
+            tx.execute("ROLLBACK TO core_route", [])?;
+            tx.execute("RELEASE core_route", [])?;
             let next = input.entry.evidence(Delivery::TargetUnavailable)?;
             persist_status(tx, run, input, next, "input.not_delivered", Some(refusal))?;
             return Ok(Attempt::Next);
         }
-        tx.execute_batch("RELEASE core_route")?;
+        tx.execute("RELEASE core_route", [])?;
     }
     let reserved = match reservation {
         Err(error) if crate::journal_contention(&error) => return Err(error),
@@ -215,4 +217,82 @@ fn attempt(tx: &Transaction<'_>, run: &str, id: &str) -> Result<Attempt> {
     persist(tx, run, input, next, "input.admitted")?;
     crate::monitors::store::mark_occurrence_admitted(tx, run, &id.0)?;
     Ok(Attempt::Dispatch { turn, work })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_core::input_queue::{Part, Submission};
+    use engine_core::lifecycle::Job as JobLifecycle;
+
+    #[test]
+    fn advice_deliver_propagates_accounts_waits_error() -> Result<()> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sc-input-queue-claim-waits-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let mut db = crate::journal::open(&dir)?;
+        let run = "claim-waits-err";
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO runs(run) VALUES(?1)", [run])?;
+        tx.execute("INSERT INTO run_state(run,phase) VALUES(?1,'active')", [run])?;
+        tx.execute(
+            "INSERT INTO events(run,seq,kind,cause,payload) VALUES(?1,1,'run.started',0,'{}')",
+            [run],
+        )?;
+        tx.execute(
+            "INSERT INTO events(run,seq,kind,cause,payload) VALUES(?1,2,'wake.fired',1,'{}')",
+            [run],
+        )?;
+        tx.execute(
+            "INSERT INTO events(run,seq,kind,cause,payload) VALUES(?1,3,'provider.paused',2,?2)",
+            params![
+                run,
+                serde_json::json!({
+                    "provider": "inkling-2-mini",
+                    "reason": crate::accounts::SIGN_IN_REQUIRED,
+                })
+                .to_string(),
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO provider_pauses(run,provider,seq) VALUES(?1,'inkling-2-mini',3)",
+            [run],
+        )?;
+        // Matching revision (`superseded = false`), but corrupt profile JSON so
+        // `accounts::waits` fails instead of returning `Ok(false)`.
+        tx.execute(
+            "INSERT INTO profiles(run,seq,rev,config) VALUES(?1,1,'rev1','{corrupt')",
+            [run],
+        )?;
+        tx.execute(
+            "INSERT INTO advice(run,grade,wake,revision,id,state) VALUES(?1,1,2,'rev1','wake-1',?2)",
+            params![run, JobLifecycle::Ready.phase()],
+        )?;
+        crate::input_queue::enqueue_engine(
+            &tx,
+            run,
+            Submission {
+                id: EntityId("wake-1".to_owned()),
+                target: EntityId("side".to_owned()),
+                parts: vec![Part::Text { text: "{}".to_owned() }],
+                expected_turn_id: None,
+                cause_seq: Some(2),
+            },
+            2,
+        )?;
+        let result = attempt(&tx, run, "wake-1");
+        assert!(
+            result.is_err(),
+            "accounts::waits error must propagate instead of being swallowed by unwrap_or(false)"
+        );
+        drop(tx);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

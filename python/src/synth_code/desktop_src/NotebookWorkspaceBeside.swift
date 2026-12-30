@@ -27,13 +27,16 @@ final class NotebookOutlineScrollView: NSScrollView {
 final class NotebookBesidePreferences: NotebookPreferences {
   private static let state = "synth.notebook.workspace.v1."
   private let base: NotebookPreferences
-  private let pageID: String
+  private let page: String
 
-  init(_ base: NotebookPreferences, pageID: String) { (self.base, self.pageID) = (base, pageID) }
+  /// A page can be open beside and stand under today, so each place keeps its own.
+  init(_ base: NotebookPreferences, pageID: String, isDay: Bool) {
+    (self.base, page) = (base, "synth.notebook." + (isDay ? "day" : "beside") + ".v1." + pageID + ".")
+  }
 
   private func place(_ key: String) -> String? {
     guard key.hasPrefix(Self.state) else { return nil }
-    return "synth.notebook.beside.v1." + pageID + "." + key.dropFirst(Self.state.count)
+    return page + key.dropFirst(Self.state.count)
   }
 
   func string(forKey key: String) -> String? { place(key).flatMap { base.string(forKey: $0) } }
@@ -50,28 +53,67 @@ final class NotebookBesidePane: NSView {
   let pageID: String
   let page: NotebookWorkspace
   private let kept: NotebookBesidePreferences
-  private lazy var closeButton = button("Close", #selector(dismiss))
-  private lazy var openButton = button("Open", #selector(openPage))
+  private lazy var closeButton = button("Close", symbol: "xmark", #selector(dismiss))
+  private lazy var openButton = button("Open", symbol: "arrow.up.right.square", #selector(openPage))
+  private let dayCapsule = NSView()
+  private let dayBadge = NSTextField(labelWithString: "")
   private var revealed: (String?, CGFloat)?
+  /// The title of a day under today, which is not closed by itself.
+  let day: String?
+  private var buttons: [(NSButton, String)] { (day == nil ? [(closeButton, "Close ")] : []) + [(openButton, "Open ")] }
   var onClose: (() -> Void)?
   var onOpen: (() -> Void)?
 
-  init(pageID: String, host: NotebookWorkspace) {
-    self.pageID = pageID
-    kept = NotebookBesidePreferences(host.defaults, pageID: pageID)
+  init(pageID: String, day: String? = nil, host: NotebookWorkspace) {
+    (self.pageID, self.day) = (pageID, day)
+    kept = NotebookBesidePreferences(host.defaults, pageID: pageID, isDay: day != nil)
     page = NotebookWorkspace(agents: NSView(), defaults: kept)
     super.init(frame: .zero)
     page.host = host
+    page.registerDrops()
     page.heading.font = .systemFont(ofSize: 14, weight: .semibold)
     page.tableScroll.isWhole = true
-    for view in [page, closeButton, openButton] as [NSView] { addSubview(view) }
+    dayCapsule.wantsLayer = true
+    dayCapsule.layer?.cornerRadius = 6
+    dayBadge.font = .systemFont(ofSize: 10.5, weight: .semibold)
+    dayBadge.alignment = .center
+    dayCapsule.addSubview(dayBadge)
+    dayCapsule.isHidden = true
+    for view in [page, dayCapsule] + buttons.map(\.0) as [NSView] { addSubview(view) }
+    refreshDayBadge()
   }
 
   @available(*, unavailable)
   required init?(coder: NSCoder) { fatalError("Use init(pageID:host:)") }
 
-  private func button(_ word: String, _ action: Selector) -> NSButton {
-    NSButton(title: word, target: self, action: action)
+  private func button(_ word: String, symbol: String, _ action: Selector) -> NSButton {
+    let control = NSButton(title: word, target: self, action: action)
+    control.bezelStyle = .accessoryBarAction
+    control.showsBorderOnlyWhileMouseInside = true
+    control.font = .systemFont(ofSize: 11, weight: .medium)
+    control.contentTintColor = NotebookWorkspace.quiet
+    control.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+      .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
+    control.imagePosition = .imageLeading
+    control.imageHugsTitle = true
+    return control
+  }
+
+  private func refreshDayBadge() {
+    guard let day, let text = NotebookDay.relativeBadge(day) ?? NotebookDay.weekdayShort(day) else {
+      dayCapsule.isHidden = true
+      return
+    }
+    let isToday = NotebookDay.isToday(day)
+    let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    dayBadge.stringValue = text
+    dayBadge.textColor = isToday ? NotebookWorkspace.ink : NotebookWorkspace.quiet
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      dayCapsule.layer?.backgroundColor = (isToday
+        ? NotebookWorkspace.chosenGround
+        : NotebookWorkspace.softSurfaceColor(dark: dark)).cgColor
+    }
+    dayCapsule.isHidden = false
   }
 
   /// Reads the page. A text that was not saved before the app ended comes back with it.
@@ -88,6 +130,10 @@ final class NotebookBesidePane: NSView {
     page.onInlineTaskAction = { [weak host] in host?.onInlineTaskAction?($0, $1) }
     page.onSelectionChanged = { [weak host] _ in host?.notifySelection() }
     page.onResearchAction = { [weak host] in host?.onResearchAction?($0, $1) }
+    page.images.load = { [weak host] path, reply in
+      guard let load = host?.images.load else { return reply(.refused(NotebookPageImages.unavailable)) }
+      load(path, reply)
+    }
     page.setMode(.notebook)
     page.nameAsk()
     page.onRequest = { [weak host] request, reply in
@@ -106,7 +152,10 @@ final class NotebookBesidePane: NSView {
     removeFromSuperview()
   }
 
-  var controlsWidth: CGFloat { ceil(closeButton.fittingSize.width) + ceil(openButton.fittingSize.width) + 12 }
+  var controlsWidth: CGFloat {
+    let badge = dayCapsule.isHidden ? 0 : ceil(dayBadge.fittingSize.width) + 16
+    return badge + buttons.reduce(6) { $0 + ceil($1.0.fittingSize.width) + 6 }
+  }
 
   /// As high as its rows.
   var fullHeight: CGFloat {
@@ -126,22 +175,39 @@ final class NotebookBesidePane: NSView {
 
   override func layout() {
     super.layout()
+    refreshDayBadge()
     page.frame = NSRect(x: 0, y: 1, width: bounds.width, height: max(0, bounds.height - 1))
     var right = bounds.width - 9
     let name = page.heading.stringValue
-    for (button, help) in [(closeButton, "Close "), (openButton, "Open ")] {
-      let width = ceil(button.fittingSize.width)
-      button.frame = NSRect(x: right - width, y: max(0, bounds.height - 32), width: width, height: 25)
+    for (button, help) in buttons {
+      let width = ceil(button.fittingSize.width) + 4
+      button.frame = NSRect(x: right - width, y: max(0, bounds.height - 32), width: width, height: 24)
       button.toolTip = help + name
       button.setAccessibilityLabel(help + name)
-      right -= width + 3
+      right -= width + 4
     }
+    if !dayCapsule.isHidden {
+      let width = ceil(dayBadge.fittingSize.width) + 12
+      dayCapsule.frame = NSRect(x: max(12, right - width), y: max(0, bounds.height - 29), width: width, height: 18)
+      dayBadge.frame = NSRect(x: 0, y: 2, width: width, height: 14)
+    }
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    refreshDayBadge()
+    needsDisplay = true
   }
 
   override func draw(_ dirtyRect: NSRect) {
     super.draw(dirtyRect)
-    NSColor.separatorColor.setFill()
+    let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    NotebookWorkspace.hairlineColor(dark: dark).setFill()
     NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+    if bounds.height > NotebookWorkspace.besideHead {
+      NotebookWorkspace.hairlineColor(dark: dark).withAlphaComponent(0.55).setFill()
+      NSRect(x: 12, y: bounds.height - NotebookWorkspace.besideHead, width: max(0, bounds.width - 24), height: 1).fill()
+    }
   }
 
   @objc private func dismiss() { onClose?() }
@@ -151,29 +217,36 @@ final class NotebookBesidePane: NSView {
 @MainActor
 final class NotebookBesideStack: NSView {
   private(set) var panes: [NotebookBesidePane] = []
-  let scroll = NSScrollView()
+  let scroll = NotebookOutlineScrollView()
+  /// Stands in another list, which scrolls it and gives it its height.
+  private let isWhole: Bool
+  var onHeight: (() -> Void)?
   private let document = NotebookBesideDocument()
   private var heights: [CGFloat] = []
   private var focus: NSKeyValueObservation?
 
-  override init(frame: NSRect) {
-    super.init(frame: frame)
+  init(isWhole: Bool = false) {
+    self.isWhole = isWhole
+    super.init(frame: .zero)
+    scroll.isWhole = isWhole
     scroll.documentView = document
-    scroll.hasVerticalScroller = true
+    scroll.hasVerticalScroller = !isWhole
     scroll.autohidesScrollers = true
     scroll.drawsBackground = false
-    scroll.setAccessibilityLabel("Pages beside")
+    scroll.setAccessibilityLabel(isWhole ? "Earlier days" : "Pages beside")
     addSubview(scroll)
   }
 
   @available(*, unavailable)
-  required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
+  required init?(coder: NSCoder) { fatalError("Use init(isWhole:)") }
 
   override func draw(_ dirtyRect: NSRect) {
     super.draw(dirtyRect)
-    NSColor.separatorColor.setFill()
+    if isWhole { return }
+    let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    NotebookWorkspace.hairlineColor(dark: dark).setFill()
     bounds.fill()
-    NotebookWorkspace.surfaceColor(dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua).setFill()
+    NotebookWorkspace.surfaceColor(dark: dark).setFill()
     scroll.frame.fill()
   }
 
@@ -181,7 +254,7 @@ final class NotebookBesideStack: NSView {
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     focus = window?.observe(\.firstResponder) { [weak self] _, _ in
-      DispatchQueue.main.async { self?.panes.first?.page.host?.notifySelection() }
+      DispatchQueue.main.async { [weak self] in self?.panes.first?.page.host?.notifySelection() }
     }
   }
 
@@ -222,13 +295,19 @@ final class NotebookBesideStack: NSView {
     document.scrollToVisible(NSRect(x: 0, y: pane.frame.minY, width: 1, height: min(pane.frame.height, scroll.contentSize.height)))
   }
 
+  var fullHeight: CGFloat { panes.reduce(0) { $0 + $1.fullHeight } }
+
   /// The rows of a page changed. The pages under it move, and the line that is written stays in sight.
   func measure() {
     if panes.map(\.fullHeight) != heights {
       needsLayout = true
       layoutSubtreeIfNeeded()
+      onHeight?()
     }
-    for pane in panes { if let place = pane.moved() { document.scrollToVisible(place) } }
+    let list = isWhole ? superview ?? document : document
+    for pane in panes {
+      if let place = pane.moved() { list.scrollToVisible(list.convert(place, from: document)) }
+    }
   }
 
   /// A key for the page that has the keyboard. Nil when the key belongs to the whole notebook.
@@ -251,7 +330,8 @@ final class NotebookBesideStack: NSView {
 
   override func layout() {
     super.layout()
-    scroll.frame = NSRect(x: 1, y: 0, width: max(0, bounds.width - 1), height: max(0, bounds.height - 1))
+    let edge: CGFloat = isWhole ? 0 : 1
+    scroll.frame = NSRect(x: edge, y: 0, width: max(0, bounds.width - edge), height: max(0, bounds.height - edge))
     let width = scroll.contentSize.width
     // Lines are broken for the width first, and that gives the height.
     var y: CGFloat = 0
@@ -271,7 +351,7 @@ extension NotebookWorkspace {
   static let besideHead: CGFloat = 40
   static let besideFoot: CGFloat = 26
   /// What a page beside asks of the main one, because the answer is another page or a list.
-  private static let hosted = ["beside", "today", "history", "search", "links", "backlinks", "capture", "page-create"]
+  private static let passed = ["beside", "today", "history", "search", "links", "backlinks", "claims", "capture", "page-create"]
 
   /// True when ACTION is not a request of this page's own outline and was passed on.
   func passes(_ action: String, pageID: String?, blockID: String?, text: String?, navigateTo: String?) -> Bool {
@@ -279,7 +359,7 @@ extension NotebookWorkspace {
       if let pageID { (host ?? self).showBeside(pageID, blockID: navigateTo) }
       return true
     }
-    guard let host, Self.hosted.contains(action) else { return false }
+    guard let host, Self.passed.contains(action) else { return false }
     host.request(action, pageID: pageID, blockID: blockID, text: text, navigateTo: navigateTo)
     return true
   }
@@ -357,7 +437,7 @@ extension NotebookWorkspace {
 
   /// The page beside is not in the notebook any more, for example because its making was undone.
   func lost(_ page: NotebookWorkspace) {
-    guard let pane = besideView.panes.first(where: { $0.page === page }) else { return }
+    guard let pane = hosted.first(where: { $0.page === page }) else { return }
     if page.state.dirty {
       page.putAside(page.state.draft)
       page.state.draft = page.state.original
@@ -366,7 +446,7 @@ extension NotebookWorkspace {
       page.editor.string = page.state.original
       page.updating = false
     }
-    removeBeside(pane.pageID)
+    if pane.day == nil { removeBeside(pane.pageID) } else { removeDay(pane.pageID) }
     status.stringValue = "Page not in notebook"
   }
 
@@ -374,8 +454,11 @@ extension NotebookWorkspace {
 
   var family: [NotebookWorkspace] {
     let main = host ?? self
-    return [main] + main.besideView.panes.map(\.page)
+    return [main] + main.hosted.map(\.page)
   }
+  var stacks: [NotebookBesideStack] { [besideView, daysView] }
+  /// The pages that this one shows beside it and under it.
+  var hosted: [NotebookBesidePane] { stacks.flatMap(\.panes) }
 
   /// A page was read or changed. Every change is a revision of the whole project, so a page that shows an older revision is read again.
   func tellOthers() {
@@ -391,7 +474,8 @@ extension NotebookWorkspace {
   /// REVISION is given when the page that made it may be closed by now.
   func catchUp(to revision: String? = nil) {
     guard let own = response?.revision,
-      revision.map({ $0 != own }) ?? family.contains(where: { ($0.response?.revision ?? own) != own }),
+      revision.map({ $0 != own }) ?? family.contains(where: { !$0.isFarDay && ($0.response?.revision ?? own) != own }),
+      !isFarDay,
       !busy, saving.token == nil, !state.dirty, draftConflict == nil, titling == nil, matches == nil,
       !editor.hasMarkedText()
     else { return }
@@ -414,7 +498,7 @@ extension NotebookWorkspace {
     }
     let (width, height) = (notebookContent.bounds.width, notebookContent.bounds.height)
     let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-    notebookContent.layer?.backgroundColor = Self.surfaceColor(dark: dark).cgColor
+    notebookContent.layer?.backgroundColor = studioPalette.paper(dark).cgColor
     let controls = (superview as? NotebookBesidePane)?.controlsWidth ?? 0
     let more = max(0, width - controls - 34)
     moreButton.imagePosition = .imageOnly

@@ -64,6 +64,15 @@ const NotebookPaperSource = (() => {
     const count = mark => lines.filter(line => line[0] === mark).length;
     return [status('+' + count('+') + ' −' + count('−')), block];
   }
+  // Where the limits of an inserted or drafted claim are recorded. A plain source edit has none to show.
+  const SCOPES = {recorded: ['Scope recorded', ''], on_question: ['Scope from question', ''],
+    not_recorded: ['Scope not recorded', 'warn'], unavailable: ['Scope unavailable', 'warn']};
+  function scopeMarks({status, button, navigate}, scope, choices) {
+    if (!scope) return [];
+    const question = choices.find(({block}) => block.id === scope.question_id);
+    return [status(...SCOPES[scope.state]), question ? button('Question · ' + NotebookMath.line(question.block.text).slice(0, 56),
+      () => navigate(question.page.id, question.block.id), 'quiet') : null];
+  }
   // Why a later build asks. A first build asks for all it holds.
   const ASKED = [['tool', 'Tools changed', 'warn'], ['option', 'Options changed', 'warn'],
     ['claims', 'Claims need review', 'warn'], ['input_changed', 'Changed elsewhere', 'warn'],
@@ -71,6 +80,22 @@ const NotebookPaperSource = (() => {
   const askedWords = asks => ASKED.map(([kind, word, tone]) =>
     [word, tone, asks.filter(ask => ask.kind === kind).map(ask => ask.name.replaceAll('_', ' '))])
     .filter(([, , names]) => names.length);
-  return {insertBlock, insertInline, sourceDiff, askedWords};
+  // What the check found that is no issue: the notebook line it names, and its place in the paper.
+  function noticeCard({h, card, button, row, status, state, refresh, navigate}, notices, choices, place, openFile, most) {
+    if (!notices.length) return null;
+    const listed = state.allNotices ? notices : notices.slice(0, most);
+    const named = new Map(choices.map(choice => [choice.block.id, choice]));
+    return card('Information', h('div', {class: 'list', 'data-notices': notices.length}, ...listed.map(item => {
+      const found = named.get(item.target);
+      const words = found ? found.page.title + ' · ' + NotebookMath.line(found.block.text) : '';
+      const open = found ? button('Open', () => navigate(found.page.id, found.block.id), 'quiet') : null;
+      open?.setAttribute('aria-label', 'Open ' + words.slice(0, 80));
+      return h('div', {class: 'stack'}, status(item.label),
+        found ? h('div', {title: words, style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap'}, words) : null,
+        row(open, button(place(item), () => openFile(item.file, item.line), 'quiet')));
+    })), listed.length < notices.length ? button('All ' + notices.length,
+      () => { state.allNotices = true; return refresh(); }, 'quiet') : null);
+  }
+  return {noticeCard, insertBlock, insertInline, sourceDiff, scopeMarks, askedWords};
 })();
 if (typeof globalThis !== "undefined") globalThis.NotebookPaperSource = NotebookPaperSource;

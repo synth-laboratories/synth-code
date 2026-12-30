@@ -26,7 +26,7 @@ except ImportError:
 
 from .accounting import receipt_accounting
 from .limits import LIMITS
-from .provider_problem import GRANT_ENDED
+from .provider_problem import GRANT_ENDED, GrantCode
 from .shoal_stream import (
     PROGRESS_DELTAS,
     IncompleteResponse,
@@ -227,6 +227,23 @@ def opener() -> request.OpenerDirector:
     return request.build_opener(SameOrigin(), request.HTTPSHandler(context=tls_context()))
 
 
+def step_opener() -> request.OpenerDirector:
+    """`opener`, whose first Shoal request uses the connection opened ahead of the step."""
+    from .shoal_connection import step_handler
+
+    return request.build_opener(SameOrigin(), step_handler(tls_context()))
+
+
+def open_step_connection() -> None:
+    """Open the next step's connection where that step will go. Reads no credential."""
+    from .edition import beta_env, qualification_shoal_origin
+    from .enrollment import SHOAL
+    from .shoal_connection import open_ahead
+
+    if qualification_shoal_origin() is None:
+        open_ahead(beta_env("SYNTH_CODE_SHOAL_ORIGIN", SHOAL), tls_context())
+
+
 def _endpoint(*, side=False):
     """Resolve the Shoal origin and credential: (origin, token, organization, fixture)."""
     from .edition import beta_env, qualification_shoal_origin
@@ -268,6 +285,103 @@ def _renew_refused_session() -> object:
     return renew_refused_session()
 
 
+def _renew_refused_side(refused: str) -> object:
+    from .side_enrollment import recover_side_route_credential
+
+    return recover_side_route_credential(force_refresh=False, refused=refused)
+
+
+def managed_run(identity: str) -> bool:
+    """Whether the turn IDENTITY belongs to a run that Manager started. It has a session of its own."""
+    parts = identity.split("/")
+    return len(parts) >= 2 and parts[-2].startswith("mgr-task-")
+
+
+def _keep_turn_account(request: Mapping[str, object], origin: str, token: str) -> None:
+    from . import turn_account
+    from .grant import renewable
+
+    identity = request.get("identity")
+    if not _nonempty(identity) or not renewable(origin):
+        return  # a request without an identity is refused where it is built
+    if request.get("role") == "side":
+        from .side_grant import id_of
+
+        granted = id_of(token)
+        turn_account.keep_grant(identity, granted)
+        if granted is not None:
+            return  # the grant pays, whoever is signed in
+    if (binding := turn_account.lease_binding()) is not None:
+        turn_account.keep(identity, binding)
+
+
+def _through_outage(call, *, on_event, has_custody):
+    """CALL's result. While Synth cannot be reached it is asked again, for about two minutes: a restart passes.
+
+    Only for reading whose session it is, before anything is sent. So nothing can be charged twice.
+    """
+    from time import sleep
+
+    from .account_check import synth_unreachable
+    from .account_http import AdapterError
+    from .lease_renewal import LeaseRenewalFailed
+    from .provider_fault import STOPPED_BEFORE_SENDING, SYNTH_UNREACHABLE, ProviderFault
+    from .shoal_cancellation import Requested
+
+    deadline, attempt = monotonic() + LIMITS.turn_outage_wait_seconds, 1
+    while True:
+        try:
+            return call()
+        except AdapterError as error:
+            if not (error.passes if isinstance(error, LeaseRenewalFailed) else synth_unreachable(error)):
+                raise
+            if monotonic() >= deadline:
+                raise ProviderFault(SYNTH_UNREACHABLE) from error
+        except Requested as stop:
+            raise ProviderFault(STOPPED_BEFORE_SENDING) from stop
+        attempt += 1
+        delay = LIMITS.turn_outage_pause_seconds
+        if on_event is not None:
+            on_event({
+                "type": RETRYING_EVENT, "state": RetryState.ADMISSION_BACKOFF.value, "attempt": attempt,
+                "code": "service_unreachable", "cause": SYNTH_UNREACHABLE.cause, "delay_seconds": delay,
+            })
+        try:
+            _sleep_with_custody(delay, clock=monotonic, sleep=sleep, has_custody=has_custody)
+        except Requested as stop:
+            raise ProviderFault(STOPPED_BEFORE_SENDING) from stop
+
+
+def _patient(route: LeaseRoute, *, on_event, has_custody) -> LeaseRoute:
+    """ROUTE, whose credential reads outlast a restart of Synth."""
+    def through(call):
+        return _through_outage(call, on_event=on_event, has_custody=has_custody)
+
+    return replace(
+        route,
+        endpoint=lambda *, side=False: through(lambda: route.endpoint(side=side)),
+        renew=lambda: through(route.renew),
+        renew_side=lambda refused: through(lambda: route.renew_side(refused)),
+    )
+
+
+def _asked(request: Mapping[str, object]):
+    """The first call of a person's own turn need not wait for the pace of sign-in renewals."""
+    from . import turn_account
+    from .sign_in_token import person_asks
+
+    identity = request.get("identity")
+    return person_asks(
+        lambda: request.get("role") != "side" and _nonempty(identity) and turn_account.asked_now(identity)
+    )
+
+
+def _side_renewable(origin: str) -> bool:
+    from .grant import side_renewable
+
+    return side_renewable(origin)
+
+
 def _renewable(origin: str) -> bool:
     from .grant import renewable
 
@@ -282,6 +396,8 @@ class LeaseRoute:
     endpoint: Callable[..., tuple] = lambda *, side=False: _endpoint(side=side)
     renew: Callable[[], object] = _renew_refused_session
     renewable: Callable[[str], bool] = _renewable
+    renew_side: Callable[[str], object] = _renew_refused_side
+    side_renewable: Callable[[str], bool] = _side_renewable
 
 
 def _refused_before_acceptance(refusal: ShoalError) -> bool:
@@ -304,22 +420,29 @@ def resend_after_renewal(send, route: LeaseRoute, *, side: bool = False):
     renew the lease once and resend once (SYN-6704). When the stored lease already changed
     (another process renewed it), resend on that lease without renewing again.
 
-    Only the main renewing lease qualifies (not a fixture, grant file, supplied session, or
-    the side route). A failed renewal raises its own plain error instead of resending.
+    Only a renewing lease qualifies, Core's or a side agent's (not a fixture, grant file or
+    supplied session). A failed renewal raises its own plain error instead of resending.
     """
     endpoint = route.endpoint(side=side)
     try:
         return send(endpoint)
     except ShoalError as refusal:
         origin, _token, _organization, fixture = endpoint
-        if side or fixture or not _refused_before_acceptance(refusal) or not route.renewable(origin):
+        renewable = route.side_renewable if side else route.renewable
+        if fixture or not _refused_before_acceptance(refusal) or not renewable(origin):
             raise
-    # Another process may have renewed already; renewing again would revoke its fresh lease.
-    current = route.endpoint(side=side)
-    if current[1] != endpoint[1]:
-        return send(current)
-    route.renew()
-    return send(route.endpoint(side=side))
+        # Another process may have renewed already; renewing again would revoke its fresh lease.
+        current = route.endpoint(side=side)
+        if current[1] == endpoint[1]:
+            if side:
+                route.renew_side(endpoint[1])
+            else:
+                route.renew()
+            current = route.endpoint(side=side)
+        if current[1] == endpoint[1]:
+            # Nothing newer to send with, so the service would refuse it again.
+            raise
+    return send(current)
 
 
 # Single-shot turns share the step output budget: Inkling spends reasoning tokens from the
@@ -347,6 +470,8 @@ def infer_turn(turn, on_delta=None, *, on_event=None, has_custody=None, route: L
 
     def send(endpoint):
         origin, token, organization, fixture = endpoint
+        if not fixture:
+            _keep_turn_account(turn, origin, token)
         return request_turn(
             turn,
             origin=origin,
@@ -362,7 +487,8 @@ def infer_turn(turn, on_delta=None, *, on_event=None, has_custody=None, route: L
             has_custody=custody,
         )
 
-    return resend_after_renewal(send, route or LeaseRoute())
+    with _asked(turn):
+        return resend_after_renewal(send, _patient(route or LeaseRoute(), on_event=on_event, has_custody=custody))
 
 
 def infer_step(step, *, on_event=None, has_custody=None, route: LeaseRoute | None = None):
@@ -374,7 +500,7 @@ def infer_step(step, *, on_event=None, has_custody=None, route: LeaseRoute | Non
     _check_grant_file_model(_selected_model(step))
     side = step.get("role") == "side"
     custody = supervisor_custody(watch_stdio=True) if has_custody is None else has_custody
-    route = route or LeaseRoute()
+    route = _patient(route or LeaseRoute(), on_event=on_event, has_custody=custody)
 
     def admitted(call):
         try:
@@ -389,6 +515,8 @@ def infer_step(step, *, on_event=None, has_custody=None, route: LeaseRoute | Non
 
     def send(endpoint):
         origin, token, organization, fixture = endpoint
+        if not fixture:
+            _keep_turn_account(step, origin, token)
         try:
             return request_step(
                 step,
@@ -396,7 +524,7 @@ def infer_step(step, *, on_event=None, has_custody=None, route: LeaseRoute | Non
                 token=token,
                 organization=organization,
                 fixture=fixture,
-                opener=opener(),
+                opener=step_opener(),
                 on_event=on_event,
                 checkpoint=beta_env("SYNTH_CODE_INFERENCE_CHECKPOINT"),
                 effort=beta_env("SYNTH_CODE_INFERENCE_EFFORT"),
@@ -413,21 +541,33 @@ def infer_step(step, *, on_event=None, has_custody=None, route: LeaseRoute | Non
     # A managed side run has a scoped identity assigned by the local journal.
     # Resolve it before any generic endpoint, injected grant or renewal fallback.
     parts = step.get("identity", "").split("/")
-    if len(parts) >= 2 and parts[-2].startswith("mgr-task-"):
+    if managed_run(step.get("identity", "")):
         from .side_enrollment import worker_endpoint
 
         worker = re.fullmatch(r"mgr-task-([0-9a-f]{32})-[0-9a-f]{24}", parts[-2])
         if not worker or not side or not parts[-1].startswith("pill-") or _selected_model(step) != STEP_MODEL:
             raise _refuse_request("invalid managed session")
-        return send(admitted(lambda: worker_endpoint(worker[1])))
+        worker_route = _patient(LeaseRoute(
+            endpoint=lambda *, side: worker_endpoint(worker[1]),
+            renew_side=lambda refused: worker_endpoint(worker[1], refused=refused),
+        ), on_event=on_event, has_custody=custody)
+        managed = LeaseRoute(
+            endpoint=lambda *, side: admitted(worker_route.endpoint),
+            renew_side=lambda refused: admitted(lambda: worker_route.renew_side(refused)),
+            side_renewable=lambda origin: True,
+        )
+        return resend_after_renewal(send, managed, side=True)
 
     # Credential reads and renewal map to admission faults exactly as the first read does.
     guarded = LeaseRoute(
         endpoint=lambda *, side: admitted(lambda: route.endpoint(side=side)),
         renew=lambda: admitted(route.renew),
         renewable=route.renewable,
+        renew_side=lambda refused: admitted(lambda: route.renew_side(refused)),
+        side_renewable=route.side_renewable,
     )
-    return resend_after_renewal(send, guarded, side=side)
+    with _asked(step):
+        return resend_after_renewal(send, guarded, side=side)
 
 
 def request_turn(
@@ -604,6 +744,7 @@ _ADMISSION_REFUSALS = frozenset({
 UPSTREAM_THROTTLES = frozenset({"upstream_rate_limit_exceeded"})
 UPSTREAM_THROTTLE_WAIT_SECONDS = LIMITS.provider_upstream_throttle_wait_seconds
 _UPSTREAM_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
+SECRETS_REMOVED_EVENT = "synth_code.secrets_removed"
 # The synthetic stream event a throttle retry reports to `on_event` (the adapter frames it).
 RETRYING_EVENT = "synth_code.retrying"
 _MODEL_OUTPUT_EVENTS = PROGRESS_DELTAS | {"response.output_item.added"}
@@ -800,9 +941,22 @@ def _refused_grant(code: str, token: str) -> str | None:
     """Which side grant the refusal is about. Only side agents have one, so other callers load nothing."""
     if code not in GRANT_ENDED:
         return None
-    from .side_grant import named_by
+    from .side_grant import ended_by_issuer
 
-    return named_by(token)
+    return ended_by_issuer(token, GrantCode(code))
+
+
+def ready_body(body: bytes, on_event: Callable[[Mapping[str, object]], None] | None) -> bytes:
+    """BODY as it may leave: `outgoing.strip` took the secrets out, and ON_EVENT hears how many."""
+    from .outgoing import StripFailed, strip
+
+    try:
+        clean = strip(body)
+    except StripFailed as failed:
+        raise ShoalError(failed.code, detail=str(failed)) from failed
+    if clean.count and on_event is not None:
+        on_event({"type": SECRETS_REMOVED_EVENT, "count": clean.count})
+    return clean.body
 
 
 def _post_once(
@@ -813,7 +967,7 @@ def _post_once(
     url = origin.rstrip("/") + "/v1/responses"
     submission = request.Request(
         url,
-        data=json.dumps(data).encode(),
+        data=ready_body(json.dumps(data).encode(), on_event),
         headers={
             "Authorization": "Bearer " + token,
             "Content-Type": "application/json",
@@ -945,12 +1099,16 @@ def output_messages(result):
 # --- Temper tool loop: one stateless Responses step (TEMPER_TOOL_LOOP.md sections 2, 5, 6) ---
 
 STEP_FRAME_VERSION = 3
-# The shared decoder also serves Codex. Shoal applies a stricter serial policy
+# The shared decoder also serves Codex. Shoal holds an answer to one call
 # whenever parallel_tool_calls is false, even if the caller offers a larger cap.
 MAX_TOOL_CALLS = LIMITS.step_tool_calls_max
 SERIAL_TOOL_CALLS = LIMITS.shoal_serial_tool_calls_max
 SERIAL_TOOL_INSTRUCTION = (
     "Make at most one tool call per response. Wait for its result before calling another tool."
+)
+TOGETHER_TOOL_INSTRUCTION = (
+    "When you need several reads that do not depend on each other, call them together in one response. "
+    "Make an edit or a command the only call of its response, and wait for its result."
 )
 # One output cap for every role. Function-call arguments may carry up to 24 KiB of file
 # content plus JSON escaping, and Inkling spends reasoning tokens from the same budget, so a
@@ -971,6 +1129,26 @@ class StepRole(StrEnum):
     @property
     def uses_tools(self) -> bool:
         return self is not StepRole.SIDE
+
+
+class ToolCalls(StrEnum):
+    """How many tools one answer may call."""
+
+    SERIAL = "serial"
+    TOGETHER = "together"
+
+    @classmethod
+    def of(cls, role: StepRole, model: object) -> ToolCalls:
+        """Only the model that is proven to call several, and never a side agent."""
+        return cls.TOGETHER if role.uses_tools and model == STEP_MODEL else cls.SERIAL
+
+    @property
+    def most(self) -> int:
+        return MAX_TOOL_CALLS if self is ToolCalls.TOGETHER else SERIAL_TOOL_CALLS
+
+    @property
+    def instruction(self) -> str:
+        return TOGETHER_TOOL_INSTRUCTION if self is ToolCalls.TOGETHER else SERIAL_TOOL_INSTRUCTION
 
 
 class StepInvalidCode(StrEnum):
@@ -1030,8 +1208,8 @@ def budget_resend_key(key: str, resend: object) -> str:
     `shoal_budget_limit_exceeded`) once a sibling call settles, numbering the re-sends from 1
     in the frame's `budget_resend`. Shoal replays a stored funding refusal for a key it has
     seen, so each re-send derives a fresh key: `<key>:budget-resend-<n>`, deterministic from
-    the step key and the count, so a replayed step derives the same keys. Safe only because
-    a funding refusal executed nothing. Absent means the step's own key.
+    the step key and the count, so a replayed step derives the same keys. Safe because a
+    funding refusal executed nothing, and an answer that Shoal lost ran no tool. Absent means the step's own key.
     """
     if resend is None:
         return key
@@ -1106,15 +1284,22 @@ def _tool(index: int, tool: object) -> Mapping[str, object]:
     return tool
 
 
+# `turn_context.rs` QUEUED_LEAD writes it.
+_QUEUED_MANAGER_LEAD = "Role manager. The current request stands last in this message;"
+
+
 def _direct_manager_request(role: StepRole, opening: Mapping[str, object]) -> bool:
-    """Match only the runtime's leading queued-input header, never quoted history."""
+    """Match only the runtime's first line of a queued request, never quoted history.
+
+    A turn that was open during an update keeps the text of the older runtime, which began with the request.
+    """
     content = opening.get("content")
     return (
         role is StepRole.SIDE
         and opening.get("type") == "message"
         and opening.get("role") == "user"
         and isinstance(content, str)
-        and content.startswith("Role manager. Current request:\n")
+        and content.startswith((_QUEUED_MANAGER_LEAD, "Role manager. Current request:\n"))
     )
 
 
@@ -1186,17 +1371,21 @@ def step_body(
     elif (tool_choice == "auto") != bool(tools):
         raise _refuse_request("side steps use tool_choice auto with tools and none without")
     if step.get("parallel_tool_calls", False) is not False:
+        # A field of the journaled frame that never varies: `ToolCalls` decides what is asked of the model.
         raise _refuse_request("parallel_tool_calls must be false")
     limit = step.get("max_output_tokens", role.output_limit)
     if limit != role.output_limit:
         raise _refuse_request(f"max_output_tokens for {role} is {role.output_limit}, not {limit!r}")
+    model = _selected_model(step)
+    offered = offers_tools(role, step)
+    tool_calls = ToolCalls.of(role, model)
     body: dict[str, object] = {
-        "model": _selected_model(step),
+        "model": model,
         "instructions": step["instructions"],
         "input": [dict(_input_item(i, item, pictures)) for i, item in enumerate(items)],
         "tools": [dict(_tool(i, tool)) for i, tool in enumerate(tools)],
         "tool_choice": tool_choice,
-        "parallel_tool_calls": False,
+        "parallel_tool_calls": offered and tool_calls is ToolCalls.TOGETHER,
         "max_output_tokens": role.output_limit,
         "prompt_cache_key": step_conversation_key(step["identity"], role),
         "stream": stream,
@@ -1207,8 +1396,8 @@ def step_body(
         # Preserve exact micros on every retry. Shoal checks the whole envelope.
         dollars, micros = divmod(ceiling, 1_000_000)
         body["shoal"] = {"max_charge_usd": f"{dollars}.{micros:06d}"}
-    if offers_tools(role, step):
-        body["max_tool_calls"] = SERIAL_TOOL_CALLS
+    if offered:
+        body["max_tool_calls"] = tool_calls.most
     if effort is not None:
         body["reasoning"] = {"effort": effort}
     return body
@@ -1349,10 +1538,11 @@ def request_step(
     body = step_body(step, stream=on_event is not None, effort=effort)
     role = StepRole(step["role"])
     enabled = offers_tools(role, step)
+    tool_calls = ToolCalls.of(role, body["model"])
     if enabled:
-        # The supplier sees the serial rule even when it ignores the wire flag.
+        # The supplier sees the rule even when it ignores the wire flag.
         # Leave tool-less checkpoints, Codex and the journaled input untouched.
-        body["instructions"] = f"{body['instructions']}\n\n{SERIAL_TOOL_INSTRUCTION}"
+        body["instructions"] = f"{body['instructions']}\n\n{tool_calls.instruction}"
     key = step_idempotency_key(step["identity"], step["step"])
     raw_fail_fast = step.get("fail_fast_single_flight", False)
     if type(raw_fail_fast) is not bool:
@@ -1383,7 +1573,7 @@ def request_step(
     )
     messages = step_messages(result)
     # A call that was cut is no call: it is never parsed, reported or run.
-    calls = [] if disposition else function_calls(result, tools_enabled=enabled, maximum=SERIAL_TOOL_CALLS)
+    calls = [] if disposition else function_calls(result, tools_enabled=enabled, maximum=tool_calls.most)
     if not disposition and not messages and not calls and not empty_output_allowed(step):
         if role is not StepRole.CORE or body["model"] != STEP_MODEL or not _confirmed_empty_core_output(result):
             raise StepInvalid(StepInvalidCode.EMPTY_STEP_OUTPUT, "response carried no text and no function call")

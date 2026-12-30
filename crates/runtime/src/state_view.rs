@@ -22,6 +22,10 @@ pub(crate) struct StateView<'run, Views, Source, Pin> {
     profile: Option<Profile>,
     model_overrides: BTreeMap<String, ModelOverride>,
     model_targets: Vec<ModelTarget>,
+    /// The one folder outside the project that the run has now.
+    extra_folder: Option<crate::extra_folder::FolderView>,
+    /// The box that the session runs in; null for a session on the Mac.
+    agent_box: Option<crate::agent_box::session::BoxView>,
     nodes: Vec<Node>,
     turns: Vec<Job>,
     paused_providers: Vec<String>,
@@ -499,6 +503,8 @@ pub(crate) fn snapshot<'run>(
         profile,
         model_overrides: model_snapshot.overrides,
         model_targets: model_snapshot.targets,
+        extra_folder: if historical { None } else { crate::extra_folder::view(db, run)? },
+        agent_box: crate::agent_box::session::view(db, run)?,
         nodes,
         turns: jobs,
         paused_providers,

@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use engine_core::EntityId;
 use engine_core::lifecycle::{Input, InputChange, NonDelivery, UpstreamRefusal};
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::turn_actor::Steering as SteeringControl;
@@ -18,10 +18,21 @@ pub(crate) struct Steering<'a> {
     pub(crate) operation: &'a str,
 }
 
-/// Who authored a steering control. Agent-authored mid-turn steering left
-/// with the retired provider; agents re-deliver through `queue` instead.
-pub(crate) enum Author {
+/// Who wrote a steering control or an input. An agent of the run queues its messages instead. An agent outside
+/// it, connected to the session's MCP server, writes for the owner but does not speak as them.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Author {
+    #[default]
     Owner,
+    OutsideAgent,
+}
+
+impl Author {
+    /// What a journaled input names as its `sender`: nothing where the owner wrote it.
+    pub(crate) fn other_than_owner(self) -> Option<Self> {
+        (self != Self::Owner).then_some(self)
+    }
 }
 
 impl Steering<'_> {
@@ -47,14 +58,14 @@ impl Steering<'_> {
         phase: SteeringPhase,
     ) -> Result<i64> {
         let input = self.input_id();
-        let (from, actor) = match author {
-            Author::Owner => ("owner", ActorRef::Owner),
-        };
         let queued = Input::Received.advance(&InputChange::Queue)?;
         let mut payload = json!({
-            "id":input,"from":from,"target":target,"parts":[{"type":"text","text":text}],
+            "id":input,"from":"owner","target":target,"parts":[{"type":"text","text":text}],
             "expected_turn_id":self.turn,"operation":self.operation,"delivery":"turn_only",
         });
+        if let Some(sender) = author.other_than_owner() {
+            payload["sender"] = json!(sender);
+        }
         if phase == SteeringPhase::StepPending {
             payload["owner_steering"] = json!(crate::step_steering::CAPABILITY);
         }
@@ -63,7 +74,7 @@ impl Steering<'_> {
             source,
             &input,
             "input.received",
-            actor,
+            ActorRef::Owner,
             payload,
         )?;
         self.append(tx, received, &input, "input.queued", ActorRef::Engine,
@@ -295,6 +306,9 @@ pub(crate) fn acknowledge_step(
         ],
     )?;
     ensure!(changed == 1, "owner_step_steering_claim_changed_before_ack");
+    if crate::input_queue::acknowledge_steer(tx, run, turn, operation, true)? {
+        return Ok(());
+    }
     Steering { run, turn, operation }.disposition(
         tx, answered_seq, SteeringPhase::Delivered,
         InputChange::Steer { turn: EntityId(turn.into()) }, ActorRef::Provider(&provider),
@@ -345,6 +359,10 @@ pub(crate) fn finish(
             "UPDATE steering SET phase=? WHERE run=? AND id=? AND operation=?",
             params![phase.as_str(), run, turn, operation],
         )?;
+        // `input_queue::turn_finished` says what became of a message of the queue.
+        if operation.starts_with(crate::input_queue::STEER_OPERATION_PREFIX) {
+            continue;
+        }
         Steering {
             run,
             turn,

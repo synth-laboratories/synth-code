@@ -1,6 +1,6 @@
 //! Versioned, paged event and compacted-context projections.
 use crate::domain_refusal::DomainRefusalCode;
-use crate::history_contract::{DurableEvent, HistorySchema, WireValue};
+use crate::history_contract::{DurableEvent, HistoryChange, HistorySchema, WireValue};
 use crate::journal::{append_explicit, identifier};
 use crate::protocol::MAX_PAGE_EVENTS;
 use crate::run_facts::{
@@ -49,9 +49,14 @@ pub fn stamp(
     Ok(())
 }
 
-pub(crate) const EVENT_COLUMNS: &str =
-    "e.seq,e.kind,e.cause,e.payload,t.at,m.actor,m.profile,f.kind_version,f.actor,f.turn,
-     f.subject,f.cause,ch.change";
+/// The columns [`event`] reads, over `events e` and [`EVENT_JOINS`].
+pub(crate) fn event_columns() -> String {
+    format!(
+        "e.seq,e.kind,e.cause,e.payload,t.at,m.actor,m.profile,f.kind_version,f.actor,f.turn,
+         f.subject,f.cause,ch.change,{}",
+        crate::checkpoint_text::STEP_COLUMN
+    )
+}
 pub(crate) const EVENT_JOINS: &str = "JOIN event_time t ON t.run=e.run AND t.seq=e.seq
      JOIN envelopes m ON m.run=e.run AND m.seq=e.seq
      JOIN fact_metadata f ON f.run=e.run AND f.seq=e.seq
@@ -59,10 +64,15 @@ pub(crate) const EVENT_JOINS: &str = "JOIN event_time t ON t.run=e.run AND t.seq
 
 pub(crate) fn event(run: &str, row: &Row<'_>) -> Result<DurableEvent> {
     let seq: u64 = row.get(0)?;
-    let kind: String = row.get(1)?;
+    let mut kind: String = row.get(1)?;
     let at: String = row.get(4)?;
-    let projected_payload: BTreeMap<String, WireValue> =
+    let mut projected_payload: BTreeMap<String, WireValue> =
         serde_json::from_str(&row.get::<_, String>(3)?)?;
+    let mut history_change: Option<HistoryChange> =
+        row.get::<_, Option<String>>(12)?.as_deref().map(serde_json::from_str).transpose()?;
+    if let Some(step) = row.get(13)? {
+        crate::checkpoint_text::project(step, &mut kind, &mut projected_payload, &mut history_change)?;
+    }
     let operation = projected_payload
         .get("operation")
         .or_else(|| projected_payload.get("effect"))
@@ -89,11 +99,7 @@ pub(crate) fn event(run: &str, row: &Row<'_>) -> Result<DurableEvent> {
         cause: row.get(2)?,
         profile: row.get(6)?,
         operation,
-        history_change: row
-            .get::<_, Option<String>>(12)?
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?,
+        history_change,
         source_schema: None,
         links: None,
     })
@@ -221,7 +227,8 @@ fn page_filtered(
         after <= head,
         DomainRefusalCode::CursorAhead.limit(Some(run), "cursor_lte_head", head, after)
     );
-    let select = format!("SELECT {EVENT_COLUMNS} FROM events e {EVENT_JOINS}");
+    let columns = event_columns();
+    let select = format!("SELECT {columns} FROM events e {EVENT_JOINS}");
     let filter = if source.is_some() {
         "e.run=?1 AND e.seq>?2 AND e.seq IN (
             SELECT seq FROM surface_sources WHERE run=?1 AND source=?4 AND seq>?2
@@ -341,6 +348,7 @@ pub fn checkpoint(
     id: &str,
     through: i64,
     summary: &str,
+    apply_effort: Option<&crate::settings_boundary::CompactTarget>,
 ) -> Result<CommandReply> {
     ensure!(
         identifier(id),
@@ -355,7 +363,7 @@ pub fn checkpoint(
             through
         )
     );
-    DomainRefusalCode::InvalidCheckpoint.text(Some(run), "checkpoint_summary", summary, 2048)?;
+    DomainRefusalCode::InvalidCheckpoint.text(Some(run), "checkpoint_summary", summary, 8192)?;
     let tx = db.transaction()?;
     if let Some((n, s, seq)) = tx
         .query_row(
@@ -377,6 +385,10 @@ pub fn checkpoint(
                 .required(Some(run), "checkpoint_matches_previous")
         );
         return Ok(CommandReply::from(CheckpointReceipt { seq, through: n }));
+    }
+    // Validate after any slow recap work and before our own fact changes the context revision.
+    if let Some(target) = apply_effort {
+        target.check(&tx, run, false)?;
     }
     let previous = latest_checkpoint(&tx, run)?.map_or(0, |checkpoint| checkpoint.through);
     ensure!(
@@ -422,6 +434,9 @@ pub fn checkpoint(
         "INSERT INTO checkpoints VALUES(?,?,?,NULL,?)",
         params![run, id, through, seq],
     )?;
+    if let Some(target) = apply_effort {
+        target.apply_idle(&tx, run)?;
+    }
     tx.commit()?;
     Ok(CommandReply::from(CheckpointReceipt { seq, through }))
 }
@@ -604,6 +619,7 @@ pub fn scoped(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -678,8 +694,10 @@ mod tests {
              CREATE TABLE history_events(run TEXT,seq INTEGER,change TEXT,PRIMARY KEY(run,seq));
              CREATE TABLE endings(run TEXT PRIMARY KEY);
              CREATE TABLE jobs(run TEXT,id TEXT,phase TEXT);
+             CREATE TABLE turn_steps(run TEXT,turn TEXT,step INTEGER,receipt TEXT);
              INSERT INTO runs VALUES('roles');",
         )?;
+        db.execute_batch(crate::step_context::SCHEMA)?;
         crate::surface::initialize(&db)?;
         let actor = serde_json::to_string(&ActorRef::Plugin("glyph"))?;
         let cause = serde_json::to_string(&CauseRef::System("plugin_source_command"))?;
@@ -754,5 +772,50 @@ mod tests {
         let resumed = page_filtered(&db, "roles", 22, 16, Some("reg-hist"))?;
         assert_eq!(resumed.events.iter().map(|ev| ev.seq).collect::<Vec<_>>(), vec![30]);
         Ok(())
+    }
+
+    #[test]
+    fn checkpoint_accepts_up_to_8192_bytes_and_refuses_larger() -> Result<()> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sc-checkpoint-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<()> {
+            let mut db = crate::journal::open(&dir)?;
+            let request = serde_json::from_value(serde_json::json!({
+                "version": crate::protocol::WIRE_VERSION,
+                "run": "cp-run",
+                "command": {"op": "start"}
+            }))?;
+            let tx = db.transaction()?;
+            crate::journal::append_request(&tx, request)?;
+            tx.commit()?;
+            let through: i64 = db.query_row(
+                "SELECT max(seq) FROM events WHERE run='cp-run'",
+                [],
+                |row| row.get(0),
+            )?;
+            let exact = "s".repeat(8192);
+            checkpoint(&mut db, "cp-run", "cp-exact", through, &exact, None)?;
+            let stored = latest_checkpoint(&db, "cp-run")?.expect("checkpoint stored");
+            assert_eq!(stored.summary.len(), 8192);
+
+            let too_big = "s".repeat(8193);
+            let error = checkpoint(&mut db, "cp-run", "cp-too-big", through, &too_big, None)
+                .err()
+                .expect("8193-byte checkpoint must be refused");
+            let refusal = error
+                .downcast_ref::<crate::fault::Refusal>()
+                .expect("typed refusal");
+            assert_eq!(
+                refusal.code,
+                crate::fault::RefusalCode::Domain(DomainRefusalCode::InvalidCheckpoint)
+            );
+            assert_eq!(refusal.failed_check, "checkpoint_summary");
+            Ok(())
+        })();
+        drop(std::fs::remove_dir_all(&dir));
+        result
     }
 }

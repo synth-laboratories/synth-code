@@ -1,0 +1,45 @@
+{
+  "strategy": "panel.stack_v1",
+  "inputs": {},
+  "outputs": {},
+  "config": {
+    "surfaces": [
+      "desktop",
+      "tui",
+      "rex"
+    ],
+    "mounts": [
+      {
+        "use": "source.runs",
+        "bind": {}
+      },
+      {
+        "use": "source.metrics",
+        "bind": {
+          "rows": "source.runs/rows",
+          "selected_runs": "source.runs/selected_runs"
+        }
+      },
+      {
+        "use": "component.reward_chart",
+        "bind": {
+          "metrics": "source.metrics/metrics"
+        }
+      },
+      {
+        "use": "component.run_inspector",
+        "bind": {
+          "rows": "source.runs/rows",
+          "selected_runs": "source.runs/selected_runs"
+        }
+      },
+      {
+        "use": "action.compare",
+        "bind": {
+          "rows": "source.runs/rows",
+          "selected_runs": "source.runs/selected_runs"
+        }
+      }
+    ]
+  }
+}

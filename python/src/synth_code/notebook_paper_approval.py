@@ -38,10 +38,11 @@ def _saves(state: Path, since_ns: int) -> dict[str, dict[str, set[str]]]:
     """For each path, the texts that the person's own saves and undos have joined since then."""
     joined: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     for record_path in state.glob("edit-*.json"):
-        if record_path.stat().st_mtime_ns < since_ns:
-            continue
         record = _read_json(record_path)
-        if record["state"] == "pending":
+        # Use the build clock. Filesystem timestamps may lag it or change on a copy.
+        # Older receipts have no reliable way to prove the save followed this build.
+        completed = record.get("completed_at_ns")
+        if record["state"] not in ("applied", "undone") or type(completed) is not int or completed < since_ns:
             continue
         texts = joined[record["path"]]
         texts[record["before"]].add(record["after"])

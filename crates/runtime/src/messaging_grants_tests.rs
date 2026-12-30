@@ -90,3 +90,29 @@ fn a_class_named_nowhere_has_no_tool() -> Result<()> {
     }
     Ok(())
 }
+
+/// Through the real files, with the switch on and off: no file gives a swarm to anyone but Core.
+#[test]
+fn only_core_is_given_swarms_and_only_while_they_are_offered() -> Result<()> {
+    const SWARM: [&str; 3] = ["swarm_launch", "swarm_status", "swarm_cancel"];
+    let given = |runtime: &mut Runtime, class: &str, offered: bool| -> Result<Vec<String>> {
+        let mut tools = tool_grants_while(&runtime.db.transaction()?, class, offered)?;
+        tools.retain(|name| SWARM.contains(&name.as_str()));
+        Ok(tools)
+    };
+    // No file of the person, and one that names another class: the shipped grant is Core's either way.
+    for own in [None, Some(granting("reviewer", &["read_journal"]))] {
+        let mut shipped = runtime("swarms", own.as_deref(), None)?;
+        assert_eq!(given(&mut shipped, "core", true)?, SWARM, "own file: {own:?}");
+        for (class, offered) in [("core", false), ("subagent", true), ("sideagent", true), ("advisor", true)] {
+            assert!(given(&mut shipped, class, offered)?.is_empty(), "{class}, offered {offered}");
+        }
+    }
+    let mut narrowed = runtime("swarms-core", Some(&granting("core", &["read_journal"])), None)?;
+    assert!(given(&mut narrowed, "core", true)?.is_empty(), "the person's own grant is the whole grant");
+    for class in ["subagent", "sideagent", "advisor"] {
+        let mut own = runtime("swarms-own", Some(&granting(class, &SWARM)), None)?;
+        assert!(given(&mut own, class, true)?.is_empty(), "{class} by the person's file");
+    }
+    Ok(())
+}

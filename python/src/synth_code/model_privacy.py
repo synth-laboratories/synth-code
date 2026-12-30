@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 
-from .account_http import INKLING
+from .agent_accounts import SYNTH
+
+INKLING = SYNTH.provider
 
 SYNTH_RETENTION = "Shoal keeps Free-plan prompts and outputs temporarily in memory."
 SOURCES_READ = "2026-12-11"
@@ -54,9 +56,11 @@ def docs_block() -> str:
     return "\n".join((
         DOCS_BEGIN,
         "",
-        f"**{INKLING_RETENTION.label}**. {INKLING_RETENTION.summary} OpenRouter's policy and "
-        f"exceptions apply. [OpenRouter retention policy]({OPENROUTER_RETENTION_POLICY}) "
-        f"(read {SOURCES_READ}).",
+        (
+            f"**{INKLING_RETENTION.label}**. {INKLING_RETENTION.summary} OpenRouter's policy and "
+            f"exceptions apply. [OpenRouter retention policy]({OPENROUTER_RETENTION_POLICY}) "
+            f"(read {SOURCES_READ})."
+        ),
         "",
         "Shoal may retain usage metadata. Synth Code saves run history locally.",
         "",

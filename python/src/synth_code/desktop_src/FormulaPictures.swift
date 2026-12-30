@@ -217,10 +217,12 @@ final class FormulaPictures: NSObject, WKNavigationDelegate {
 final class FormulaAttachment: NSTextAttachment {
   static let smallest: CGFloat = 0.8
   let tex: String
+  let spoken: String
 
   @MainActor
   init(_ formula: Formula, picture: FormulaPicture, ink: NSColor, scale: CGFloat) {
     tex = formula.tex
+    spoken = formula.spoken
     super.init(data: nil, ofType: nil)
     image = picture.image(ink: ink, scale: scale)
     bounds = CGRect(x: 0, y: -picture.descent * scale, width: picture.size.width * scale, height: picture.size.height * scale)
@@ -238,13 +240,8 @@ final class FormulaAttachment: NSTextAttachment {
 }
 
 extension FormulaText {
-  /// TEXT with each mark as its source again.
-  func written(_ text: String) -> String {
-    guard !formulas.isEmpty else { return text }
-    return text.unicodeScalars.reduce(into: "") { $0 += formula($1)?.tex ?? String(Character($1)) }
-  }
-
-  /// STYLED with a picture for each mark. A formula without one is shown as its source.
+  /// STYLED with a picture for each mark, as large as the text it stands in when that is a heading. A
+  /// formula without one is shown as its source, and says why on hover.
   @MainActor
   func drawn(_ styled: NSMutableAttributedString, size: CGFloat, ink: NSColor) {
     guard !formulas.isEmpty else { return }
@@ -255,8 +252,15 @@ extension FormulaText {
       marks.append((NSRange(index..<source.unicodeScalars.index(after: index), in: source), formula))
     }
     for (range, formula) in marks.reversed() {
-      let attributes = styled.attributes(at: range.location, effectiveRange: nil)
+      var attributes = styled.attributes(at: range.location, effectiveRange: nil)
+      let own = (attributes[.font] as? NSFont)?.pointSize ?? size
+      let size = own > FormulaPictures.typeSize ? own : size
       guard let picture = FormulaPictures.shared.picture(formula) else {
+        attributes[.toolTip] = formula.refusal
+        if formula.defines {
+          attributes[.font] = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+          attributes[.foregroundColor] = WorkspaceType.muted
+        }
         styled.replaceCharacters(in: range, with: NSAttributedString(string: formula.tex, attributes: attributes))
         continue
       }
@@ -290,12 +294,23 @@ extension FormulaText {
     }
   }
 
-  /// STYLED as text with each formula in its source.
-  static func source(of styled: NSAttributedString) -> String {
+  /// STYLED as text with each formula in its source, or in the words that WORDS names.
+  static func source(of styled: NSAttributedString, _ words: KeyPath<FormulaAttachment, String> = \.tex) -> String {
     var text = ""
     styled.enumerateAttribute(.attachment, in: NSRange(location: 0, length: styled.length)) { value, range, _ in
-      text += (value as? FormulaAttachment)?.tex ?? (styled.string as NSString).substring(with: range)
+      text += (value as? FormulaAttachment)?[keyPath: words] ?? (styled.string as NSString).substring(with: range)
     }
     return text
+  }
+}
+
+extension NSAttributedString {
+  /// Why the formulas that are shown as source here have no picture. A label shows no tooltip of a part of it.
+  var refusals: String? {
+    var found = [String]()
+    enumerateAttribute(.toolTip, in: NSRange(location: 0, length: length)) { value, _, _ in
+      if let reason = value as? String, !found.contains(reason) { found.append(reason) }
+    }
+    return found.isEmpty ? nil : found.joined(separator: "\n")
   }
 }

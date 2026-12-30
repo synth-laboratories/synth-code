@@ -14,6 +14,8 @@ struct NotebookSavePace {
   var longest: TimeInterval = 120
   /// How long quitting waits for the last save. The draft is on this Mac either way.
   var quitting: TimeInterval = 2
+  /// How long a change is sent again while other programs write between.
+  var again: TimeInterval = 10
 
   /// How long after a key at NOW the text is saved, when no other key follows. SAVES counts those of this stretch.
   func wait(saves: Int, last: TimeInterval, now: TimeInterval) -> TimeInterval {

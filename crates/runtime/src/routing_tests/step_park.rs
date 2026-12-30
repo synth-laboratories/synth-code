@@ -283,6 +283,74 @@ async fn step_park_approve_resume_writes_once_and_settles() -> Result<()> {
 }
 
 #[tokio::test]
+async fn superseded_edit_cannot_repropose_until_a_new_turn() -> Result<()> {
+    const RETRY: &str = r#"{"call_id":"retry","name":"create_file","arguments":"{\"path\":\"notes/new.txt\",\"content\":\"retry content\"}"}"#;
+    const REPLACEMENT: &str = "owner-replacement";
+    let fixture = fixture("superseded-reproposal")?;
+    let sent: Sent = Arc::default();
+    let original = park(&fixture, &sent).await?;
+    locked(&fixture.db, |db| {
+        request(db, json!({
+            "op": "propose", "cause": 1, "action": "create", "before": null,
+            "effect": REPLACEMENT, "name": "notes/new.txt", "content": "replacement",
+        }))?;
+        let digest: String = db.query_row(
+            "SELECT digest FROM effects WHERE run=?1 AND id=?2", [RUN, REPLACEMENT],
+            |row| row.get(0),
+        )?;
+        let tx = db.transaction()?;
+        crate::effect_delivery::deny(&tx, RUN, REPLACEMENT, &digest)?;
+        tx.commit()?;
+        Ok(())
+    })?;
+
+    let (mut resume, _) = resume_with(&sent);
+    let shared = Arc::clone(&sent);
+    resume.transport = Box::new(move |_, sink| {
+        Ok(Fake { script: vec![CREATE, RETRY], sent: Arc::clone(&shared), sink: Some(sink) })
+    });
+    assert!(matches!(
+        resume_step_turn(&fixture.db, &resume, RUN, TURN, &|| false).await?,
+        StepResumed::Settled(_)
+    ));
+
+    locked(&fixture.db, |db| {
+        let first: String = db.query_row(
+            "SELECT output FROM turn_step_calls WHERE run=?1 AND turn=?2 AND effect_id=?3",
+            [RUN, TURN, original.as_str()], |row| row.get(0),
+        )?;
+        let first: serde_json::Value = serde_json::from_str(&first)?;
+        assert_eq!(first["status"], "superseded");
+        assert_eq!(first["replaced_by"], REPLACEMENT);
+        let retry: (Option<String>, String) = db.query_row(
+            "SELECT effect_id,output FROM turn_step_calls WHERE run=?1 AND turn=?2 AND call_id='retry'",
+            [RUN, TURN], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert!(retry.0.is_none(), "retry must not create an effect");
+        let output: serde_json::Value = serde_json::from_str(&retry.1)?;
+        assert_eq!(output["status"], "refused");
+        assert_eq!(output["refusal"]["code"], "superseded_edit_reproposal");
+        let replacement_phase: String = db.query_row(
+            "SELECT phase FROM effects WHERE run=?1 AND id=?2", [RUN, REPLACEMENT],
+            |row| row.get(0),
+        )?;
+        assert_eq!(replacement_phase, "denied");
+        assert!(!std::path::Path::new("notes/new.txt").exists());
+        reserve_provider_turn(db, "fresh-edit", "core", "inkling-2-mini")
+    })?;
+
+    let fresh = locked(&fixture.db, |db| crate::step_surface::rebuild_step_turn(db, RUN, "fresh-edit"))?;
+    let registry = ToolRegistry::new(ToolSurface::Workspace);
+    let mut transport = Fake { script: vec![CREATE], sent: Arc::default(), sink: None };
+    assert!(matches!(
+        drive_cancellable(&fixture.db, &registry, &fresh.view(), &mut transport, &|| false).await?,
+        StepLoopOutcome::AwaitingApproval { effect_ids } if effect_ids.len() == 1
+    ));
+    assert!(!std::path::Path::new("notes/new.txt").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn step_park_deny_resume_leaves_file_and_answers_denied() -> Result<()> {
     let fixture = fixture("deny")?;
     let sent: Sent = Arc::default();
@@ -539,5 +607,95 @@ async fn step_park_sweep_wakes_only_once_approvals_settle() -> Result<()> {
         sweep()?,
         vec![crate::step_wake::WakeTurn { run: RUN.to_owned(), turn: TURN.to_owned() }]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn step_park_resumed_turn_cancels_in_flight_step_on_control_wake() -> Result<()> {
+    struct BlockingCancelTransport {
+        cancel: crate::step_transport::StepCancel,
+        started: Arc<tokio::sync::Notify>,
+        sent_count: Arc<std::sync::atomic::AtomicUsize>,
+        _sink: crate::step_surface::ChannelSink,
+    }
+
+    impl StepTransport for BlockingCancelTransport {
+        fn step_cancel(&self) -> Option<crate::step_transport::StepCancel> {
+            Some(self.cancel.clone())
+        }
+
+        async fn send(&mut self, _request: &RawValue, _idempotency_key: &str) -> Result<StepReceipt> {
+            self.sent_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.started.notify_one();
+            let mut rx = self.cancel.subscribe();
+            while !*rx.borrow() {
+                rx.changed().await?;
+            }
+            Err(crate::step_transport::StepTransportError::Cancelled { partial: None }.into())
+        }
+    }
+
+    let fixture = fixture("cancel-resumed")?;
+    let sent: Sent = Arc::default();
+    let effect_id = park(&fixture, &sent).await?;
+    let digest = effect_digest(&fixture.db, &effect_id)?;
+    locked(&fixture.db, |db| {
+        let tx = db.transaction()?;
+        crate::effect_delivery::deny(&tx, RUN, &effect_id, &digest)?;
+        tx.commit()?;
+        Ok(())
+    })?;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_tx = Arc::clone(&started);
+    let sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sent_count_tx = Arc::clone(&sent_count);
+    let resume = StepResume {
+        rebuild: crate::step_surface::rebuild_step_turn as RebuildStepTurn,
+        registry: ToolRegistry::new(ToolSurface::Workspace),
+        transport: Box::new(move |_: &crate::step_loop::OwnedStepTurn, sink| {
+            Ok(BlockingCancelTransport {
+                cancel: crate::step_transport::StepCancel::new(),
+                started: Arc::clone(&started_tx),
+                sent_count: Arc::clone(&sent_count_tx),
+                _sink: sink,
+            })
+        }),
+        surface: Box::new(DrainSurface::default()),
+    };
+
+    let (control_tx, control_rx) = tokio::sync::watch::channel(crate::turn_actor::TurnMsg::ControlsCommitted);
+    let cancel_task = async {
+        started.notified().await;
+        locked(&fixture.db, |db| {
+            crate::turn_settlement::cancel(db, RUN, TURN)?;
+            Ok(())
+        })?;
+        control_tx.send_replace(crate::turn_actor::TurnMsg::ControlsCommitted);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (resumed, cancelled) = tokio::join!(
+        crate::step_settle::resume_step_turn_with_controls(
+            &fixture.db,
+            &resume,
+            RUN,
+            TURN,
+            &|| false,
+            Some(control_rx),
+        ),
+        cancel_task
+    );
+    cancelled?;
+    assert!(matches!(resumed?, StepResumed::Failed));
+    assert_eq!(phase(&fixture.db)?, "cancelled");
+    assert_eq!(sent_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let result_json: String = locked(&fixture.db, |db| {
+        Ok(db.query_row(
+            "SELECT result FROM turns WHERE run=?1 AND id=?2",
+            rusqlite::params![RUN, TURN],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert!(result_json.contains("cancel_requested"), "{result_json}");
     Ok(())
 }

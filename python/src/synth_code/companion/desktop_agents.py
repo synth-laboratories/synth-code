@@ -6,7 +6,11 @@ terminal panels use, so the Mac app shows what F2 and F3 show.
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from collections.abc import Iterable, Mapping
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 from ..agent_labels import INCIDENT_LABELS, Cause, Recovery, agent_name, elapsed_label
@@ -18,6 +22,7 @@ from ..history_wire import OwnerSteerStatus, owner_steer_rpc_status
 from ..review_figures import figures_row
 from ..set_aside import SET_ASIDE, SetAside
 from ..side_panel import profile_side_agents
+from ..turn_failure import turn_failure_detail, turn_failure_label, turn_failure_meta
 from ..wire import SideTurnPhase
 
 __all__ = [
@@ -31,9 +36,13 @@ __all__ = [
     "progress_fields",
     "running_facts",
     "send_steer",
+    "side_turn_faults",
     "thread_recipients",
     "totals_partial",
 ]
+
+_FAILED_PHASES = frozenset({"failed", "errored", "timed_out", "budget_exceeded"})
+_FAULT_LOOKUP_MAX = 16
 
 _NOTICE, _REVIEW = "agent.notice", "advisor.review.finished"
 NOTICE_KINDS = frozenset({_NOTICE, _REVIEW, STALLED, SET_ASIDE})
@@ -100,14 +109,8 @@ def progress_fields(agent, key: str, progress: AgentProgress) -> dict[str, Any]:
         "stopped_by": agent.stopped_by if agent.standing == _STOPPED else "",
     }
     if incident is not None:
-        fields |= {
-            # The app shows the kind as a word of its own, so what was measured says more than the cause's name.
-            "incident": incident.detail or incident.cause_label, "incident_kind": incident.kind.value,
-            "recovery": incident.recovery.value if incident.recovery is not None else "",
-            # The input to send again, or the provider to resume or sign in to.
-            "incident_subject": incident.subject if incident.recovery is Recovery.SEND_AGAIN
-            else progress.incidents.provider(key),
-        }
+        fields |= incident.wire(incident.subject if incident.recovery is Recovery.SEND_AGAIN
+                                else progress.incidents.provider(key))
     return {name: value for name, value in fields.items() if value}
 
 
@@ -117,7 +120,7 @@ def message_fields(progress: AgentProgress, key: str, turn: str | None, *, ended
     Beside it, what became of the messages already sent to it.
     """
     sent = [{"text": row.text[:_MESSAGE_MAX] + ("…" if len(row.text) > _MESSAGE_MAX else ""),
-             "operation": row.operation, "status": row.status.value, "label": row.label}
+             "operation": row.operation, "status": row.status.desktop_value, "label": row.label}
             for row in progress.messages.of(key)]
     target = ({"message_turn": turn} if progress.messages.reads(turn) and not ended
               else {"message_refusal": "subagent_finished" if ended else "subagent_input_unsupported"})
@@ -131,6 +134,8 @@ def send_steer(client, turn: str, text: str, operation: str) -> dict[str, str]:
     if paste_tokens(text):
         raise ValueError("steering_requires_plain_text")
     outcome = client.send("steer", id=turn, operation=operation, message=text).get("outcome")
+    if outcome == "rejected":
+        raise ValueError("steering_refused")
     status = owner_steer_rpc_status(outcome)
     if status is None:
         try:  # a message sent again reads back as what became of it
@@ -177,6 +182,113 @@ def agent_progress(local, epoch: str, owner: Mapping[str, Any], events: Iterable
     progress.totals.read(local.client)
     local.desktop_progress = (key, cursor, progress)
     return progress
+
+
+def side_turn_faults(
+    client: Any,
+    events: Iterable[Mapping[str, Any]],
+    activity_by_role: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, str]]:
+    """Fault diagnostics keyed by turn id for failed side-agent turns.
+
+    Reads `events` first and falls back to read-only SQLite lookup when a failed
+    side turn's `turn.finished` event aged out of the recent history window.
+    """
+    turn_models: dict[str, str] = {}
+    raw_faults: dict[str, Mapping[str, Any]] = {}
+    for event in events:
+        kind = event.get("kind")
+        data = event.get("payload")
+        if not isinstance(data, Mapping):
+            continue
+        turn_id = event.get("turn") or data.get("id")
+        if not isinstance(turn_id, str) or not turn_id:
+            continue
+        if kind == "turn.reserved":
+            model = data.get("model")
+            if isinstance(model, str) and model.strip():
+                turn_models[turn_id] = model.strip()
+        elif kind == "turn.finished":
+            outcome = data.get("outcome")
+            outcome_kind = outcome.get("kind") if isinstance(outcome, Mapping) else outcome
+            fault = data.get("fault")
+            if outcome_kind == "failed" and isinstance(fault, Mapping):
+                raw_faults[turn_id] = fault
+
+    missing: list[str] = []
+    seen_missing: set[str] = set()
+    for fact in activity_by_role.values():
+        phase = fact.get("phase")
+        turn_id = fact.get("turn")
+        if (
+            phase in _FAILED_PHASES
+            and isinstance(turn_id, str)
+            and turn_id
+            and turn_id not in raw_faults
+            and turn_id not in seen_missing
+        ):
+            seen_missing.add(turn_id)
+            missing.append(turn_id)
+    if missing:
+        state = getattr(client, "state", None)
+        run = getattr(client, "run", None)
+        db_path = Path(state) / "journal.sqlite" if state is not None else None
+        if db_path is not None and isinstance(run, str) and run and db_path.is_file():
+            try:
+                with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.3)) as db:
+                    for turn_id in missing[:_FAULT_LOOKUP_MAX]:
+                        # A wake causes the reservation. The reservation in turn causes
+                        # completion. Only the recorded turn identifies both events.
+                        rows = db.execute(
+                            "SELECT e.kind, e.payload FROM fact_metadata m JOIN events e USING(run,seq) "
+                            "WHERE m.run = ? AND m.turn = ? AND e.kind IN ('turn.reserved', 'turn.finished') "
+                            "ORDER BY m.seq DESC LIMIT 2",
+                            (run, turn_id),
+                        ).fetchall()
+                        for kind, raw_payload in rows:
+                            try:
+                                payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+                            except ValueError:
+                                continue
+                            if not isinstance(payload, Mapping):
+                                continue
+                            if kind == "turn.reserved" and turn_id not in turn_models:
+                                model = payload.get("model")
+                                if isinstance(model, str) and model.strip():
+                                    turn_models[turn_id] = model.strip()
+                            elif kind == "turn.finished" and turn_id not in raw_faults:
+                                outcome = payload.get("outcome")
+                                outcome_kind = outcome.get("kind") if isinstance(outcome, Mapping) else outcome
+                                fault = payload.get("fault")
+                                if outcome_kind == "failed" and isinstance(fault, Mapping):
+                                    raw_faults[turn_id] = fault
+            except (sqlite3.Error, OSError):
+                pass
+
+    resolved: dict[str, dict[str, str]] = {}
+    for turn_id, fault in raw_faults.items():
+        model = turn_models.get(turn_id)
+        service = fault.get("service")
+        provider = service.strip() if isinstance(service, str) and service.strip() else None
+        info: dict[str, str] = {}
+        try:
+            label = turn_failure_label({"fault": fault})
+        except (KeyError, TypeError, ValueError):
+            label = ""
+        if isinstance(label, str) and label.strip() and label.strip() != fault.get("code"):
+            info["fault_label"] = label.strip()
+        code = fault.get("code")
+        if isinstance(code, str) and code.strip():
+            info["fault_code"] = code.strip()
+        meta = turn_failure_meta(fault, model=model, provider=provider)
+        if meta:
+            info["fault_meta"] = meta
+        detail = turn_failure_detail(fault, model=model, provider=provider)
+        if detail:
+            info["fault_detail"] = detail
+        if info:
+            resolved[turn_id] = info
+    return resolved
 
 
 def totals_partial(local) -> bool:

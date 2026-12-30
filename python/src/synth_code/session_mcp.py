@@ -1,11 +1,14 @@
 """MCP client of one workspace daemon, bound to one run for its entire lifetime."""
 
 import asyncio
+import difflib
 import json
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from threading import Event, Lock
 from typing import Annotated, Any, Literal, Protocol
 
@@ -28,6 +31,7 @@ SkillLister = Callable[[], Sequence[str]]
 SkillReader = Callable[[str], str]
 
 _SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_BOX_PATH_BYTES_MAX = 4096
 _GLYPH_STEP_MODE = Literal[
     "delta",
     "absolute",
@@ -78,6 +82,25 @@ class GlyphHostBinding:
 CLIENT_PROPOSED_TOOLS = frozenset({"owner_edit", "turn_edit"})
 # The wire operations that say yes in a person's place. `deny` and `clear_grants` only take away.
 ANSWERING_OPERATIONS = frozenset({"approve", "resolve_provider_approval"})
+# What `session_command` may send. Everything else is the person's: their settings, models, folders
+# and viewers, an automation's switch, and the inputs that the journal takes for their own words
+# (`turn`, `give_input`). A command added to the runtime is refused until it is named here.
+CLIENT_OPERATIONS = frozenset({
+    # Read.
+    "describe", "trace", "read", "read_blob", "get_input", "get_input_result", "events", "snapshot", "composition",
+    "owner_view", "approvals.list", "panels.standing", "inline.views", "mcp.results", "documents", "playbook",
+    "command_log", "preview", "turn_live", "nodes.active", "extra_folder", "hillclimb.results", "automation.list",
+    "monitor.control_status", "monitor.control_identity", "workflow.replay", "workflow.preview_trigger",
+    "model/list", "model/inspect", "source.health", "source.events", "source.snapshot",
+    "box_changes", "box_change",
+    # Speak as an outside agent, or stop what runs.
+    "put_input_blob", "submit_input", "steer", "withdraw_input", "cancel", "checkpoint", "acknowledge",
+    # Ask for a change that waits on a card, apply an approved one, or take an approval away.
+    "propose", "edit_request", "execute", "deny", "defer", "clear_grants", *ANSWERING_OPERATIONS,
+    # Evidence, and what a view shows. `source.viewer` lets a key read one view of one source.
+    "record", "source.register", "source.fact", "source.frame", "source.viewer", "glyph.register",
+    "glyph.view_intent.record", "glyph.view_intent.resolve", "ui_manage",
+})
 
 
 def _scrub_secret(value: Any, secret: str) -> Any:
@@ -102,6 +125,117 @@ def _clip_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
     if len(encoded) <= max_bytes:
         return text, False
     return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+
+
+def _validate_box_path(path: str) -> str:
+    if (
+        not path
+        or len(path.encode("utf-8")) > _BOX_PATH_BYTES_MAX
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+        or any(part in ("", ".", "..") for part in path.split("/"))
+    ):
+        raise _refusal_error(
+            "box_path_invalid",
+            "mcp",
+            "path must be a relative path inside the box without empty, '.', or '..' segments",
+        )
+    return path
+
+
+def _box_side_lines(side: Mapping[str, Any]) -> list[str] | None:
+    content = side.get("content")
+    if content == "none":
+        return []
+    if content == "text" and isinstance(side.get("text"), str):
+        return side["text"].split("\n")
+    return None
+
+
+def _format_box_diff(path: str, before: Mapping[str, Any], after: Mapping[str, Any]) -> tuple[str | None, bool]:
+    before_lines = _box_side_lines(before)
+    after_lines = _box_side_lines(after)
+    if before_lines is None or after_lines is None:
+        return None, False
+    diff_text = "\n".join(
+        difflib.unified_diff(before_lines, after_lines, f"host/{path}", f"box/{path}", lineterm="")
+    )
+    return _clip_utf8(diff_text, LIMITS.mcp_result_bytes_max)
+
+
+def _raise_if_box_refused(reply: Mapping[str, Any], *, default_code: str) -> None:
+    if reply.get("result") != "refused":
+        return
+    raise _refusal_error(
+        str(reply.get("code") or default_code),
+        str(reply.get("stage") or "box"),
+        str(reply.get("cause") or default_code),
+    )
+
+
+def _merge_box_workflow_run(existing: Any, incoming: Any, bw: Any) -> Any:
+    """Combine live runtime fields into a stored workflow run purely in memory."""
+    files = incoming.files or existing.files
+    changed_paths = incoming.changed_paths or existing.changed_paths
+    files_changed = max(existing.files_changed, incoming.files_changed, len(files), len(changed_paths))
+    image = incoming.image or existing.image
+    started_at = existing.started_at or incoming.started_at
+    updated_at = incoming.updated_at or existing.updated_at
+    state = incoming.state
+    if (
+        existing.state == bw.BoxWorkflowState.COPIED.value
+        and incoming.state == bw.BoxWorkflowState.FINISHED.value
+        and incoming.files_changed == 0
+    ):
+        state = bw.BoxWorkflowState.COPIED.value
+    elapsed_s = incoming.elapsed_s if incoming.elapsed_s is not None else existing.elapsed_s
+    return bw.BoxWorkflowRun(
+        id=existing.id,
+        kind=incoming.kind or existing.kind,
+        agent=incoming.agent,
+        model=incoming.model or existing.model,
+        image=image,
+        image_short=bw.short_image_digest(image),
+        state=state,
+        stages=bw.build_stages(state, files_changed),
+        files_changed=files_changed,
+        changed_paths=changed_paths,
+        said=incoming.said or existing.said,
+        fault=incoming.fault if incoming.fault is not None else existing.fault,
+        security=incoming.security or existing.security,
+        workspace=incoming.workspace or existing.workspace,
+        started_at=started_at,
+        updated_at=updated_at,
+        elapsed_s=elapsed_s,
+        files=files,
+    )
+
+
+def _load_box_workflow_ledger_readonly(state_dir: Any, bw: Any) -> list[Any]:
+    """Read persisted workflow runs without ever creating or modifying the ledger."""
+    if state_dir is None:
+        return []
+    ledger = bw.BoxWorkflowLedger(Path(state_dir).expanduser())
+    if not ledger.path.is_file():
+        return []
+    try:
+        return ledger.load()
+    except (bw.BoxWorkflowError, OSError, ValueError):
+        return []
+
+
+def _combine_box_workflows_readonly(stored: Sequence[Any], live: Sequence[Any], bw: Any) -> list[Any]:
+    """Deduplicate and merge live + persisted workflow runs newest-first without disk writes."""
+    by_id = {run.id: run for run in stored}
+    merged_live: list[Any] = []
+    seen: set[str] = set()
+    for incoming in live:
+        if incoming.id in seen:
+            continue
+        seen.add(incoming.id)
+        existing = by_id.get(incoming.id)
+        merged_live.append(_merge_box_workflow_run(existing, incoming, bw) if existing is not None else incoming)
+    combined = [*merged_live, *(run for run in stored if run.id not in seen)]
+    return combined[: bw.MAX_LEDGER_RUNS]
 
 
 def _skill_summary(name: str, reader: SkillReader) -> tuple[str, str | None]:
@@ -304,11 +438,14 @@ def server(
         card = next((card for card in pending if card.effect == effect), None)
         if card is None:
             raise _refusal_error("approval_not_pending", "mcp", "this request is not among the pending ones")
-        if card.tool is None or card.tool in CLIENT_PROPOSED_TOOLS:
+        if card.persons_alone or card.tool is None or card.tool in CLIENT_PROPOSED_TOOLS or card.action in approvals.PERSONS_ACTIONS:
             raise _refusal_error("approval_person_required", "mcp", "a person answers this request in Synth Code")
         preview = await run_checked(client.send, "preview", effect=card.effect)
-        fault = approvals.ApprovalCard.from_preview(
-            card.effect, preview, card.tool, card.action, card.turn, card.fault, card.operation).fault
+        request = approvals.ApprovalCard.from_preview(
+            card.effect, preview, card.tool, card.action, card.turn, card.fault, card.operation)
+        if approvals.index_charge(request) is not None:
+            raise _refusal_error("approval_person_required", "mcp", "a person answers this request in Synth Code")
+        fault = request.fault
         if fault is not None:
             raise _refusal_error(fault.value, "mcp", "this request cannot be read here; it can only be denied")
 
@@ -329,6 +466,8 @@ def server(
 
     async def request(operation: str, /, **fields: Any) -> Any:
         await require_may_answer(operation, fields)
+        if operation in {"steer", "submit_input"}:
+            return await run_checked(client.send_for_agent, operation, **fields)
         return await run_checked(client.send, operation, **fields)
 
     @api.tool(annotations=read)
@@ -394,6 +533,187 @@ def server(
     async def session_state() -> dict[str, Any]:
         """Read the server's durable owner view including session and agent profile state."""
         return await request("owner_view")
+
+    @api.tool(annotations=read)
+    async def box_status() -> dict[str, Any]:
+        """Report whether the bound run is inside a Docker proof sandbox and outside-agent state."""
+        owner = await request("owner_view")
+        raw_box = owner.get("agent_box")
+        box = raw_box if isinstance(raw_box, Mapping) else None
+        outside_agent: dict[str, Any] | None = None
+        try:
+            agent_reply = await request("box_agent", step="state")
+        except ValueError:
+            agent_reply = None
+        if isinstance(agent_reply, Mapping) and agent_reply.get("result") == "done":
+            raw_agent = agent_reply.get("agent")
+            if isinstance(raw_agent, Mapping):
+                outside_agent = dict(raw_agent)
+        return {
+            "in_box": box is not None,
+            "state": box.get("state") if box is not None else None,
+            "image": box.get("image") if box is not None else None,
+            "folder": box.get("package") if box is not None else None,
+            "approved": box.get("approved") if box is not None else None,
+            "fault": box.get("fault") if box is not None else None,
+            "changes": box.get("changes") if box is not None else None,
+            "left_out": list(box.get("left_out", [])) if box is not None else [],
+            "outside_agent": outside_agent,
+            "outside_agent_running": (
+                isinstance(outside_agent, Mapping) and outside_agent.get("state") == "working"
+            ),
+        }
+
+    @api.tool(annotations=read)
+    async def box_changes(
+        path: Annotated[str, Field(strict=True, min_length=1)] | None = None,
+    ) -> dict[str, Any]:
+        """Read-only view of files changed inside the sandbox, or the diff for one relative path.
+
+        Never copies changes back to the host workspace.
+        """
+        if path is None:
+            reply = await request("box_changes")
+            _raise_if_box_refused(reply, default_code="box_changes_refused")
+            return {
+                "folder": reply.get("folder"),
+                "changes": list(reply.get("changes", [])),
+                "refused": list(reply.get("refused", [])),
+                "shown": reply.get("shown"),
+            }
+        clean_path = _validate_box_path(path)
+        sides = await request("box_change", path=clean_path)
+        _raise_if_box_refused(sides, default_code="box_change_refused")
+        before = sides.get("before")
+        after = sides.get("after")
+        if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+            raise _refusal_error("box_change_invalid_response", "mcp", "box_change reply missing before/after sides")
+        diff, truncated = _format_box_diff(clean_path, before, after)
+        return {
+            "path": clean_path,
+            "before": dict(before),
+            "after": dict(after),
+            "diff": diff,
+            "truncated": truncated,
+        }
+
+    @api.tool(annotations=read)
+    async def box_workflows(
+        workflow_id: Annotated[str, Field(strict=True, min_length=1)] | None = None,
+    ) -> dict[str, Any]:
+        """Read-only view of containerized proof workflow runs, or full detail for one workflow ID.
+
+        Combines live outside-agent state with persisted workflow ledger history without mutating
+        the ledger or sandbox state.
+        """
+        try:
+            from . import box_workflow as bw
+        except ImportError as error:
+            raise _refusal_error(
+                "box_workflows_unavailable",
+                "mcp",
+                "box workflows are not available in this edition",
+            ) from error
+
+        agent_reply: Any = None
+        try:
+            agent_reply = await request("box_agent", step="state")
+        except (ValueError, OSError):
+            agent_reply = None
+
+        live_runs: list[Any] = []
+        if isinstance(agent_reply, Mapping):
+            try:
+                live_runs = bw.from_runtime_state(
+                    agent_reply,
+                    None,
+                    run_id=str(getattr(client, "run", "") or ""),
+                    now=datetime.now(UTC),
+                )
+            except bw.BoxWorkflowError:
+                live_runs = []
+
+        stored_runs = await asyncio.to_thread(
+            _load_box_workflow_ledger_readonly, getattr(client, "state", None), bw
+        )
+        runs = _combine_box_workflows_readonly(stored_runs, live_runs, bw)
+
+        if workflow_id is not None:
+            found = next((run for run in runs if run.id == workflow_id), None)
+            if found is None:
+                raise _refusal_error(
+                    "workflow_not_found",
+                    "mcp",
+                    f"workflow {clip_chars(workflow_id, 64)!r} not found",
+                )
+            return bw.to_desktop_detail(found)
+
+        return {
+            "workflows": [bw.to_desktop_row(run) for run in runs],
+            "count": len(runs),
+            "running": sum(1 for run in runs if run.running),
+        }
+
+    @api.tool(annotations=read)
+    async def thread_list() -> dict[str, Any]:
+        """List active permissioned cross-thread links and unread peer inbox counts."""
+        try:
+            from .thread_links import ThreadLinkStore
+        except ImportError as error:
+            raise _refusal_error("thread_links_unavailable", "mcp", "thread links unavailable") from error
+
+        store = ThreadLinkStore(Path(client.state).expanduser())
+        owner_view = await request("owner_view")
+        ws = Path(str(owner_view.get("workspace") or owner_view.get("target") or ".")).expanduser()
+        runs = [{"run": r} for r in (owner_view.get("runs") or ())]
+        summaries = await asyncio.to_thread(store.summarize_threads, client.run, ws, runs)
+        grants = await asyncio.to_thread(store.list_grants, client.run, workspace=ws)
+        return {
+            "current_run": client.run,
+            "grants": [g.to_dict() for g in grants],
+            "threads": [s.to_dict() for s in summaries],
+        }
+
+    @api.tool(annotations=read)
+    async def thread_read(
+        target_run: Annotated[str, Field(strict=True, min_length=1, max_length=128)],
+    ) -> dict[str, Any]:
+        """Read a linked peer thread's bounded summary and inbox (requires active `read` grant)."""
+        try:
+            from .thread_links import ThreadLinkError, ThreadLinkStore
+        except ImportError as error:
+            raise _refusal_error("thread_links_unavailable", "mcp", "thread links unavailable") from error
+
+        store = ThreadLinkStore(Path(client.state).expanduser())
+        owner_view = await request("owner_view")
+        ws = Path(str(owner_view.get("workspace") or owner_view.get("target") or ".")).expanduser()
+        try:
+            return await asyncio.to_thread(store.thread_read, client.run, target_run, ws)
+        except ThreadLinkError as error:
+            raise _refusal_error(error.code, "mcp", str(error)) from error
+
+    @api.tool()
+    async def thread_send(
+        target_run: Annotated[str, Field(strict=True, min_length=1, max_length=128)],
+        body: Annotated[str, Field(strict=True, min_length=1, max_length=2000)],
+        steer: bool = False,
+    ) -> dict[str, Any]:
+        """Send a framed peer message to a linked thread (requires active `message` or `steer` grant)."""
+        try:
+            from .thread_links import ThreadLinkError, ThreadLinkStore
+        except ImportError as error:
+            raise _refusal_error("thread_links_unavailable", "mcp", "thread links unavailable") from error
+
+        store = ThreadLinkStore(Path(client.state).expanduser())
+        owner_view = await request("owner_view")
+        ws = Path(str(owner_view.get("workspace") or owner_view.get("target") or ".")).expanduser()
+        try:
+            receipt = await asyncio.to_thread(
+                store.thread_send, client.run, target_run, ws, body, steer=steer
+            )
+        except ThreadLinkError as error:
+            raise _refusal_error(error.code, "mcp", str(error)) from error
+        return receipt.to_dict()
 
     @api.tool(annotations=read)
     async def session_history(before: int | None = None, at: int | None = None) -> dict[str, Any]:
@@ -473,7 +793,8 @@ def server(
 
         ``scope`` widens an approval, as the card's `t` and `!` keys do: ``tool`` also approves
         later cards from the same tool until it expires, where the card's ``standing`` is
-        ``allowed``. The grant shows in session_state.approval_grants and the event feed;
+        ``allowed``: those of the card's ``asker``, of the agents above it and, from Core or below
+        Core, of the side agents. The grant shows in session_state.approval_grants and the event feed;
         clear_approval_grants ends it. ``all`` is the person's alone, and the public edition
         accepts only ``once`` here.
         """
@@ -532,14 +853,16 @@ def server(
     @api.tool()
     async def session_command(operation: str, arguments: dict[str, Any]) -> Any:
         """Execute a native run command with its wire fields, including steer, cancel and ui_manage.
-        Inspect session_info for operation names. Native policy and digest checks apply, and an approval
-        here needs what decide_effect needs.
+        Native policy and digest checks apply, and an approval here needs what decide_effect needs.
+        Settings, models, folders and other choices of the person are refused.
         Use session_events for journal replay. Streaming transport handshakes are reserved.
         """
         if operation in {"initialize", "subscribe", "source.subscribe", "watch"}:
             raise ValueError("Use session_events for cursor-based replay")
         if "op" in arguments:
             raise ValueError("Pass the command name as operation")
+        if operation not in CLIENT_OPERATIONS:
+            raise _refusal_error("person_command_required", "mcp", "a person does this in Synth Code")
         return await request(operation, **arguments)
 
     @api.tool(annotations=read)

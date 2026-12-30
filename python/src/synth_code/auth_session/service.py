@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import shutil
+import stat
+import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from .. import codex_sub, shoal
+from ..edition import beta_env
+from ..side_grant_retire import retire
+from ..sign_in_token import AuthorityRefused, person_asks
 from .classify import classify_error, evaluate_model_eligibility
 from .locking import AccountGenerationStore, AuthCoalescer, ClientNotificationBus, InFlightAttempt
 from .oauth_flow import decide_interaction_mode
 from .profiles import (
     AuthProfile,
-    read_chatgpt_profile_choice,
+    disconnect_chatgpt_profile,
+    external_codex_dir,
     resolve_chatgpt_auth_path,
     resolve_profile,
     write_chatgpt_profile_choice,
@@ -35,6 +44,7 @@ from .schema import (
     NotificationEvent,
     ProviderSnapshot,
     ReasonCategory,
+    RetryAction,
     RevocationState,
     SignOutRequest,
     StatusRequest,
@@ -42,13 +52,15 @@ from .schema import (
 from .snapshots import (
     CHATGPT_ORIGIN,
     AuthSessionPorts,
+    call_with_sdk,
     chatgpt_local_snapshot,
     doctor_live_chatgpt,
     doctor_live_synth,
     failed_event,
+    refused_event,
     synth_local_snapshot,
 )
-from .synth_ops import begin_synth, ensure_synth, sign_out_synth, signed_out_event
+from .synth_ops import _remove_stored_sign_in, begin_synth, ensure_synth, signed_out_event
 
 __all__ = ["AuthSessionPorts", "AuthSessionService"]
 
@@ -67,6 +79,7 @@ class AuthSessionService:
         notifications: ClientNotificationBus | None = None,
         launcher_config: Mapping[str, Any] | None = None,
         config_root: Path | None = None,
+        offline: bool = False,
     ) -> None:
         self._default_profile = profile
         self._ports = ports or AuthSessionPorts()
@@ -74,6 +87,11 @@ class AuthSessionService:
         self._notifications = notifications or ClientNotificationBus()
         self._launcher_config = launcher_config
         self._config_root = config_root
+        self._offline = bool(offline)
+
+    @property
+    def offline(self) -> bool:
+        return self._offline
 
     @property
     def notifications(self) -> ClientNotificationBus:
@@ -105,12 +123,60 @@ class AuthSessionService:
         *,
         emit: Callable[[dict[str, Any]], None] | None = None,
     ) -> FinalAuthEvent:
+        """Answer REQUEST. A saved sign-in that gives no token is an answer too, never an error."""
+        asks = person_asks() if isinstance(request, BeginRequest | DoctorRequest) else contextlib.nullcontext()
+        try:
+            with asks:
+                return self._execute(request, emit)
+        except AuthorityRefused as refusal:
+            return refused_event(refusal, AuthOperation(request.operation), getattr(request, "provider", None))
+
+    def _execute(
+        self, request: AuthSessionRequest, emit: Callable[[dict[str, Any]], None] | None
+    ) -> FinalAuthEvent:
         if isinstance(request, StatusRequest):
             return self.status(request)
-        if isinstance(request, BeginRequest):
-            return self.begin(request, emit=emit)
         if isinstance(request, CancelRequest):
             return self.cancel(request)
+        if self._offline:
+            if isinstance(request, BeginRequest):
+                return failed_event(
+                    AuthOperation.BEGIN,
+                    request.provider,
+                    role=request.role,
+                    model=request.model,
+                    tier=request.tier,
+                    reason=ReasonCategory.NETWORK_FAILURE,
+                    action=RetryAction.RETRY,
+                    inference_grant="offline",
+                    detail="Offline mode disables remote sign-in.",
+                )
+            if isinstance(request, EnsureRequest):
+                return failed_event(
+                    AuthOperation.ENSURE,
+                    request.provider,
+                    role=request.role,
+                    model=request.model,
+                    tier=request.tier,
+                    reason=ReasonCategory.NETWORK_FAILURE,
+                    action=RetryAction.RETRY,
+                    inference_grant="offline",
+                    detail="Offline mode disables remote grant refresh.",
+                )
+            if isinstance(request, DoctorRequest) and request.live:
+                return failed_event(
+                    AuthOperation.DOCTOR,
+                    request.provider,
+                    role=request.role,
+                    model=request.model,
+                    tier=request.tier,
+                    reason=ReasonCategory.NETWORK_FAILURE,
+                    action=RetryAction.RETRY,
+                    inference_grant="offline",
+                    detail="Offline mode disables live network diagnostics.",
+                )
+        if isinstance(request, BeginRequest):
+            return self.begin(request, emit=emit)
         if isinstance(request, EnsureRequest):
             return self.ensure(request)
         if isinstance(request, SignOutRequest):
@@ -224,8 +290,6 @@ class AuthSessionService:
     ) -> FinalAuthEvent:
         initial = store.read(AuthProvider.CHATGPT)
         choice = request.chatgpt_profile_choice
-        if choice is not None and not profile.isolated:
-            write_chatgpt_profile_choice(choice, config_root=self._config_root)
 
         # The app signs in to its own profile only; it never rewrites the owner's Codex sign-in.
         login_choice = choice
@@ -237,15 +301,46 @@ class AuthSessionService:
             config_root=self._config_root,
             for_login=True,
         )
-        need_login, outcome = True, _CONNECTED
-        if choice is ChatGPTProfileChoice.EXTERNAL_CODEX:
-            try:
-                self._ports.read_codex_auth(auth_file)
-                need_login = False
-            except shoal.ShoalError:
-                need_login = True
+        assert auth_file is not None  # for_login always supplies a target
+        external = not profile.isolated and auth_file.parent.resolve() == external_codex_dir().resolve()
+        # Live codex_sub.login runs an external process that writes auth.json directly; stage it in
+        # a private 0o700 temporary directory and atomically promote only inside commit_under_lock
+        # after generation/cancellation fencing passes. Injected test doubles keep their contract.
+        stage_login = (not external) and (self._ports.codex_login is codex_sub.login)
+        stage_parent: Path | None = None
+        staging_dir: Path | None = None
+        read_target = auth_file
+        try:
+            # An external profile is read-only, even when absent or expired.
+            outcome = _CONNECTED
+            if choice is not None and not profile.isolated and external != (choice is ChatGPTProfileChoice.EXTERNAL_CODEX):
+                outcome = "Selected ChatGPT profile unavailable"
+            elif not external:
+                if self._coalescer.is_cancelled(attempt.attempt_id):
+                    return failed_event(
+                        AuthOperation.BEGIN,
+                        AuthProvider.CHATGPT,
+                        attempt_id=attempt.attempt_id,
+                        role=request.role,
+                        model=request.model,
+                        tier=request.tier,
+                        generation=initial.account_generation,
+                        inference_grant="cancelled",
+                        cancelled=True,
+                    )
+                # Only a terminal can answer the CLI; the app waits on a private pipe that its output would break.
+                waits = {} if request.surface is not AuthSurface.DESKTOP else {
+                    "cancelled": lambda: self._coalescer.is_cancelled(attempt.attempt_id)}
+                if stage_login:
+                    stage_parent = auth_file.parent.parent
+                    stage_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    staging_dir = Path(tempfile.mkdtemp(prefix=".chatgpt-stage-", dir=stage_parent))
+                    os.chmod(staging_dir, 0o700)
+                    read_target = staging_dir / "auth.json"
+                    outcome = self._ports.codex_login(codex_dir=staging_dir, **waits)
+                else:
+                    outcome = self._ports.codex_login(codex_dir=auth_file.parent, **waits)
 
-        if need_login:
             if self._coalescer.is_cancelled(attempt.attempt_id):
                 return failed_event(
                     AuthOperation.BEGIN,
@@ -254,76 +349,85 @@ class AuthSessionService:
                     role=request.role,
                     model=request.model,
                     tier=request.tier,
-                    generation=initial.account_generation,
+                    generation=store.read(AuthProvider.CHATGPT).account_generation,
                     inference_grant="cancelled",
                     cancelled=True,
                 )
-            # Only a terminal can answer the CLI; the app waits on a private pipe that its output would break.
-            waits = {} if request.surface is not AuthSurface.DESKTOP else {
-                "cancelled": lambda: self._coalescer.is_cancelled(attempt.attempt_id)}
-            outcome = self._ports.codex_login(codex_dir=auth_file.parent, **waits)
 
-        if self._coalescer.is_cancelled(attempt.attempt_id):
-            return failed_event(
-                AuthOperation.BEGIN,
-                AuthProvider.CHATGPT,
-                attempt_id=attempt.attempt_id,
-                role=request.role,
-                model=request.model,
-                tier=request.tier,
-                generation=store.read(AuthProvider.CHATGPT).account_generation,
-                inference_grant="cancelled",
-                cancelled=True,
-            )
+            try:
+                if outcome != _CONNECTED:  # An older sign-in file may still lie there; it is not this one's result.
+                    raise shoal.ShoalError("codex_auth_missing")
+                codex_auth = self._ports.read_codex_auth(read_target)
+            except shoal.ShoalError as error:
+                reason, action = classify_error(error.code)
+                return failed_event(
+                    AuthOperation.BEGIN,
+                    AuthProvider.CHATGPT,
+                    attempt_id=attempt.attempt_id,
+                    role=request.role,
+                    model=request.model,
+                    tier=request.tier,
+                    generation=store.read(AuthProvider.CHATGPT).account_generation,
+                    reason=reason,
+                    action=action,
+                    detail=outcome if outcome != _CONNECTED else "ChatGPT sign-in did not produce a valid session.",
+                )
 
-        try:
-            if outcome != _CONNECTED:  # An older sign-in file may still lie there; it is not this one's result.
-                raise shoal.ShoalError("codex_auth_missing")
-            codex_auth = self._ports.read_codex_auth(auth_file)
-        except shoal.ShoalError as error:
-            reason, action = classify_error(error.code)
-            return failed_event(
-                AuthOperation.BEGIN,
-                AuthProvider.CHATGPT,
-                attempt_id=attempt.attempt_id,
-                role=request.role,
-                model=request.model,
-                tier=request.tier,
-                generation=store.read(AuthProvider.CHATGPT).account_generation,
-                reason=reason,
-                action=action,
-                detail=outcome if outcome != _CONNECTED else "ChatGPT sign-in did not produce a valid session.",
-            )
-        if login_choice is ChatGPTProfileChoice.SYNTH_PROFILE and not profile.isolated and (
-                read_chatgpt_profile_choice(config_root=self._config_root) is ChatGPTProfileChoice.EXTERNAL_CODEX):
-            # The new sign-in is the one to use. The saved choice would go on reading the old one.
-            write_chatgpt_profile_choice(login_choice, config_root=self._config_root)
+            def select_verified_profile() -> None:
+                if staging_dir is not None:
+                    staged_auth = staging_dir / "auth.json"
+                    dest_dir = auth_file.parent
+                    dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                    dest_fd = os.open(dest_dir, dir_flags)
+                    try:
+                        dest_info = os.fstat(dest_fd)
+                        if not stat.S_ISDIR(dest_info.st_mode) or dest_info.st_uid != os.getuid():
+                            raise shoal.ShoalError("codex_auth_invalid")
+                        if dest_info.st_mode & 0o077:
+                            os.chmod(dest_dir, 0o700)
+                        os.chmod(staged_auth, 0o600)
+                        os.replace(staged_auth, auth_file)
+                        os.fsync(dest_fd)
+                    finally:
+                        os.close(dest_fd)
+                if not profile.isolated:
+                    selected = ChatGPTProfileChoice.EXTERNAL_CODEX if external else ChatGPTProfileChoice.SYNTH_PROFILE
+                    write_chatgpt_profile_choice(selected, config_root=self._config_root)
 
-        committed, _, updated = store.commit_under_lock(
-            AuthProvider.CHATGPT,
-            expected_generation=initial.account_generation,
-            expected_profile=profile.name,
-            expected_org_id=initial.organization_id,
-            new_org_id=codex_auth.account_id,
-            account_only_consent=False,
-            identity_label=f"ChatGPT {codex_auth.plan or 'subscription'}",
-            plan=codex_auth.plan,
-            commit_fn=lambda: None,
-            is_cancelled=lambda: self._coalescer.is_cancelled(attempt.attempt_id),
-        )
-        if not committed:
-            return failed_event(
-                AuthOperation.BEGIN,
+            committed, _, updated = store.commit_under_lock(
                 AuthProvider.CHATGPT,
-                attempt_id=attempt.attempt_id,
-                role=request.role,
-                model=request.model,
-                tier=request.tier,
-                generation=updated.account_generation,
-                reason=ReasonCategory.REVOKED,
-                inference_grant="discarded_stale",
-                discarded_stale=True,
+                expected_generation=initial.account_generation,
+                expected_profile=profile.name,
+                expected_org_id=initial.organization_id,
+                new_org_id=codex_auth.account_id,
+                account_only_consent=False,
+                identity_label=f"ChatGPT {codex_auth.plan or 'subscription'}",
+                plan=codex_auth.plan,
+                commit_fn=select_verified_profile,
+                is_cancelled=lambda: self._coalescer.is_cancelled(attempt.attempt_id),
             )
+            if not committed:
+                return failed_event(
+                    AuthOperation.BEGIN,
+                    AuthProvider.CHATGPT,
+                    attempt_id=attempt.attempt_id,
+                    role=request.role,
+                    model=request.model,
+                    tier=request.tier,
+                    generation=updated.account_generation,
+                    reason=ReasonCategory.REVOKED,
+                    inference_grant="discarded_stale",
+                    discarded_stale=True,
+                )
+        finally:
+            if (
+                staging_dir is not None
+                and stage_parent is not None
+                and staging_dir.exists()
+                and staging_dir.resolve().is_relative_to(stage_parent.resolve())
+            ):
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
         ready, models, reason, action = evaluate_model_eligibility(
             provider=AuthProvider.CHATGPT,
@@ -404,29 +508,187 @@ class AuthSessionService:
         for attempt_id in self._coalescer.waiting():
             self._coalescer.cancel(attempt_id)
 
+    def _offline_sign_out_synth(
+        self, profile: AuthProfile, store: AccountGenerationStore
+    ) -> FinalAuthEvent:
+        """Local-only Synth sign-out while offline (never opens a remote network call)."""
+        sdk = self._ports.authority_for_profile(profile)
+        with store.short_lock(create=True):
+            status_before = sdk.status()
+            stored = status_before.source == "oauth"
+            read_tokens = getattr(sdk, "read_tokens", None)
+            save_tokens = getattr(sdk, "save_tokens", None)
+            if callable(read_tokens):
+                try:
+                    stored = status_before.base_url in read_tokens()
+                except (AuthorityRefused, OSError):
+                    stored = status_before.source == "oauth"
+            with contextlib.suppress(Exception):
+                call_with_sdk(self._ports.forget_leases, sdk, base=None, bearer=None)
+            # Side agents spend from this file without a sign-in, so it goes too. Nobody is asked: no bearer is given.
+            retired = retire(sdk.token_path(), lambda: (None, None))
+            kept: str | None = None
+            if callable(read_tokens) and callable(save_tokens):
+                try:
+                    records = dict(read_tokens())
+                    if status_before.base_url in records:
+                        records.pop(status_before.base_url, None)
+                        save_tokens(records)
+                    if status_before.base_url in read_tokens():
+                        kept = "credential_still_stored"
+                except (AuthorityRefused, OSError) as error:
+                    kept = getattr(getattr(error, "code", None), "value", None) or type(error).__name__
+            remote_state = RevocationState.INCOMPLETE if stored else RevocationState.NOT_APPLICABLE
+            updated = store.increment_generation(
+                AuthProvider.SYNTH, revocation_state=remote_state, already_locked=True
+            )
+        self._notifications.notify(
+            NotificationEvent(
+                provider=AuthProvider.SYNTH,
+                account_generation=updated.account_generation,
+                reason="sign_out",
+                revocation_state=remote_state,
+            )
+        )
+        return signed_out_event(
+            AuthProvider.SYNTH,
+            generation=updated.account_generation,
+            remote=remote_state,
+            kept=kept,
+            detail="Signed out locally while offline; remote token revocation pending reconnect.",
+            side_grant=None if retired is None else retired.receipt(),
+        )
+
+    def _online_sign_out_synth(
+        self, profile: AuthProfile, store: AccountGenerationStore
+    ) -> FinalAuthEvent:
+        """Sign out of Synth without holding the credential lock across remote revocation I/O."""
+        sdk = self._ports.authority_for_profile(profile)
+        remote_state = RevocationState.NOT_APPLICABLE
+        # Phase 1: capture local credential state under the short lock, then release before network I/O.
+        with store.short_lock(create=True):
+            status = sdk.status()
+            # A key in the environment hides a stored sign-in from the status, and must not keep it alive.
+            stored = status.base_url in sdk.read_tokens()
+
+        # Phase 2: perform remote lease revocation, side-grant retirement, and OAuth logout outside lock.
+        logout_base: str | None = None
+        logout_bearer: str | None = None
+        if stored and not beta_env("SYNTH_CODE_CUSTOMER_KEY"):
+            try:
+                logout_base, logout_bearer = sdk.credentials(oauth_only=True)
+            except Exception:  # noqa: BLE001 - without a usable bearer the leases end here, not at the server
+                logout_base = logout_bearer = None
+
+        removed = call_with_sdk(self._ports.forget_leases, sdk, base=logout_base, bearer=logout_bearer)
+        retired = retire(sdk.token_path(), lambda: (logout_base, logout_bearer))
+        if stored:
+            try:
+                sdk.logout()
+                lease_rev = removed.get("remote_revocation") if isinstance(removed, Mapping) else None
+                remote_state = (
+                    RevocationState.UNCERTAIN if lease_rev == "uncertain" else RevocationState.CONFIRMED
+                )
+            except Exception:  # noqa: BLE001 - recorded as incomplete, and the file is read back below
+                remote_state = RevocationState.INCOMPLETE
+
+        # Phase 3: re-acquire lock to commit local cleanup and generation bump.
+        with store.short_lock(create=True):
+            kept = _remove_stored_sign_in(sdk, status.base_url)
+            updated = store.increment_generation(
+                AuthProvider.SYNTH,
+                revocation_state=remote_state,
+                clear_account_only=True,
+                clear_identity=True,
+                already_locked=True,
+            )
+
+        self._notifications.notify(
+            NotificationEvent(
+                provider=AuthProvider.SYNTH,
+                account_generation=updated.account_generation,
+                reason="sign_out",
+                revocation_state=remote_state,
+            )
+        )
+        complete = remote_state in (RevocationState.CONFIRMED, RevocationState.NOT_APPLICABLE)
+        return signed_out_event(
+            AuthProvider.SYNTH,
+            generation=updated.account_generation,
+            remote=remote_state,
+            kept=kept,
+            detail=(
+                "Signed out of Synth locally and confirmed remote revocation."
+                if complete
+                else "Cleared local Synth credentials, but remote revocation could not be confirmed."
+            ),
+            shared_scope=dict(SHARED_SDK_LOGOUT_SCOPE),
+            side_grant=None if retired is None else retired.receipt(),
+        )
+
     def sign_out(self, request: SignOutRequest) -> FinalAuthEvent:
         """Provider-specific logout preserving threads, unrelated providers, and external Codex."""
         profile = self._profile(request.profile)
         store = self._store(profile)
         if request.provider is AuthProvider.SYNTH:
-            return sign_out_synth(profile, store, self._notifications, self._ports)
+            if self._offline:
+                return self._offline_sign_out_synth(profile, store)
+            return self._online_sign_out_synth(profile, store)
 
-        auth_file, source = resolve_chatgpt_auth_path(profile=profile, config_root=self._config_root)
+        codex_logout_dir: Path | None = None
+        local_cleaned = False
+        remote_state = RevocationState.NOT_APPLICABLE
+        updated = None
+        # Phase 1: capture and fence profile state under the short lock; never hold lock across subprocess I/O.
         with store.short_lock(create=True):
-            if source == "external_codex":
-                if not profile.isolated:
-                    write_chatgpt_profile_choice(
-                        ChatGPTProfileChoice.SYNTH_PROFILE, config_root=self._config_root
-                    )
+            auth_file, _ = resolve_chatgpt_auth_path(profile=profile, config_root=self._config_root)
+            if auth_file is None:
                 local_cleaned = True
                 remote_state = RevocationState.NOT_APPLICABLE
+                updated = store.increment_generation(
+                    AuthProvider.CHATGPT, revocation_state=remote_state, already_locked=True
+                )
+            elif not profile.isolated and (
+                auth_file.parent.resolve() == external_codex_dir().resolve()
+                or auth_file.parent.resolve() != profile.chatgpt_codex_dir.resolve()
+            ):
+                disconnect_chatgpt_profile(config_root=self._config_root)
+                local_cleaned = True
+                remote_state = RevocationState.NOT_APPLICABLE
+                updated = store.increment_generation(
+                    AuthProvider.CHATGPT, revocation_state=remote_state, already_locked=True
+                )
             else:
-                local_cleaned = bool(self._ports.codex_logout(codex_dir=auth_file.parent))
-                remote_state = RevocationState.CONFIRMED if local_cleaned else RevocationState.INCOMPLETE
-            updated = store.increment_generation(
-                AuthProvider.CHATGPT, revocation_state=remote_state, already_locked=True
-            )
+                if not profile.isolated:
+                    # Persist before removal. A crash cannot expose a second account by discovery.
+                    write_chatgpt_profile_choice(ChatGPTProfileChoice.SYNTH_PROFILE, config_root=self._config_root)
+                if self._offline:
+                    try:
+                        auth_file.unlink(missing_ok=True)
+                        local_cleaned = not auth_file.exists()
+                    except OSError:
+                        local_cleaned = False
+                    if local_cleaned and not profile.isolated:
+                        disconnect_chatgpt_profile(config_root=self._config_root)
+                    remote_state = RevocationState.INCOMPLETE
+                    updated = store.increment_generation(
+                        AuthProvider.CHATGPT, revocation_state=remote_state, already_locked=True
+                    )
+                else:
+                    codex_logout_dir = auth_file.parent
 
+        # Phase 2 & 3: run codex_logout outside the lock, then re-acquire lock for local cleanup and generation bump.
+        if codex_logout_dir is not None:
+            local_cleaned = bool(self._ports.codex_logout(codex_dir=codex_logout_dir))
+            remote_state = RevocationState.CONFIRMED if local_cleaned else RevocationState.INCOMPLETE
+            with store.short_lock(create=True):
+                if local_cleaned and not profile.isolated:
+                    disconnect_chatgpt_profile(config_root=self._config_root)
+                updated = store.increment_generation(
+                    AuthProvider.CHATGPT, revocation_state=remote_state, already_locked=True
+                )
+
+        assert updated is not None
         self._notifications.notify(
             NotificationEvent(
                 provider=AuthProvider.CHATGPT,

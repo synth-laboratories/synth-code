@@ -145,23 +145,20 @@ fn a_child_that_never_got_a_credential_reports_the_typed_fault_to_core() -> Resu
         waited: std::time::Duration::from_secs(engine_core::limits::PROVIDER_CREDENTIAL_WAIT_SECONDS),
         attempts: engine_core::limits::PROVIDER_CREDENTIAL_FOREGROUND_ATTEMPTS,
     });
-    let fault = crate::fault::EngineFault::new(
-        "inkling-2-mini",
-        crate::fault::Stage::Provider,
-        busy.fault_code(),
-        "Provider rate limit reached",
-        crate::fault::FaultIds::turn(RUN, &child),
+    let fault = busy.engine_fault(
+        "inkling-2-mini", crate::fault::Stage::Adapter, crate::fault::FaultIds::turn(RUN, &child),
     );
     crate::turn_settlement::finish(&mut db, RUN, &child, crate::worker::AdapterOutcome::failure(fault))?;
     let inbox: Vec<String> = db
         .prepare("SELECT message FROM inbox WHERE run=? AND recipient='core' ORDER BY seq")?
         .query_map([RUN], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    assert_eq!(inbox, ["Subagent scout did not finish: it failed (Provider rate limit reached)."]);
+    let waited = engine_core::limits::PROVIDER_CREDENTIAL_WAIT_SECONDS;
+    assert_eq!(inbox, [format!("Subagent scout did not finish: it failed (Provider slot busy · waited {waited} s).")]);
     let state: String = db.query_row("SELECT state FROM nodes WHERE run=? AND id='scout'", [RUN], |row| row.get(0))?;
     assert_eq!(state, "failed");
     assert_eq!(count(&db, "SELECT count(*) FROM module_jobs WHERE run=? AND role='core'")?, 1);
-    // `rate_limit_exceeded` does not pause the provider. The wake waits only for Core's open
+    // Local admission expiry does not pause the provider. The wake waits only for Core's open
     // turn: nothing is claimable while it runs, and the wake runs once it settles.
     assert_eq!(count(&db, "SELECT count(*) FROM provider_pauses WHERE run=?")?, 0);
     assert!(crate::composition::claim(&mut db)?.is_none(), "a second Core turn claimed while one is open");

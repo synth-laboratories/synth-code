@@ -2,6 +2,7 @@
 
 use crate::child_deadline;
 use crate::domain_refusal::DomainRefusalCode;
+use crate::extra_folder::Landing;
 use crate::files::{self, Action};
 use anyhow::{Context, Result, ensure};
 use engine_core::effect_delivery::Attempt;
@@ -156,18 +157,8 @@ impl StagedWrite {
             .context("link_file_replacement")
             .map_err(ApplyFailure::Refused)?;
             // The replacement's inode stays pinned by the witness after rename.
-            // SAFETY: source and destination are NUL terminated under the same live descriptor.
-            let result = unsafe {
-                libc::renameat(
-                    self.directory.as_raw_fd(),
-                    self.names.replacement.as_ptr(),
-                    self.directory.as_raw_fd(),
-                    self.leaf.as_ptr(),
-                )
-            };
-            if result != 0 {
-                return Err(ApplyFailure::Refused(io::Error::last_os_error().into()));
-            }
+            rename(&self.directory, &self.names.replacement, &self.leaf)
+                .map_err(|error| ApplyFailure::Refused(error.into()))?;
         } else {
             // linkat creates the target atomically and refuses a pre-existing path.
             // SYN-6407: an existing target is a typed refusal, not a generic command failure.
@@ -199,13 +190,12 @@ impl StagedWrite {
 
 pub(super) fn prepare(
     action: &Action,
-    target: &str,
+    target: &Landing<'_>,
     body: &str,
     before: Option<&str>,
     attempt: &Attempt,
 ) -> Result<Prepared> {
-    let (directory, leaf) =
-        if matches!(action, Action::Create) { files::target_creating(target)? } else { files::target(target)? };
+    let (directory, leaf) = target.open(matches!(action, Action::Create))?;
     let expected_revision = || -> Result<&str> {
         before.ok_or_else(|| {
             DomainRefusalCode::ExpectedRevision
@@ -220,11 +210,15 @@ pub(super) fn prepare(
         | Action::WorkspaceCompare
         | Action::EnablePack
         | Action::ScriptLaunch => anyhow::bail!("research_effect_requires_research_authority"),
-        Action::AgentProfile | Action::MonitorProbe | Action::Automation | Action::MemoryAdopt => anyhow::bail!("journal_effect_requires_journal_authority"),
+        Action::AgentProfile | Action::MonitorProbe | Action::Automation | Action::MemoryAdopt | Action::ExpandCapacity => anyhow::bail!("journal_effect_requires_journal_authority"),
         Action::PluginRead => anyhow::bail!("plugin_effect_requires_plugin_host"),
         Action::McpCall => anyhow::bail!("mcp_effect_requires_mcp_host"), // lane:mcpbridge
         // SYN-6712: delivered by the command launcher through the retained effect root.
         Action::CommandRun => anyhow::bail!(crate::command_run::NOT_A_FILE_EFFECT),
+        Action::SecurityChange => anyhow::bail!("security_effect_requires_security_authority"),
+        Action::OutsideWrite => anyhow::bail!("outside_write_requires_its_own_authority"),
+        Action::SwarmLaunch => anyhow::bail!("swarm_effect_requires_swarm_launcher"),
+        Action::BoxAgentLaunch => anyhow::bail!("box_agent_effect_requires_box_authority"),
         Action::ReadExternal => anyhow::bail!("external_read_requires_external_read_authority"),
         Action::Create => Publication::Create,
         Action::Replace => {
@@ -273,11 +267,11 @@ pub(super) fn prepare(
 /// Matching contents are insufficient. The target must be the exact journaled inode,
 /// pinned by the still-present witness. Missing evidence leaves the attempt unresolved.
 pub(super) fn lookup(
-    target: &str,
+    target: &Landing<'_>,
     expected: &FileWitness,
     attempt: &Attempt,
 ) -> Result<FileLookup> {
-    let (directory, leaf) = files::target(target)?;
+    let (directory, leaf) = target.revisit()?;
     let names = ScratchNames::new(attempt)?;
     let Some(witness) = open_observed(&directory, &names.witness)? else {
         return Ok(FileLookup::Unknown);
@@ -294,8 +288,8 @@ pub(super) fn lookup(
     Ok(FileLookup::Applied)
 }
 
-pub(super) fn cleanup(target: &str, expected: &FileWitness, attempt: &Attempt) -> Result<()> {
-    let (directory, _) = files::target(target)?;
+pub(super) fn cleanup(target: &Landing<'_>, expected: &FileWitness, attempt: &Attempt) -> Result<()> {
+    let (directory, _) = target.revisit()?;
     let names = ScratchNames::new(attempt)?;
     for name in [&names.replacement, &names.witness] {
         if same_file(&directory, name, expected)? {
@@ -321,7 +315,16 @@ fn open_observed(directory: &File, leaf: &CStr) -> io::Result<Option<File>> {
     }
 }
 
-fn link(directory: &File, source: &CStr, destination: &CStr) -> io::Result<()> {
+/// Put SOURCE in the place of DESTINATION, whatever stands there.
+pub(crate) fn rename(directory: &File, source: &CStr, destination: &CStr) -> io::Result<()> {
+    // SAFETY: both names are NUL terminated under the same live descriptor.
+    let result = unsafe {
+        libc::renameat(directory.as_raw_fd(), source.as_ptr(), directory.as_raw_fd(), destination.as_ptr())
+    };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+pub(crate) fn link(directory: &File, source: &CStr, destination: &CStr) -> io::Result<()> {
     // SAFETY: both C strings and the directory descriptor are live through linkat.
     let result = unsafe {
         libc::linkat(
@@ -338,7 +341,7 @@ fn link(directory: &File, source: &CStr, destination: &CStr) -> io::Result<()> {
     Err(io::Error::last_os_error())
 }
 
-fn unlink(directory: &File, name: &CStr) -> io::Result<()> {
+pub(crate) fn unlink(directory: &File, name: &CStr) -> io::Result<()> {
     // SAFETY: name is NUL terminated and the directory descriptor is live through unlinkat.
     let result = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
     if result == 0 {
@@ -352,6 +355,8 @@ fn unlink(directory: &File, name: &CStr) -> io::Result<()> {
 }
 
 fn count(input: File) -> Result<CountReceipt> {
+    const DEADLINE_MILLIS: u64 = 2_000;
+    const WC_STDOUT_MAX: usize = engine_core::limits::WC_STDOUT_MAX;
     let mut child = Command::new("/usr/bin/wc")
         .arg("-c")
         .env_clear()
@@ -359,23 +364,44 @@ fn count(input: File) -> Result<CountReceipt> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    const DEADLINE_MILLIS: u64 = 2_000;
     let started = Instant::now();
     let deadline = started + Duration::from_millis(DEADLINE_MILLIS);
-    // A blocking wait on the effect worker, bounded by the deadline.
-    if let child_deadline::Exit::DeadlinePassed = child_deadline::wait_exit(&child, deadline)? {
-        child.kill()?;
-        child.wait()?;
-        anyhow::bail!(DomainRefusalCode::CommandDeadline.limit(
-            None,
-            "command_elapsed_ms_lt",
-            DEADLINE_MILLIS,
-            u64::try_from(started.elapsed().as_millis())?
-        ));
-    }
-    let output = child.wait_with_output()?;
-    ensure!(output.status.success(), "wc_failed");
-    let bytes = std::str::from_utf8(&output.stdout)?.trim().parse()?;
+    // Drain stdout concurrently before waiting for exit so the pipe can never deadlock,
+    // and always kill + reap the child on any error or timeout path.
+    let result = (|| -> Result<(std::process::ExitStatus, Vec<u8>)> {
+        let stdout = child.stdout.take().context("wc_stdout_missing")?;
+        let stdout_bytes = match child_deadline::read_output(stdout, WC_STDOUT_MAX, deadline)? {
+            child_deadline::Output::Complete(bytes) => bytes,
+            child_deadline::Output::DeadlinePassed => {
+                anyhow::bail!(DomainRefusalCode::CommandDeadline.limit(
+                    None,
+                    "command_elapsed_ms_lt",
+                    DEADLINE_MILLIS,
+                    u64::try_from(started.elapsed().as_millis())?
+                ));
+            }
+            child_deadline::Output::Oversize => anyhow::bail!("wc_output_oversize"),
+        };
+        if let child_deadline::Exit::DeadlinePassed = child_deadline::wait_exit(&child, deadline)? {
+            anyhow::bail!(DomainRefusalCode::CommandDeadline.limit(
+                None,
+                "command_elapsed_ms_lt",
+                DEADLINE_MILLIS,
+                u64::try_from(started.elapsed().as_millis())?
+            ));
+        }
+        Ok((child.wait()?, stdout_bytes))
+    })();
+    let (status, stdout_bytes) = match result {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    ensure!(status.success(), "wc_failed");
+    let bytes = std::str::from_utf8(&stdout_bytes)?.trim().parse()?;
     Ok(CountReceipt {
         bytes,
         program: CountProgram::WordCount,

@@ -32,9 +32,11 @@ impl ThreadExpectation {
     const fn of(provider: DispatchProvider) -> Option<Self> {
         match provider {
             DispatchProvider::Swarms => Some(Self::LifecycleOnly),
-            DispatchProvider::Inkling | DispatchProvider::ChatGptSubscription => {
-                Some(Self::ExplicitNull)
-            }
+            DispatchProvider::Inkling
+            | DispatchProvider::ChatGptSubscription
+            | DispatchProvider::MorphSubscription
+            | DispatchProvider::ReflectionSubscription
+            | DispatchProvider::OnDevice => Some(Self::ExplicitNull),
             DispatchProvider::Retired => None,
         }
     }

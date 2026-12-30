@@ -12,6 +12,7 @@ from ..account_summary import free_usage_resumes_at
 from ..edition import beta_env
 from ..shoal import EXPIRED_SESSION_CODES
 from ..side_grant_retire import retire
+from ..sign_in_token import SIGN_IN_OVER
 from ..synth_authority import AuthorityRefused, SynthAuthority
 from .classify import SIDE_ROLES, classify_error, evaluate_model_eligibility
 from .locking import AccountGenerationStore, AuthCoalescer, ClientNotificationBus, InFlightAttempt
@@ -32,7 +33,14 @@ from .schema import (
     RetryAction,
     RevocationState,
 )
-from .snapshots import AuthSessionPorts, failed_event, safe_identity_label, synth_lease_model_ids
+from .snapshots import (
+    AuthSessionPorts,
+    call_with_sdk,
+    failed_event,
+    refused_event,
+    safe_identity_label,
+    synth_lease_model_ids,
+)
 
 __all__ = ["begin_synth", "ensure_synth", "sign_out_synth", "signed_out_event"]
 
@@ -62,7 +70,9 @@ def begin_synth(
         if emit is not None:
             emit(challenge.model_dump(mode="json"))
 
-    need_oauth = request.renew or request.with_index or sdk.status().source != "oauth"
+    need_oauth = (
+        request.renew or request.with_index or sdk.status().source != "oauth" or _sign_in_is_over(sdk)
+    )
     oauth_result: OAuthResult | None = None
 
     if need_oauth:
@@ -206,6 +216,15 @@ def begin_synth(
     )
 
 
+def _sign_in_is_over(sdk: Any) -> bool:
+    """Whether the saved sign-in can only be replaced. One that cannot be checked just now still holds."""
+    try:
+        sdk.credentials()
+    except AuthorityRefused as refusal:
+        return refusal.code in SIGN_IN_OVER
+    return False
+
+
 def _finalize_synth_post_oauth(
     profile: AuthProfile,
     store: AccountGenerationStore,
@@ -222,19 +241,71 @@ def _finalize_synth_post_oauth(
     model: str | None,
     tier: str | None,
 ) -> FinalAuthEvent:
-    base, bearer = sdk.credentials()
+    event, _ = _finalize_synth_post_oauth_with_models(
+        profile,
+        store,
+        coalescer,
+        ports,
+        sdk,
+        operation=operation,
+        attempt_id=attempt_id,
+        expected_generation=expected_generation,
+        account_only=account_only,
+        renew=renew,
+        role=role,
+        model=model,
+        tier=tier,
+    )
+    return event
+
+
+def _finalize_synth_post_oauth_with_models(
+    profile: AuthProfile,
+    store: AccountGenerationStore,
+    coalescer: AuthCoalescer,
+    ports: AuthSessionPorts,
+    sdk: Any,
+    *,
+    operation: AuthOperation,
+    attempt_id: str | None,
+    expected_generation: int,
+    account_only: bool,
+    renew: bool,
+    role: str,
+    model: str | None,
+    tier: str | None,
+) -> tuple[FinalAuthEvent, list[str] | None]:
+    try:
+        base, bearer = sdk.credentials()
+    except AuthorityRefused as refusal:
+        return (
+            refused_event(
+                refusal,
+                operation,
+                AuthProvider.SYNTH,
+                attempt_id=attempt_id,
+                role=role,
+                model=model,
+                tier=tier,
+                generation=store.read(AuthProvider.SYNTH).account_generation,
+            ),
+            None,
+        )
     if not bearer:
-        return failed_event(
-            operation,
-            AuthProvider.SYNTH,
-            attempt_id=attempt_id,
-            role=role,
-            model=model,
-            tier=tier,
-            generation=store.read(AuthProvider.SYNTH).account_generation,
-            reason=ReasonCategory.REVOKED,
-            action=RetryAction.SIGN_IN,
-            detail="Synth credentials unavailable.",
+        return (
+            failed_event(
+                operation,
+                AuthProvider.SYNTH,
+                attempt_id=attempt_id,
+                role=role,
+                model=model,
+                tier=tier,
+                generation=store.read(AuthProvider.SYNTH).account_generation,
+                reason=ReasonCategory.REVOKED,
+                action=RetryAction.SIGN_IN,
+                detail="Synth credentials unavailable.",
+            ),
+            None,
         )
     try:
         receipt = ports.account_receipt(base, bearer)
@@ -245,21 +316,24 @@ def _finalize_synth_post_oauth(
             uncertain=error.uncertain,
             reason_category=error.reason_category,
         )
-        return failed_event(
-            operation,
-            AuthProvider.SYNTH,
-            attempt_id=attempt_id,
-            role=role,
-            model=model,
-            tier=tier,
-            generation=store.read(AuthProvider.SYNTH).account_generation,
-            reason=reason,
-            core_reason_category=error.reason_category,
-            request_id=error.request_id,
-            action=action,
-            inference_grant="account_unverified",
-            authenticated=error.kind.status != 401,
-            detail="Account verification did not succeed.",
+        return (
+            failed_event(
+                operation,
+                AuthProvider.SYNTH,
+                attempt_id=attempt_id,
+                role=role,
+                model=model,
+                tier=tier,
+                generation=store.read(AuthProvider.SYNTH).account_generation,
+                reason=reason,
+                core_reason_category=error.reason_category,
+                request_id=error.request_id,
+                action=action,
+                inference_grant="account_unverified",
+                authenticated=error.kind.status != 401,
+                detail="Account verification did not succeed.",
+            ),
+            None,
         )
 
     org_id = receipt.get("org_id") or receipt.get("principal", {}).get("org_id")
@@ -279,39 +353,45 @@ def _finalize_synth_post_oauth(
             identity_label=label,
             organization_name=org_name,
             plan=plan,
-            commit_fn=lambda: ports.forget_leases(base=base, bearer=bearer),
+            commit_fn=lambda: call_with_sdk(ports.forget_leases, sdk, base=base, bearer=bearer),
             is_cancelled=cancel_check,
         )
         if not committed:
-            return failed_event(
-                operation,
-                AuthProvider.SYNTH,
-                attempt_id=attempt_id,
-                role=role,
-                model=model,
-                tier=tier,
-                generation=updated.account_generation,
-                reason=ReasonCategory.REVOKED,
-                inference_grant="discarded_stale",
-                discarded_stale=True,
+            return (
+                failed_event(
+                    operation,
+                    AuthProvider.SYNTH,
+                    attempt_id=attempt_id,
+                    role=role,
+                    model=model,
+                    tier=tier,
+                    generation=updated.account_generation,
+                    reason=ReasonCategory.REVOKED,
+                    inference_grant="discarded_stale",
+                    discarded_stale=True,
+                ),
+                None,
             )
-        return FinalAuthEvent(
-            operation=operation,
-            provider=AuthProvider.SYNTH,
-            attempt_id=attempt_id,
-            authenticated=True,
-            inference_grant="account_only",
-            effective_model_eligibility=[],
-            funding=FundingKind.NONE,
-            reason_category=ReasonCategory.ACCOUNT_ONLY_CONSENT,
-            retry_action=RetryAction.ENABLE_INFERENCE_GRANT,
-            ready=False,
-            requested_role=role,
-            requested_model=model,
-            requested_tier=tier,
-            account_generation=updated.account_generation,
-            organization_id=org_id,
-            shared_sdk_logout_scope=dict(SHARED_SDK_LOGOUT_SCOPE),
+        return (
+            FinalAuthEvent(
+                operation=operation,
+                provider=AuthProvider.SYNTH,
+                attempt_id=attempt_id,
+                authenticated=True,
+                inference_grant="account_only",
+                effective_model_eligibility=[],
+                funding=FundingKind.NONE,
+                reason_category=ReasonCategory.ACCOUNT_ONLY_CONSENT,
+                retry_action=RetryAction.ENABLE_INFERENCE_GRANT,
+                ready=False,
+                requested_role=role,
+                requested_model=model,
+                requested_tier=tier,
+                account_generation=updated.account_generation,
+                organization_id=org_id,
+                shared_sdk_logout_scope=dict(SHARED_SDK_LOGOUT_SCOPE),
+            ),
+            None,
         )
 
     failure_error: AdapterError | None = None
@@ -327,7 +407,7 @@ def _finalize_synth_post_oauth(
             identity_label=label,
             organization_name=org_name,
             plan=plan,
-            commit_fn=lambda: ports.enroll_free(renew=renew),
+            commit_fn=lambda: call_with_sdk(ports.enroll_free, sdk, renew=renew),
             is_cancelled=cancel_check,
         )
     except AdapterError as error:
@@ -337,17 +417,20 @@ def _finalize_synth_post_oauth(
         committed, enrolled, updated = True, None, store.read(AuthProvider.SYNTH)
 
     if not committed:
-        return failed_event(
-            operation,
-            AuthProvider.SYNTH,
-            attempt_id=attempt_id,
-            role=role,
-            model=model,
-            tier=tier,
-            generation=updated.account_generation,
-            reason=ReasonCategory.REVOKED,
-            inference_grant="discarded_stale",
-            discarded_stale=True,
+        return (
+            failed_event(
+                operation,
+                AuthProvider.SYNTH,
+                attempt_id=attempt_id,
+                role=role,
+                model=model,
+                tier=tier,
+                generation=updated.account_generation,
+                reason=ReasonCategory.REVOKED,
+                inference_grant="discarded_stale",
+                discarded_stale=True,
+            ),
+            None,
         )
 
     if failure_error is not None:
@@ -357,25 +440,28 @@ def _finalize_synth_post_oauth(
             uncertain=failure_error.uncertain,
             reason_category=failure_error.reason_category,
         )
-        return FinalAuthEvent(
-            operation=operation,
-            provider=AuthProvider.SYNTH,
-            attempt_id=attempt_id,
-            authenticated=True,
-            inference_grant=grant,
-            effective_model_eligibility=[],
-            funding=FundingKind.NONE,
-            reason_category=reason,
-            core_reason_category=failure_error.reason_category,
-            request_id=failure_error.request_id,
-            retry_action=action,
-            ready=False,
-            requested_role=role,
-            requested_model=model,
-            requested_tier=tier,
-            account_generation=updated.account_generation,
-            organization_id=org_id,
-            shared_sdk_logout_scope=dict(SHARED_SDK_LOGOUT_SCOPE),
+        return (
+            FinalAuthEvent(
+                operation=operation,
+                provider=AuthProvider.SYNTH,
+                attempt_id=attempt_id,
+                authenticated=True,
+                inference_grant=grant,
+                effective_model_eligibility=[],
+                funding=FundingKind.NONE,
+                reason_category=reason,
+                core_reason_category=failure_error.reason_category,
+                request_id=failure_error.request_id,
+                retry_action=action,
+                ready=False,
+                requested_role=role,
+                requested_model=model,
+                requested_tier=tier,
+                account_generation=updated.account_generation,
+                organization_id=org_id,
+                shared_sdk_logout_scope=dict(SHARED_SDK_LOGOUT_SCOPE),
+            ),
+            None,
         )
 
     funding = FundingKind.SYNTH_FREE
@@ -386,23 +472,26 @@ def _finalize_synth_post_oauth(
     receipt_usage = receipt.get("usage") if isinstance(receipt, Mapping) else None
     receipt_funding = receipt_usage.get("funding") if isinstance(receipt_usage, Mapping) else None
     if free_usage_resumes_at(receipt_funding if isinstance(receipt_funding, Mapping) else None) is not None:
-        return FinalAuthEvent(
-            operation=operation,
-            provider=AuthProvider.SYNTH,
-            attempt_id=attempt_id,
-            authenticated=True,
-            inference_grant="weekly_allowance_exhausted",
-            effective_model_eligibility=[],
-            funding=funding,
-            reason_category=ReasonCategory.WAIT_FOR_RESET,
-            retry_action=RetryAction.WAIT_FOR_RESET,
-            ready=False,
-            requested_role=role,
-            requested_model=model,
-            requested_tier=tier,
-            account_generation=updated.account_generation,
-            organization_id=org_id,
-            shared_sdk_logout_scope=dict(SHARED_SDK_LOGOUT_SCOPE),
+        return (
+            FinalAuthEvent(
+                operation=operation,
+                provider=AuthProvider.SYNTH,
+                attempt_id=attempt_id,
+                authenticated=True,
+                inference_grant="weekly_allowance_exhausted",
+                effective_model_eligibility=[],
+                funding=funding,
+                reason_category=ReasonCategory.WAIT_FOR_RESET,
+                retry_action=RetryAction.WAIT_FOR_RESET,
+                ready=False,
+                requested_role=role,
+                requested_model=model,
+                requested_tier=tier,
+                account_generation=updated.account_generation,
+                organization_id=org_id,
+                shared_sdk_logout_scope=dict(SHARED_SDK_LOGOUT_SCOPE),
+            ),
+            None,
         )
 
     ready, final_models, reason, action = evaluate_model_eligibility(
@@ -415,23 +504,101 @@ def _finalize_synth_post_oauth(
         eligible_models=eligible_models,
         funding=funding,
     )
+    return (
+        FinalAuthEvent(
+            operation=operation,
+            provider=AuthProvider.SYNTH,
+            attempt_id=attempt_id,
+            authenticated=True,
+            inference_grant=grant,
+            effective_model_eligibility=final_models,
+            funding=funding,
+            reason_category=reason,
+            retry_action=action,
+            ready=ready,
+            requested_role=role,
+            requested_model=model or INKLING,
+            requested_tier=tier or "standard",
+            account_generation=updated.account_generation,
+            organization_id=org_id,
+            shared_sdk_logout_scope=dict(SHARED_SDK_LOGOUT_SCOPE),
+        ),
+        list(eligible_models),
+    )
+
+
+def _side_route_paid_refusal(
+    *,
+    request: EnsureRequest,
+    generation: int,
+    organization_id: str | None,
+    coalesced: bool = False,
+) -> FinalAuthEvent:
     return FinalAuthEvent(
-        operation=operation,
+        operation=AuthOperation.ENSURE,
         provider=AuthProvider.SYNTH,
-        attempt_id=attempt_id,
         authenticated=True,
-        inference_grant=grant,
-        effective_model_eligibility=final_models,
-        funding=funding,
-        reason_category=reason,
-        retry_action=action,
-        ready=ready,
-        requested_role=role,
-        requested_model=model or INKLING,
-        requested_tier=tier or "standard",
-        account_generation=updated.account_generation,
-        organization_id=org_id,
-        shared_sdk_logout_scope=dict(SHARED_SDK_LOGOUT_SCOPE),
+        inference_grant="side_route_paid_opt_in_refused",
+        effective_model_eligibility=[],
+        funding=FundingKind.SYNTH_PAID,
+        reason_category=ReasonCategory.SELECT_ELIGIBLE_ORG,
+        retry_action=RetryAction.SELECT_ORG,
+        ready=False,
+        requested_role=request.role,
+        requested_model=request.model,
+        requested_tier=request.tier,
+        account_generation=generation,
+        organization_id=organization_id,
+        coalesced=coalesced,
+    )
+
+
+def _project_ensured_for_caller(
+    event: FinalAuthEvent,
+    raw_eligible_models: list[str] | None,
+    *,
+    request: EnsureRequest,
+    coalesced: bool,
+) -> FinalAuthEvent:
+    """Re-evaluate paid-opt-in policy and model eligibility for this caller's exact request."""
+    if event.authenticated and event.inference_grant == "verified":
+        if request.role in SIDE_ROLES and event.funding is FundingKind.SYNTH_PAID:
+            return _side_route_paid_refusal(
+                request=request,
+                generation=event.account_generation,
+                organization_id=event.organization_id,
+                coalesced=coalesced,
+            )
+        models_pool = raw_eligible_models if raw_eligible_models is not None else event.effective_model_eligibility
+        ready, models, reason, action = evaluate_model_eligibility(
+            provider=AuthProvider.SYNTH,
+            role=request.role,
+            model=request.model,
+            tier=request.tier,
+            authenticated=True,
+            inference_grant="verified",
+            eligible_models=models_pool,
+            funding=event.funding,
+        )
+        return event.model_copy(
+            update={
+                "effective_model_eligibility": models,
+                "reason_category": reason,
+                "retry_action": action,
+                "ready": ready,
+                "requested_role": request.role,
+                "requested_model": request.model or INKLING,
+                "requested_tier": request.tier or "standard",
+                "coalesced": coalesced,
+            }
+        )
+    return event.model_copy(
+        update={
+            "requested_role": request.role,
+            "requested_model": request.model,
+            "requested_tier": request.tier,
+            "coalesced": coalesced,
+        }
     )
 
 
@@ -477,30 +644,26 @@ def ensure_synth(
             organization_id=state.organization_id,
         )
 
-    effective_paid = bool(request.allow_paid and request.role not in SIDE_ROLES)
-    refresh_key = (AuthProvider.SYNTH.value, profile.oauth_base, profile.name)
+    # Evaluate caller-specific local paid-opt-in restriction before coalescing so side roles
+    # never poison concurrent core callers or inherit a core caller's paid readiness.
+    own_record, own_meta = call_with_sdk(ports.own_lease, sdk)
+    if own_record is not None and own_meta.get("paid_opt_in") is True and request.role in SIDE_ROLES:
+        return _side_route_paid_refusal(
+            request=request,
+            generation=state.account_generation,
+            organization_id=state.organization_id,
+        )
 
-    def _run() -> FinalAuthEvent:
-        record, meta = ports.own_lease()
-        if record is not None and meta.get("paid_opt_in") is True and request.role in SIDE_ROLES:
-            return FinalAuthEvent(
-                operation=AuthOperation.ENSURE,
-                provider=AuthProvider.SYNTH,
-                authenticated=True,
-                inference_grant="side_route_paid_opt_in_refused",
-                effective_model_eligibility=[],
-                funding=FundingKind.SYNTH_PAID,
-                reason_category=ReasonCategory.SELECT_ELIGIBLE_ORG,
-                retry_action=RetryAction.SELECT_ORG,
-                ready=False,
-                requested_role=request.role,
-                requested_model=request.model,
-                requested_tier=request.tier,
-                account_generation=state.account_generation,
-                organization_id=state.organization_id,
-            )
+    effective_paid = bool(request.allow_paid and request.role not in SIDE_ROLES)
+    refresh_key = (
+        AuthProvider.SYNTH.value,
+        profile.oauth_base,
+        f"{profile.name}:{'paid' if effective_paid else 'free'}:{'acct' if request.respect_account_only else 'enroll'}",
+    )
+
+    def _run() -> tuple[FinalAuthEvent, list[str] | None]:
         try:
-            _, lease_info = ports.active_lease(include_model_catalog=True)
+            _, lease_info = call_with_sdk(ports.active_lease, sdk, include_model_catalog=True)
             eligible = synth_lease_model_ids(lease_info)
             funding = (
                 FundingKind.SYNTH_PAID if lease_info.get("paid_opt_in") is True else FundingKind.SYNTH_FREE
@@ -517,21 +680,24 @@ def ensure_synth(
                 eligible_models=eligible,
                 funding=funding,
             )
-            return FinalAuthEvent(
-                operation=AuthOperation.ENSURE,
-                provider=AuthProvider.SYNTH,
-                authenticated=True,
-                inference_grant="verified",
-                effective_model_eligibility=models,
-                funding=funding,
-                reason_category=reason,
-                retry_action=action,
-                ready=ready,
-                requested_role=request.role,
-                requested_model=request.model or INKLING,
-                requested_tier=request.tier or "standard",
-                account_generation=store.read(AuthProvider.SYNTH).account_generation,
-                organization_id=org_id,
+            return (
+                FinalAuthEvent(
+                    operation=AuthOperation.ENSURE,
+                    provider=AuthProvider.SYNTH,
+                    authenticated=True,
+                    inference_grant="verified",
+                    effective_model_eligibility=models,
+                    funding=funding,
+                    reason_category=reason,
+                    retry_action=action,
+                    ready=ready,
+                    requested_role=request.role,
+                    requested_model=request.model or INKLING,
+                    requested_tier=request.tier or "standard",
+                    account_generation=store.read(AuthProvider.SYNTH).account_generation,
+                    organization_id=org_id,
+                ),
+                list(eligible),
             )
         except AdapterError as error:
             if error.kind.base not in ("shoal_inference_grant_required", *EXPIRED_SESSION_CODES):
@@ -541,28 +707,31 @@ def ensure_synth(
                     uncertain=error.uncertain,
                     reason_category=error.reason_category,
                 )
-                return FinalAuthEvent(
-                    operation=AuthOperation.ENSURE,
-                    provider=AuthProvider.SYNTH,
-                    authenticated=error.kind.status != 401,
-                    inference_grant=error.code,
-                    effective_model_eligibility=[],
-                    funding=FundingKind.NONE,
-                    reason_category=reason,
-                    core_reason_category=error.reason_category,
-                    request_id=error.request_id,
-                    retry_action=action,
-                    ready=False,
-                    requested_role=request.role,
-                    requested_model=request.model,
-                    requested_tier=request.tier,
-                    account_generation=store.read(AuthProvider.SYNTH).account_generation,
-                    organization_id=state.organization_id,
+                return (
+                    FinalAuthEvent(
+                        operation=AuthOperation.ENSURE,
+                        provider=AuthProvider.SYNTH,
+                        authenticated=error.kind.status != 401,
+                        inference_grant=error.code,
+                        effective_model_eligibility=[],
+                        funding=FundingKind.NONE,
+                        reason_category=reason,
+                        core_reason_category=error.reason_category,
+                        request_id=error.request_id,
+                        retry_action=action,
+                        ready=False,
+                        requested_role=request.role,
+                        requested_model=request.model,
+                        requested_tier=request.tier,
+                        account_generation=store.read(AuthProvider.SYNTH).account_generation,
+                        organization_id=state.organization_id,
+                    ),
+                    None,
                 )
 
         if effective_paid:
-            return _ensure_paid(profile, store, ports, state.account_generation, request)
-        return _finalize_synth_post_oauth(
+            return _ensure_paid_with_models(profile, store, ports, sdk, state.account_generation, request)
+        return _finalize_synth_post_oauth_with_models(
             profile,
             store,
             coalescer,
@@ -578,17 +747,18 @@ def ensure_synth(
             tier=request.tier,
         )
 
-    event, coalesced = coalescer.coalesce_refresh(refresh_key, _run)
-    return event.model_copy(update={"coalesced": coalesced})
+    (event, raw_eligible), coalesced = coalescer.coalesce_refresh(refresh_key, _run)
+    return _project_ensured_for_caller(event, raw_eligible, request=request, coalesced=coalesced)
 
 
-def _ensure_paid(
+def _ensure_paid_with_models(
     profile: AuthProfile,
     store: AccountGenerationStore,
     ports: AuthSessionPorts,
+    sdk: Any,
     expected_generation: int,
     request: EnsureRequest,
-) -> FinalAuthEvent:
+) -> tuple[FinalAuthEvent, list[str] | None]:
     try:
         committed, enrolled, updated = store.commit_under_lock(
             AuthProvider.SYNTH,
@@ -597,7 +767,9 @@ def _ensure_paid(
             expected_org_id=None,
             new_org_id=None,
             account_only_consent=False,
-            commit_fn=lambda: ports.enroll_paid(account.DEFAULT_INFERENCE_CEILING_MICROS, renew=False),
+            commit_fn=lambda: call_with_sdk(
+                ports.enroll_paid, sdk, account.DEFAULT_INFERENCE_CEILING_MICROS, renew=False
+            ),
         )
     except AdapterError as error:
         reason, action = classify_error(
@@ -606,34 +778,40 @@ def _ensure_paid(
             uncertain=error.uncertain,
             reason_category=error.reason_category,
         )
-        return FinalAuthEvent(
-            operation=AuthOperation.ENSURE,
-            provider=AuthProvider.SYNTH,
-            authenticated=True,
-            inference_grant=error.code,
-            effective_model_eligibility=[],
-            funding=FundingKind.NONE,
-            reason_category=reason,
-            core_reason_category=error.reason_category,
-            request_id=error.request_id,
-            retry_action=action,
-            ready=False,
-            requested_role=request.role,
-            requested_model=request.model,
-            requested_tier=request.tier,
-            account_generation=store.read(AuthProvider.SYNTH).account_generation,
+        return (
+            FinalAuthEvent(
+                operation=AuthOperation.ENSURE,
+                provider=AuthProvider.SYNTH,
+                authenticated=True,
+                inference_grant=error.code,
+                effective_model_eligibility=[],
+                funding=FundingKind.NONE,
+                reason_category=reason,
+                core_reason_category=error.reason_category,
+                request_id=error.request_id,
+                retry_action=action,
+                ready=False,
+                requested_role=request.role,
+                requested_model=request.model,
+                requested_tier=request.tier,
+                account_generation=store.read(AuthProvider.SYNTH).account_generation,
+            ),
+            None,
         )
     if not committed:
-        return failed_event(
-            AuthOperation.ENSURE,
-            AuthProvider.SYNTH,
-            role=request.role,
-            model=request.model,
-            tier=request.tier,
-            generation=updated.account_generation,
-            reason=ReasonCategory.REVOKED,
-            inference_grant="discarded_stale",
-            discarded_stale=True,
+        return (
+            failed_event(
+                AuthOperation.ENSURE,
+                AuthProvider.SYNTH,
+                role=request.role,
+                model=request.model,
+                tier=request.tier,
+                generation=updated.account_generation,
+                reason=ReasonCategory.REVOKED,
+                inference_grant="discarded_stale",
+                discarded_stale=True,
+            ),
+            None,
         )
     eligible = synth_lease_model_ids(enrolled if isinstance(enrolled, Mapping) else {})
     ready, models, reason, action = evaluate_model_eligibility(
@@ -646,21 +824,36 @@ def _ensure_paid(
         eligible_models=eligible,
         funding=FundingKind.SYNTH_PAID,
     )
-    return FinalAuthEvent(
-        operation=AuthOperation.ENSURE,
-        provider=AuthProvider.SYNTH,
-        authenticated=True,
-        inference_grant="verified",
-        effective_model_eligibility=models,
-        funding=FundingKind.SYNTH_PAID,
-        reason_category=reason,
-        retry_action=action,
-        ready=ready,
-        requested_role=request.role,
-        requested_model=request.model or INKLING,
-        requested_tier=request.tier or "standard",
-        account_generation=updated.account_generation,
+    return (
+        FinalAuthEvent(
+            operation=AuthOperation.ENSURE,
+            provider=AuthProvider.SYNTH,
+            authenticated=True,
+            inference_grant="verified",
+            effective_model_eligibility=models,
+            funding=FundingKind.SYNTH_PAID,
+            reason_category=reason,
+            retry_action=action,
+            ready=ready,
+            requested_role=request.role,
+            requested_model=request.model or INKLING,
+            requested_tier=request.tier or "standard",
+            account_generation=updated.account_generation,
+        ),
+        list(eligible),
     )
+
+
+def _ensure_paid(
+    profile: AuthProfile,
+    store: AccountGenerationStore,
+    ports: AuthSessionPorts,
+    sdk: Any,
+    expected_generation: int,
+    request: EnsureRequest,
+) -> FinalAuthEvent:
+    event, _ = _ensure_paid_with_models(profile, store, ports, sdk, expected_generation, request)
+    return event
 
 
 def signed_out_event(
@@ -735,7 +928,7 @@ def sign_out_synth(
             except Exception:  # noqa: BLE001 - without a usable bearer the leases end here, not at the server
                 logout_base = logout_bearer = None
 
-        removed = ports.forget_leases(base=logout_base, bearer=logout_bearer)
+        removed = call_with_sdk(ports.forget_leases, sdk, base=logout_base, bearer=logout_bearer)
         retired = retire(sdk.token_path(), lambda: (logout_base, logout_bearer))
         if stored:
             try:

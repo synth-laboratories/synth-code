@@ -9,6 +9,8 @@ use super::Kind;
 pub(super) const SCHEMA_V2: &str = "synth.trace-stream-event.v2";
 /// A namespaced run snapshot kind (`hillclimb:progress`); its body may name the `lifecycle`.
 const PROGRESS_SUFFIX: &str = ":progress";
+/// The worker of a job reports on it with this (`job_glyph.py`).
+const JOB_STATUS: &str = "synth-code:job_status";
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Row {
@@ -29,7 +31,9 @@ pub(super) enum Class {
     /// A lifecycle fact, journaled one for one.
     Lifecycle { kind: Kind, ids: Value, values: Value },
     /// A measurement sample, folded into its name's window. `None` is an unavailable value.
-    Metric { name: String, value: Option<f64> },
+    Metric { name: String, value: Option<f64>, unit: Option<String> },
+    /// How far a job's own output says it is, as its worker read it.
+    Counted { completed: f64, total: f64 },
     /// A run-subject `*:progress` snapshot naming the run's `lifecycle` (lane:advfail).
     Progress { lifecycle: String },
     /// The producer finalized the run subject: the source has ended.
@@ -95,10 +99,20 @@ impl Row {
             "judgment" => lifecycle(Kind::Judgment, self.ids(&[("attempt", "attempt")]), judged(&self.field("value"))),
             "measurement" => match self.body.get("name").and_then(Value::as_str) {
                 Some(name) if !name.is_empty() => {
-                    Class::Metric { name: name.to_owned(), value: measured(&self.field("value")) }
+                    let value = self.field("value");
+                    let unit = value.get("unit").and_then(Value::as_str)
+                        .filter(|unit| !unit.is_empty() && unit.len() <= engine_core::limits::GLYPH_UNIT_BYTES_MAX && !unit.chars().any(char::is_control));
+                    Class::Metric { name: name.to_owned(), value: measured(&value), unit: unit.map(str::to_owned) }
                 }
                 _ => Class::Skipped,
             },
+            JOB_STATUS => {
+                let count = |name| self.body.get("progress")?.get(name)?.as_f64().filter(|count| count.is_finite());
+                match (count("completed"), count("total")) {
+                    (Some(completed), Some(total)) => Class::Counted { completed, total },
+                    _ => Class::Skipped,
+                }
+            }
             "finalize" if self.subject == self.run_id => Class::Ended,
             kind if kind.ends_with(PROGRESS_SUFFIX) && self.subject == self.run_id => {
                 match self.body.get("lifecycle").and_then(Value::as_str) {

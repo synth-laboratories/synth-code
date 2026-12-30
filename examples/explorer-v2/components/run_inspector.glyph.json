@@ -1,0 +1,25 @@
+{
+  "strategy": "component.detail_v1",
+  "inputs": {
+    "rows": "experiments.v1",
+    "selected_runs": "experiment_refs.v1"
+  },
+  "outputs": {
+    "focus": "focus.v1"
+  },
+  "config": {
+    "fields": [
+      "status",
+      "reason",
+      "attempt",
+      "seed",
+      "reward"
+    ],
+    "slot": "inspector.tabs",
+    "contract": 1,
+    "input": "selected.final_metrics.v1",
+    "events": [
+      "focus"
+    ]
+  }
+}

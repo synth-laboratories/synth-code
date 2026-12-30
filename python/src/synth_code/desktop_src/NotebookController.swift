@@ -3,7 +3,7 @@ import AppKit
 import WebKit
 
 @MainActor
-final class NotebookController: NSObject, NSSplitViewDelegate {
+final class NotebookController: NSObject {
   let workspace: NotebookWorkspace
   let service: NotebookService
   let state: NotebookLocalState
@@ -17,7 +17,8 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
   private weak var returnFocus: NSResponder?
   let documentSplit = NSSplitView()
   let pdf = NotebookPDFPane()
-  private var documentSplitUpdating = false
+  /// The app itself moves the divider: that is no choice of the person's. Used by `NotebookDocumentSplit.swift`.
+  var documentSplitUpdating = false
   private let edits = DispatchQueue(label:"synth.notebook.edits",qos:.userInitiated)
   private let operations = OperationQueue()
   private let html: String
@@ -30,6 +31,7 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
   private var pendingCheck = false
   var leanWatch: NotebookLeanWatch?
   private var lastNotice: String?
+  private let chooser = NotebookFileChooser()
   /// What the panels show as chosen. Only this is matched or written to a file.
   private(set) var shownSelection: NotebookSelection?
   private(set) var notebookPendingCount = 0
@@ -37,14 +39,24 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
   var totalPendingCount: Int { max(0, notebookPendingCount) + max(0, externalPendingCount) }
   var activeWorkingDirectory: String? { overview?["working_directory"] as? String ?? workspace.project }
   var onProjectChanged: ((_ notebookPath: String, _ workingDirectory: String, _ projectID: String, _ title: String) -> Void)?
-  var onProjectBound: (() -> Void)?
+  var canBindWorkspace: ((_ workingDirectory: String) -> Bool)?
+  var onProjectBound: (() -> Void)?, onSourcesChanged: (() -> Void)?
   var onNotebookPendingChanged: ((Int) -> Void)?
   /// The write-up page was given this draft. The last argument draws it again.
   var onWriteupDraft: ((_ root: String, _ question: String?, _ review: NotebookObject?, _ redraw: @escaping () -> Void) -> Void)?
   var onNotebookAskToAgent: ((_ context: NotebookObject, _ instruction: String?) -> Void)?
   var onCodingTreeCommand: ((_ action: String, _ id: String?) -> Bool)?
   var onOpenInboxRequested: (() -> Bool)?
+  var onRun: ((_ params: NotebookObject, _ project: String, _ id: String, _ generation: String) -> NotebookRunPresentation?)?
   var currentID: String? { overview?["id"] as? String }
+  var indexedFiles: [String] { overview?["files"] as? [String] ?? [] }
+
+  /// Only the worker's terminal snapshot can say that an inventory is ready or partial.
+  var inventorySummary: String {
+    guard let files = overview?["files"] as? [String] else { return currentID == nil ? "No project" : "Unavailable" }
+    let count = files.count == 1 ? "1 file" : "\(files.count) files"
+    return overview?["inventory_limited"] as? Bool == true ? count + " · Partial" : count + " · Ready"
+  }
   private var panels: [NotebookPanel] { [agents, inspector].compactMap { $0 } }
 
   init(window: NSWindow, service: NotebookService, coding: NSView? = nil) throws {
@@ -84,6 +96,7 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
         DispatchQueue.main.async { completion(result) }
       }
     }
+    workspace.images.ask(for: workspace) { [weak self] in self?.submit($0, $1, completion: $2) }
     workspace.onModeChanged = { [weak self] mode in
       guard let self, mode != .notebook, self.agentDocked else { return }
       self.workspace.setInspectorVisible(false)
@@ -115,18 +128,35 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
     activityTimer = Timer.scheduledTimer(withTimeInterval:1.5,repeats:true) { [weak self] _ in
       Task { @MainActor in self?.checkActivity() }
     }
+    #if SYNTH_DEVELOPMENT_CONTROL
+    development.start()
+    #endif
   }
+
+  #if SYNTH_DEVELOPMENT_CONTROL
+  private lazy var development = DevelopmentControl(
+    folder: service.owner, window: { [weak self] in self?.window },
+    current: { [weak self] in self.flatMap { DevelopmentView(rawValue: $0.workspace.mode.rawValue) } ?? .agents },
+    show: { [weak self] view in
+      guard let self else { return false }
+      if let mode = NotebookMode(rawValue: view.rawValue) { workspace.setMode(mode) } else {
+        guard currentID != nil else { return false }
+        if workspace.mode == .agents { workspace.setMode(.notebook) }
+        research(view.rawValue, patch: view == .inbox ? ["allProjects": false] : [:])
+      }
+      return true
+    })
+  #endif
 
   func start(defaultNewProjectMode: NotebookMode? = nil) {
     let args = CommandLine.arguments
-    if let index = args.firstIndex(of:"--notebook-project"), args.indices.contains(index+1) {
-      open(args[index+1],action:"project/open")
-    } else if !openLast() {
-      let path = service.library.appendingPathComponent("Personal").path
-      let exists = FileManager.default.fileExists(atPath:path)
-      open(path,action: exists ? "project/overview":"project/create",
-           initialMode: exists ? nil : defaultNewProjectMode)
-    }
+    if let i = args.firstIndex(of:"--notebook-project"), args.indices.contains(i+1) { open(args[i+1], action:"project/open"); return }
+    #if SYNTH_NOTEBOOK
+    if openLast() { return }
+    #endif
+    let path = service.library.appendingPathComponent("Personal").path
+    let exists = FileManager.default.fileExists(atPath: path)
+    open(path, action: exists ? "project/overview" : "project/create", initialMode: exists ? nil : defaultNewProjectMode)
   }
 
   func setExternalPendingCount(_ count: Int) {
@@ -180,22 +210,64 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
 
   private func submit(_ project: String, _ request: NotebookObject,
     completion: @escaping (Result<NotebookObject,Error>) -> Void) {
+    submit(project, request, inventoryProgress: nil, completion: completion)
+  }
+
+  private func submit(_ project: String, _ request: NotebookObject,
+    inventoryProgress: ((NotebookInventoryProgress) -> Void)?,
+    completion: @escaping (Result<NotebookObject,Error>) -> Void) {
     let runtime = service
+    let bytes: Data
+    do { bytes = try JSONSerialization.data(withJSONObject: request) }
+    catch { completion(.failure(error)); return }
+    let publish: @MainActor @Sendable (NotebookInventoryProgress) -> Void = { inventoryProgress?($0) }
+    let finish: @MainActor @Sendable (Result<NotebookObject, Error>) -> Void = { completion($0) }
+    let tracksProgress = inventoryProgress != nil
     operations.addOperation {
-      let result = Result { try runtime.run(project,request:request) }
-      DispatchQueue.main.async { completion(result) }
+      let report: (NotebookInventoryProgress) -> Void = { progress in
+        DispatchQueue.main.async { publish(progress) }
+      }
+      let result = Result {
+        guard let local = try JSONSerialization.jsonObject(with: bytes) as? NotebookObject else {
+          throw NotebookService.Refusal(code: "invalid_request")
+        }
+        return try runtime.run(project, request: local, inventoryProgress: tracksProgress ? report : nil)
+      }
+      Task { @MainActor in finish(result) }
+    }
+  }
+  #if SYNTH_NOTEBOOK
+  func inspectCell(_ project: String, id: String, action: String, digest: String, stop: Bool,
+                   completion: @escaping (Result<NotebookObject, Error>) -> Void) {
+    let operation = stop ? "experiment/cell_cancel" : "experiment/cell_progress"
+    let scope = ["action_id": action, "approval_digest": digest]
+    submit(project, ["action": operation, "project_id": id, "params": scope], completion: completion)
+  }
+  #endif
+
+  func createWorkflow(projectID: String, template: String, title: String,
+                      completion: @escaping (Result<String, Error>) -> Void) {
+    guard currentID == projectID, let project = workspace.project else {
+      completion(.failure(NotebookBridge.Failure.refused("project_changed")))
+      return
+    }
+    let params = ["template": template, "title": title]
+    submit(project, ["action": "workflow/create", "project_id": projectID, "params": params]) { result in
+      completion(result.flatMap { response in
+        guard let saved = response["workflow"] as? NotebookObject,
+              saved["project_id"] as? String == projectID,
+              saved["template"] as? String == template,
+              let id = saved["workflow_id"] as? String, !id.isEmpty
+        else { return .failure(NotebookBridge.Failure.unconfirmed) }
+        return .success(id)
+      })
     }
   }
 
-  var recentProjects: [NotebookRecentProject] {
-    guard let bytes = state.data(forKey:"notebook.recent-projects.v1"),
-      let items = try? JSONDecoder().decode([NotebookRecentProject].self,from:bytes)
-    else { return [] }
-    return items
-  }
-
   private func bindProject(_ project: NotebookRecentProject, pages: [NotebookObject]) {
-    let recent = [project] + recentProjects.filter { $0.path != project.path }.prefix(15)
+    let recent = [project] + recentProjects.filter {
+      $0.path != project.path && ($0.id != project.id || FileManager.default.fileExists(atPath: $0.path))
+    }.prefix(15)
     if let data = try? JSONEncoder().encode(recent) {
       state.set(data,forKey:"notebook.recent-projects.v1")
     }
@@ -213,9 +285,7 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
     case "open","create","example": projectCommand(action)
     case "page":
       if let id { workspace.navigate(pageID:id) }
-    case "today":
-      if workspace.mode == .agents { workspace.setMode(.notebook) }
-      workspace.goToToday()
+    case "today": workspace.goToToday()
     case "new-page":
       if workspace.mode == .agents { workspace.setMode(.notebook) }
       workspace.createPageWhenReady()
@@ -230,29 +300,56 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
 
   func open(_ path: String, action: String, initialMode: NotebookMode? = nil,
             expectedID: String? = nil, showThread: String? = nil, showInbox: Bool = false,
-            notifyHost: Bool = true, refused: (() -> Void)? = nil) {
+            notifyHost: Bool = true, relink: (former: String, selected: String)? = nil,
+            refused: (() -> Void)? = nil) {
     guard path.hasPrefix("/") else { workspace.showNotice("Absolute project path required"); return }
+    guard (action == "project/relink") == (relink != nil), relink == nil || expectedID != nil else {
+      refused?()
+      return
+    }
     let token = UUID()
     opening = token
+    workspace.chrome.inventoryProgress = nil
+    workspace.chrome.preparingProject = URL(fileURLWithPath: path).lastPathComponent
     var request: NotebookObject = ["action":action]
     if let expectedID { request["project_id"] = expectedID }
-    submit(path,request) { [weak self] result in
+    if let relink {
+      request["params"] = ["former": relink.former, "selected": relink.selected]
+    }
+    let progress: (NotebookInventoryProgress) -> Void = { [weak self] count in
+      guard let self, token == self.opening, self.workspace.chrome.preparingProject != nil else { return }
+      self.workspace.chrome.inventoryProgress = count
+    }
+    submit(path, request, inventoryProgress: NotebookInventoryProgress.actions.contains(action) ? progress : nil) {
+      [weak self] result in
       guard let self, token == self.opening else { return }
+      defer { if token == self.opening { self.workspace.chrome.preparingProject = nil } }
       do {
         let overview = try result.get()
-        guard let title = overview["title"] as? String, let projectID = overview["id"] as? String else {
+        guard let title = overview["title"] as? String, let projectID = overview["id"] as? String,
+              expectedID == nil || projectID == expectedID else {
           throw NotebookService.Refusal(code:"invalid_project")
         }
-        self.pdf.dismiss()
-        self.undockConversation()
-        (self.returnFocus, self.leanWatch, self.generation) = (nil, nil, UUID().uuidString)
-        self.overview = overview
         let resolved = overview["path"] as? String ?? path
         let workingDirectory = overview["working_directory"] as? String ?? resolved
+        if notifyHost, self.canBindWorkspace?(workingDirectory) == false {
+          self.workspace.chrome.history.observe("Project", "Unchanged")
+          self.workspace.showNotice("Project unchanged · current thread still attached")
+          return
+        }
+        guard token == self.opening else { return }
+        self.pdf.dismiss()
+        self.undockConversation()
+        if self.workspace.inspectorView is NotebookRunPresentation {
+          self.workspace.setInspector(self.inspector.webView)
+        }
+        (self.returnFocus, self.leanWatch, self.generation) = (nil, nil, UUID().uuidString)
+        self.overview = overview
+        self.workspace.chrome.history.observe("Project", self.inventorySummary)
         self.workspace.selectProject(resolved)
         self.state.rememberFolder(workingDirectory,of:resolved)
         self.community?.bind(project:projectID,path:resolved)
-        self.bindProject(NotebookRecentProject(id:projectID,title:title,path:resolved),
+        self.bindProject(NotebookRecentProject(id:projectID,title:title,path:resolved,workingDirectory:workingDirectory),
           pages:overview["pages"] as? [NotebookObject] ?? [])
         self.onProjectBound?()
         self.window.title = title + "  ·  Synth Code"
@@ -270,10 +367,14 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
         self.lastUpdate = []
         self.checkActivity(force:true)
       } catch {
+        self.workspace.chrome.history.observe("Project", "Unavailable")
         if let refused { return refused() }
         self.lastNotice = error.localizedDescription
         self.workspace.showNotice(error.localizedDescription)
-        if self.overview == nil { self.panels.forEach { self.bind($0) } }
+        if self.overview == nil {
+          self.workspace.projectTree.showNotebookFailure(error.localizedDescription)
+          self.panels.forEach { self.bind($0) }
+        }
         else { self.panels.forEach { $0.send(["type":"notice","generation":self.generation,
           "message":error.localizedDescription]) } }
       }
@@ -298,6 +399,7 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
   func research(_ name: String, selection: NotebookSelection? = nil, patch: NotebookObject = [:]) {
     if name == "inbox", patch.isEmpty, onOpenInboxRequested?() == true { return }
     guard currentID != nil else { return }
+    if name == NotebookWorkspace.authorsCommand { workspace.toggleAuthors(); return }
     var args = patch
     if name == "ask", let selected = selection, let id = selected.blockID, !selected.text.isEmpty {
       var context: NotebookObject = ["kind":"block","target_id":id,"revision":selected.revision,
@@ -338,32 +440,14 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
       return
     }
     undockConversation()
+    if workspace.inspectorView !== inspector.webView { workspace.setInspector(inspector.webView) }
     workspace.setInspectorVisible(true)
     inspector.send(["type":"show","generation":generation,"name":name,"patch":args,"selection":selectionData(selection)])
     if name == "palette" { window.makeFirstResponder(inspector.webView) }
   }
 
   private func choose(_ kind: String, suggested: String, completion: @escaping (String?) -> Void) {
-    let panel: NSSavePanel
-    switch kind {
-    case "open-file", "open-folder":
-      let openPanel = NSOpenPanel()
-      openPanel.canChooseFiles = kind == "open-file"
-      openPanel.canChooseDirectories = kind == "open-folder"
-      openPanel.allowsMultipleSelection = false
-      openPanel.resolvesAliases = false
-      panel = openPanel
-    case "save-file", "new-folder":
-      panel = NSSavePanel()
-      panel.nameFieldStringValue = (suggested as NSString).lastPathComponent
-      panel.canCreateDirectories = true
-      if kind == "new-folder" { panel.prompt = "Create" }
-    default: completion(nil); return
-    }
-    panel.directoryURL = service.library
-    panel.beginSheetModal(for:window) { response in
-      completion(response == .OK ? panel.url?.standardizedFileURL.path:nil)
-    }
+    chooser.choose(kind, suggested: suggested, library: service.library, window: window, completion: completion)
   }
 
   func projectCommand(_ command: String) {
@@ -374,7 +458,7 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
       NSWorkspace.shared.open([URL(fileURLWithPath:path,isDirectory:true)],
         withApplicationAt:URL(fileURLWithPath:"/System/Applications/Utilities/Terminal.app"),
         configuration:NSWorkspace.OpenConfiguration()) { [weak self] _, error in
-          if error != nil { DispatchQueue.main.async { self?.workspace.showNotice("Terminal unavailable") } }
+          if error != nil { DispatchQueue.main.async { [weak self] in self?.workspace.showNotice("Terminal unavailable") } }
         }
       return
     }
@@ -403,32 +487,43 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
     case "community":
       handleCommunityMessage(sender, fence: fence, message: message, reply: reply); return
     case "repository":
-      handleRepositoryMessage(sender, id: id, fence: fence, message: message, reply: reply); return
+      handleRepositoryMessage(sender, id: id, folder: path, fence: fence, message: message, reply: reply); return
     case "request":
       guard let action = message["action"] as? String, let params = message["params"] as? NotebookObject,
-        !["project/create","project/initialize","project/example","project/open"].contains(action) else {
+        !["project/create","project/initialize","project/example","project/open","project/relink"].contains(action) else {
         reply(["error":"invalid_action"]); return
       }
-      submit(path,["action":action,"params":params,"project_id":id]) { [weak self] result in
+      if workspace.waitsForText(action) { reply(["error":"unsaved_text"]); return }
+      let run = action == "experiment/cell_run" && sender === inspector
+        ? onRun?(params, path, id, fence) : nil
+      submit(path,["action":action,"params":params,"project_id":id]) { [weak self, weak run] result in
         guard let self, self.generation == fence else { reply(["error":"project_changed"]); return }
         switch result {
         case .success(let data):
-          if action == "project/overview" { self.overview = data; self.moveLeanWatch() }
+          if let run, self.workspace.inspectorView === run { run.observe(data) }
+          if action == "project/overview" {
+            self.overview = data
+            if self.workspace.chrome.preparingProject == nil {
+              self.workspace.chrome.history.observe("Project", self.inventorySummary)
+            }
+            self.moveLeanWatch()
+          }
           if action == "handoff/export" { self.repository?.exported(data,project:id) }
+          self.workspace.pageRestored(action, data)
           reply(["data":data])
           if let draft = NotebookShownDraft(action: action, params: params, data: data) {
             self.onWriteupDraft?(path, draft.question, draft.review) { [weak sender] in
               sender?.send(["type":"writeup","generation":fence])
             }
           }
-          if ["agent/dispatch","agent/stop","threads/decide","review/accept","review/undo",
-              "review/propose","review/reject","review/recover",
-              "roam/import","roam/undo","project/recover","experiment/plot_question",
+          if ["agent/dispatch","agent/stop","threads/decide","review/accept","review/undo","review/propose","review/reject","review/recover",
+              "theory/save_notes","roam/import","roam/undo","project/recover","experiment/plot_question",
               "access/review/decide","access/agent/complete","access/agent/scratch-complete",
-              "theory/save_notes"].contains(action) {
+              "theory/lock_statement","theory/unlock_statement","theory/record_adversarial"].contains(action) {
             self.checkActivity(force:true)
-          }
+          } else if NotebookStanding.changedBy.contains(action) { self.workspace.reloadIfClean() }
         case .failure(let error):
+          if let run, self.workspace.inspectorView === run { run.onResults?() }
           reply((error as? NotebookService.Refusal)?.reply ?? ["error":"local_action_unconfirmed"])
         }
       }
@@ -446,7 +541,7 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
       reply(["data":state.string(forKey:ownerKey) ?? ""])
       return
     case "changed":
-      checkActivity(force:true)
+      onSourcesChanged?(); checkActivity(force:true)
       for panel in panels where panel !== sender {
         panel.send(["type":"stale","generation":generation])
       }
@@ -463,8 +558,8 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
       if let focus = returnFocus { window.makeFirstResponder(focus) }
       returnFocus = nil
     case "close": workspace.setInspectorVisible(false)
-    case "mode":
-      if let mode = message["mode"] as? String { workspace.switchMode(mode) }
+    case "mode": if let mode = message["mode"] as? String { workspace.switchMode(mode) }
+    case "copy": workspace.copyFromPanel(message, project: id)
     case "show":
       if let name = message["name"] as? String {
         research(name,patch:message["patch"] as? NotebookObject ?? [:])
@@ -490,6 +585,9 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
       var context = (handoff["selection"] as? NotebookObject) ?? handoff
       if let locator = handoff["locator"] { context["locator"] = locator }
       if let digest = handoff["handoff_digest"] { context["handoff_digest"] = digest }
+      if context["kind"] as? String == "trial", let quote = message["trialQuote"] as? String, !quote.isEmpty {
+        context["excerpt"] = quote
+      }
       if let share = handoff["share"] as? NotebookObject { context["share"] = share }
       if let excerpt = handoff["excerpt"], context["excerpt"] == nil { context["excerpt"] = excerpt }
       handler(context, handoff["instruction"] as? String)
@@ -511,7 +609,24 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
       open(previous.path, action:"project/overview", expectedID:previous.id, showThread:threadID,
            showInbox:showInbox)
     case "project":
-      if let target = message["path"] as? String { open(target,action:"project/overview") }
+      guard let target = message["path"] as? String, target.hasPrefix("/"), !target.utf8.contains(0) else {
+        reply(["data": false]); return
+      }
+      let resolved = URL(fileURLWithPath: target).standardizedFileURL.resolvingSymlinksInPath().path
+      var isDirectory: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: resolved, isDirectory: &isDirectory), isDirectory.boolValue else {
+        reply(["data": false]); return
+      }
+      let libraryRoot = service.library.standardizedFileURL.resolvingSymlinksInPath().path
+      let inRecent = recentProjects.contains {
+        URL(fileURLWithPath: $0.path).standardizedFileURL.resolvingSymlinksInPath().path == resolved
+      }
+      let inChosen = chooser.contains(resolved)
+      let inLibrary = resolved == libraryRoot || resolved.hasPrefix(libraryRoot + "/")
+      guard inRecent || inChosen || inLibrary else {
+        reply(["data": false]); return
+      }
+      open(resolved, action: "project/overview")
     case "beside":
       if let page = message["pageID"] as? String {
         if workspace.mode == .agents { workspace.setMode(.notebook) }
@@ -523,6 +638,7 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
         workspace.navigate(pageID:page,blockID:message["blockID"] as? String)
         if workspace.bounds.width < 1000 { workspace.setInspectorVisible(false) }
       }
+    case "questionFile": questionFile(sender, message, fence, reply); return
     case "choose":
       choose(message["kind"] as? String ?? "", suggested:message["suggestedName"] as? String ?? "") {
         [weak self] selected in
@@ -573,23 +689,7 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
       ])
     case "fork":
       guard let project = workspace.project, let projectID = currentID else { return }
-      var params: NotebookObject = [
-        "thread_id": task.threadID,
-        "title": String(("Branch · " + task.title).prefix(220)),
-        "analyst": task.analyst,
-      ]
-      if !task.turnID.isEmpty && task.answer != nil {
-        params["turn_id"] = task.turnID
-      } else if let block = workspace.response?.blocks.first(where: { $0.id == task.blockID }),
-        let revision = workspace.state.revision
-      {
-        params["selection"] = [
-          "kind": "block",
-          "target_id": block.id,
-          "revision": revision,
-          "excerpt": block.text,
-        ]
-      } else {
+      guard let params = task.forkParameters(blocks: workspace.response?.blocks, revision: workspace.state.revision) else {
         workspace.showNotice("Select a saved block to fork")
         return
       }
@@ -677,123 +777,20 @@ final class NotebookController: NSObject, NSSplitViewDelegate {
       if case .failure = response { self?.lastUpdate = [] }
     }
   }
+}
 
-  func setPDFPaneVisible(_ visible: Bool) {
-    let wasUpdating = documentSplitUpdating
-    documentSplitUpdating = true
-    pdf.isHidden = !visible
-    if !visible { workspace.frame = documentSplit.bounds }
-    documentSplit.adjustSubviews()
-    // The divider is a layer of its own, and AppKit moves it only in a layout pass.
-    documentSplit.needsLayout = true
-    documentSplitUpdating = wasUpdating
-    if visible {
-      applyDocumentSplitRatio()
-    }
-  }
+/// The standalone editor receives the worker's reply even without an experiment pane.
+@MainActor
+protocol NotebookRunPresentation: AnyObject {
+  var onResults: (() -> Void)? { get }
+  func observe(_ receipt: NotebookObject)
+}
 
-  func applyDocumentSplitRatio() {
-    guard !pdf.isHidden else { return }
-    let width = documentSplit.bounds.width
-    let height = documentSplit.bounds.height
-    guard width > 0, height > 0 else { return }
-    let divider = documentSplit.dividerThickness
-    guard let lead = NotebookSplitGeometry.leadLength(
-      extent: width,
-      divider: divider,
-      ratio: workspace.effectiveDocumentSplitFraction,
-      fallback: NotebookSplitGeometry.defaultDocumentRatio,
-      minLeading: 260,
-      minTrailing: 240)
-    else { return }
-    let wasUpdating = documentSplitUpdating
-    documentSplitUpdating = true
-    workspace.frame = NSRect(x: 0, y: 0, width: lead, height: height)
-    pdf.frame = NSRect(
-      x: lead + divider, y: 0, width: max(0, width - lead - divider), height: height)
-    documentSplit.setPosition(lead, ofDividerAt: 0)
-    documentSplitUpdating = wasUpdating
-  }
-
-  func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
-    false
-  }
-
-  func splitView(_ splitView: NSSplitView, shouldHideDividerAt dividerIndex: Int) -> Bool {
-    splitView === documentSplit && pdf.isHidden
-  }
-
-  func splitView(
-    _ splitView: NSSplitView,
-    constrainMinCoordinate proposedMinimumPosition: CGFloat,
-    ofSubviewAt dividerIndex: Int
-  ) -> CGFloat {
-    guard splitView === documentSplit,
-      let bounds = NotebookSplitGeometry.coordinateBounds(
-        extent: splitView.bounds.width,
-        divider: splitView.dividerThickness,
-        minLeading: 260,
-        minTrailing: 240)
-    else { return proposedMinimumPosition }
-    return max(proposedMinimumPosition, bounds.min)
-  }
-
-  func splitView(
-    _ splitView: NSSplitView,
-    constrainMaxCoordinate proposedMaximumPosition: CGFloat,
-    ofSubviewAt dividerIndex: Int
-  ) -> CGFloat {
-    guard splitView === documentSplit,
-      let bounds = NotebookSplitGeometry.coordinateBounds(
-        extent: splitView.bounds.width,
-        divider: splitView.dividerThickness,
-        minLeading: 260,
-        minTrailing: 240)
-    else { return proposedMaximumPosition }
-    return min(proposedMaximumPosition, bounds.max)
-  }
-
-  func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
-    guard splitView === documentSplit else {
-      splitView.adjustSubviews()
-      return
-    }
-    let width = splitView.bounds.width
-    let height = splitView.bounds.height
-    guard width > 0, height > 0 else { return }
-    let wasUpdating = documentSplitUpdating
-    documentSplitUpdating = true
-    defer { documentSplitUpdating = wasUpdating }
-    if pdf.isHidden {
-      workspace.frame = splitView.bounds
-      return
-    }
-    let divider = splitView.dividerThickness
-    guard let lead = NotebookSplitGeometry.leadLength(
-      extent: width,
-      divider: divider,
-      ratio: workspace.effectiveDocumentSplitFraction,
-      fallback: NotebookSplitGeometry.defaultDocumentRatio,
-      minLeading: 260,
-      minTrailing: 240)
-    else { return }
-    workspace.frame = NSRect(x: 0, y: 0, width: lead, height: height)
-    pdf.frame = NSRect(
-      x: lead + divider, y: 0, width: max(0, width - lead - divider), height: height)
-  }
-
-  func splitViewDidResizeSubviews(_ notification: Notification) {
-    guard let splitView = notification.object as? NSSplitView,
-      splitView === documentSplit,
-      !documentSplitUpdating,
-      !pdf.isHidden
-    else { return }
-    let width = splitView.bounds.width
-    let usable = width - splitView.dividerThickness
-    guard width > 0, usable > 0 else { return }
-    let ratio = NotebookSplitGeometry.clampRatio(
-      Double(workspace.frame.width / usable),
-      fallback: NotebookSplitGeometry.defaultDocumentRatio)
-    workspace.setDocumentSplitFraction(ratio)
+extension NotebookController {
+  var recentProjects: [NotebookRecentProject] {
+    guard let bytes = state.data(forKey:"notebook.recent-projects.v1"),
+      let items = try? JSONDecoder().decode([NotebookRecentProject].self,from:bytes)
+    else { return [] }
+    return items
   }
 }

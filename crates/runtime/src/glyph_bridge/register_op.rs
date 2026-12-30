@@ -7,10 +7,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use super::Registration;
+use super::{MS_PER_SECOND, Registration};
 use crate::domain_refusal::{DomainRefusalCode as Code, ValidationRefusal};
 use crate::journal_reply::CommandReply;
-use engine_core::limits::MONITOR_NAME_CHARS_MAX;
+use crate::wakes::job_source;
+use engine_core::limits::{GLYPH_JOB_WINDOW_SECONDS, MONITOR_NAME_CHARS_MAX};
 
 /// The wire body of `glyph.register`.
 #[derive(Debug, Deserialize, Serialize)]
@@ -93,6 +94,8 @@ fn registered_endpoint(tx: &Transaction<'_>, run: &str, stream: &str) -> Result<
 }
 
 fn insert(tx: &Transaction<'_>, run: &str, stream: &str, path: &Path, window_ms: Option<u64>) -> Result<i64> {
+    // A person watches how far a job is.
+    let window_ms = window_ms.or_else(|| job_source::is_job(stream).then_some(GLYPH_JOB_WINDOW_SECONDS * MS_PER_SECOND));
     let registration =
         Registration { stream: stream.to_owned(), endpoint: path.to_path_buf(), window_ms, stall_ms: None };
     super::register(tx, run, &registration)

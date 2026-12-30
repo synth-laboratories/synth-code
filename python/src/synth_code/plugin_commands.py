@@ -336,9 +336,12 @@ def parsers(sub):
         "runtime", help="Owner commands for a pack's host-brokered runtime"
     )
     runtime_actions = runtime.add_subparsers(dest="runtime_action", required=True)
-    for action in ("register", "show", "revoke"):
+    for action in ("register", "show", "revoke", "revocation-status", "retry-revocation"):
         command = runtime_actions.add_parser(action)
-        command.add_argument("pack", choices=_RUNTIME_PACKS)
+        if action in ("revocation-status", "retry-revocation"):
+            command.add_argument("pack")
+        else:
+            command.add_argument("pack", choices=_RUNTIME_PACKS)
         if action == "register":
             command.add_argument("--endpoint", required=True)
             # The credential is read from a 0600 file by the registry; never argv.
@@ -798,6 +801,9 @@ def answer_text(result: dict[str, object], *, terminal: bool) -> str:
 
 
 
+
+
+
 def _scope(client, workspace, pack):
     return hashlib.sha256(
         _encoded(
@@ -875,22 +881,51 @@ def dispatch_runtime(
 
 def run_runtime(client, workspace, *, runtime_action, pack, endpoint=None,
                 credential_file=None, effect=None, registry=None):
-    """``plugins runtime register|show|revoke``: owner-only; never echoes credentials."""
+    """Owner-only registration and explicit local revocation follow-up."""
+    from . import plugin_revocation_notice as notices
+
+    if runtime_action in ("revocation-status", "retry-revocation"):
+        if client.viewer is not None:
+            raise BackendRefused("plugin_not_allowed", "runtime", "owner_required")
+        if runtime_action == "revocation-status":
+            return {"pending": notices.pending_revocation(client, pack)}
+        target = str(workspace.resolve())
+        review = notices.review_revocation(client, pack, workspace=target)
+        result = notices.retry_revocation(client, pack, review, confirmed=True, workspace=target)
+        return {"pending": result.pending, "acknowledged": result.sent,
+                "invalidated_effects": list(result.invalidated),
+                "warning_code": result.warning.code if result.warning else None}
     if pack not in _RUNTIME_PACKS or client.viewer is not None:
         raise BackendRefused(
             "plugin_not_allowed", "runtime", "owner_and_runtime_pack_required"
         )
-    client.send("start")
+    if runtime_action == "register" and notices.pending_revocation(client, pack):
+        raise BackendRefused("plugin_not_allowed", "runtime", "revocation_pending")
+    if runtime_action != "revoke":
+        client.send("start")
     registry = registry or _runtime_registry()
     digest = bundled_backend(pack).digest
     scope = _scope(client, workspace, pack)
     if runtime_action == "show":
         return registry.show(scope, pack, digest)
     if runtime_action == "revoke":
-        from .plugin_revocation_notice import notify_access_revoked
+        target = str(workspace.resolve())
+        # Do not put a never-registered package on hold. A crash after the
+        # registry commit can leave an unfinished notice for an already revoked pack.
+        from .runtime_registry import RuntimeCode, RuntimeRegistry
 
-        revoked = registry.revoke(scope, pack, digest)
-        notice = notify_access_revoked(client, pack)
+        already_revoked = False
+        if isinstance(registry, RuntimeRegistry):
+            try:
+                registry.resolve(scope, pack, digest, stage="revoke")
+            except BackendRefused as refusal:
+                if refusal.code != RuntimeCode.REVOKED or not notices.pending_revocation(client, pack):
+                    raise
+                already_revoked = True
+        prepared = notices.prepare_revocation(client, pack, workspace=target)
+        revoked = {"revoked": True} if already_revoked else registry.revoke(scope, pack, digest)
+        notice = notices.notify_access_revoked(client, pack, workspace=target, prepared=prepared)
+        revoked = {**revoked, "runtime_revocation_pending": notice.pending}
         if notice.warning is not None:
             return {**revoked, "warning": notice.warning.line, "warning_code": notice.warning.code}
         return {**revoked, "invalidated_effects": list(notice.invalidated)}
@@ -930,6 +965,8 @@ def run_runtime(client, workspace, *, runtime_action, pack, endpoint=None,
         name_prefix="synth-pack-runtime-",
         stage="runtime",
     )
+    if notices.pending_revocation(client, pack):
+        raise BackendRefused("plugin_not_allowed", "runtime", "revocation_pending")
     record = registry.register(
         scope=scope,
         pack=pack,

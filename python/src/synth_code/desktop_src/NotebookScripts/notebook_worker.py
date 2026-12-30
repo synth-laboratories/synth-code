@@ -10,6 +10,7 @@ import signal
 import sqlite3
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -33,6 +34,9 @@ _OUTLINE_REQUEST_BYTES_MAX = 1_048_576
 _OUTLINE_REPLY_BYTES_MAX = 20 * 1024 * 1024
 _LINE_BYTES_MAX = _STUDIO_REQUEST_BYTES_MAX + 65_536
 _ENVELOPE_KEYS = frozenset({"id", "kind", "project", "request"})
+_INVENTORY_ACTIONS = frozenset({
+    "project/open", "project/overview", "project/create", "project/initialize", "project/example",
+})
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 _DESKTOP_MODULE: ModuleType | None = None
@@ -96,7 +100,8 @@ def _check_outline_project(project_path: str, owner: Path) -> Path:
 
 
 def dispatch(
-    kind: str, project_path: str, request: dict[str, Any], owner: Path
+    kind: str, project_path: str, request: dict[str, Any], owner: Path,
+    *, inventory_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Dispatch a single studio or outline request in-process under owner isolation."""
     if not isinstance(project_path, str) or not project_path.startswith("/"):
@@ -108,7 +113,8 @@ def dispatch(
         if len(encoded_req) > _STUDIO_REQUEST_BYTES_MAX:
             raise ValueError("request_too_large")
         result = studio_respond(
-            Path(project_path), owner, request, assets=_ROOT / "tests" / "fixtures"
+            Path(project_path), owner, request, assets=_ROOT / "tests" / "fixtures",
+            inventory_progress=inventory_progress,
         )
         return result, _STUDIO_REPLY_BYTES_MAX
     if kind == "outline":
@@ -117,13 +123,13 @@ def dispatch(
             raise ValueError("request_too_large")
         root = _check_outline_project(project_path, owner)
         desktop = _desktop_module()
-        result = desktop.respond(request, root)
+        result = desktop.respond(request, root, owner)
         return result, _OUTLINE_REPLY_BYTES_MAX
     raise ValueError("invalid_dispatch_kind")
 
 
-def handle_line(raw: bytes, owner: Path) -> bytes:
-    """Parse one UTF-8 JSON line, execute it, and return one newline-delimited JSON frame."""
+def handle_line(raw: bytes, owner: Path, *, emit: Callable[[bytes], object] | None = None) -> bytes:
+    """Return exactly one terminal reply. Only an opted-in project scan emits counts first."""
     request_id: str | None = None
     try:
         frame = _loads_strict_json(raw.decode("utf-8"))
@@ -139,7 +145,9 @@ def handle_line(raw: bytes, owner: Path) -> bytes:
     else:
         return _encode_frame(_error_envelope(None, "invalid_request_id"))
 
-    if set(frame.keys()) != _ENVELOPE_KEYS:
+    streaming = frame.get("inventory_progress") is True
+    expected = _ENVELOPE_KEYS | {"inventory_progress"} if streaming else _ENVELOPE_KEYS
+    if set(frame) != expected:
         return _encode_frame(_error_envelope(request_id, "invalid_request"))
 
     kind = frame.get("kind")
@@ -152,9 +160,21 @@ def handle_line(raw: bytes, owner: Path) -> bytes:
     if not isinstance(payload, dict):
         return _encode_frame(_error_envelope(request_id, "invalid_request"))
 
+    progress = None
+    if streaming:
+        action = payload.get("action")
+        if kind != "studio" or emit is None or not isinstance(action, str) or action not in _INVENTORY_ACTIONS:
+            return _encode_frame(_error_envelope(request_id, "invalid_request"))
+
+        def report(visited: int, files: int) -> None:
+            event = {"visited": visited, "files": files}
+            emit(_encode_frame({"id": request_id, "ok": True, "inventory": event}))
+
+        progress = report
+
     if kind == "studio":
         try:
-            result, reply_limit = dispatch(kind, project_path, payload, owner)
+            result, reply_limit = dispatch(kind, project_path, payload, owner, inventory_progress=progress)
             encoded = _encode_frame({"id": request_id, "ok": True, "result": result})
             if len(encoded) > reply_limit:
                 raise ValueError("reply_too_large")
@@ -246,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
                 if len(raw) > _LINE_BYTES_MAX:
                     protocol_out.write(_encode_frame(_error_envelope(None, "request_too_large")))
                     return 1
-                reply = handle_line(raw, owner)
+                reply = handle_line(raw, owner, emit=protocol_out.write)
                 protocol_out.write(reply)
     except (_WorkerShutdown, BrokenPipeError):
         return 0

@@ -206,6 +206,42 @@ def _latest_receipt(records: list[dict[str, Any]], decl_name: str) -> dict[str, 
     return max(matched, key=lambda r: str(r.get("created_at") or "")) if matched else None
 
 
+_UNRESOLVED_STATUSES = frozenset({
+    "missing",
+    "not_checked",
+    "stale",
+    "withdrawn",
+    "sorry",
+    "unapproved_axioms",
+    "unverified_axioms",
+    "correspondence_disagrees",
+    "unchecked",
+    "failed",
+    "refused",
+    "limited",
+    "cancelled",
+    "in_doubt",
+    "unconfirmed",
+    "unavailable",
+})
+
+
+def _lean_trace_status(cs: str, ax: str, cr: str) -> str:
+    if cs != "compiled":
+        return cs
+    if ax == "sorry":
+        return "sorry"
+    if ax == "unapproved":
+        return "unapproved_axioms"
+    if ax != "clean":
+        return "unverified_axioms"
+    if cr == "agrees":
+        return "verified"
+    if cr == "disagrees":
+        return "correspondence_disagrees"
+    return "checked_unreviewed"
+
+
 def _trace_item(
     kind: str, line: int, match: str, status: str, label: str, detail: dict[str, Any], jump: dict[str, Any]
 ) -> dict[str, Any]:
@@ -364,10 +400,7 @@ def trace_evidence(project: NotebookProject, owner: Path, params: dict[str, Any]
                 source_cache=source_cache,
             )
             cs, ax, cr = ep["compiles"]["state"], ep["axioms"]["state"], ep["correspondence"]["state"]
-            st_val = (
-                "verified" if cs == "compiled" and ax == "clean" and cr == "agrees"
-                else "checked_unreviewed" if cs == "compiled" and ax == "clean" else cs
-            )
+            st_val = _lean_trace_status(cs, ax, cr)
             blk = blocks.get(bid) if bid else None
             add(_trace_item(
                 "lean", lineno, decl_name, st_val, f"{decl['name']} · {decl['file']}:L{decl['line']}",
@@ -392,6 +425,6 @@ def trace_evidence(project: NotebookProject, owner: Path, params: dict[str, Any]
             "figure": sum(1 for t in traces if t["kind"] == "figure"),
             "citation": sum(1 for t in traces if t["kind"] == "citation"),
             "lean": sum(1 for t in traces if t["kind"] == "lean"),
-            "unresolved": sum(1 for t in traces if t["status"] in {"missing", "not_checked", "stale", "withdrawn"}),
+            "unresolved": sum(1 for t in traces if t["status"] in _UNRESOLVED_STATUSES),
         },
     }

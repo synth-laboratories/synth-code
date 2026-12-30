@@ -5,6 +5,8 @@ import AppKit
 struct UsageDocument: Equatable, Sendable {
   let coreProvider: String
   private(set) var accounts: [AccountRateLimitSnapshot]
+  /// The connected accounts that report no limits.
+  let keyAccounts: [KeyAccountPrice]
   let observedAt: Date?
   /// The epoch of the request this answers.
   let accountEpoch: UInt64?
@@ -20,6 +22,7 @@ struct UsageDocument: Equatable, Sendable {
     }
     coreProvider = wire.active_core_scope.provider
     self.accounts = accounts
+    keyAccounts = wire.key_accounts ?? []
     observedAt = wire.observed_at.flatMap(UsageWindowModel.parseISO8601)
     accountEpoch = wire.account_epoch
   }
@@ -58,8 +61,21 @@ struct UsageDocument: Equatable, Sendable {
     }
     let active_core_scope: Scope
     let connected_subscriptions: [Row]
+    let key_accounts: [KeyAccountPrice]?
     let observed_at: String?
     let account_epoch: UInt64?
+  }
+}
+
+/// An account that a key opens: who bills it, since the provider reports no limits here.
+struct KeyAccountPrice: Equatable, Sendable, Decodable {
+  let provider: String
+  let label: String
+  let priceLabel: String
+
+  private enum CodingKeys: String, CodingKey {
+    case provider, label
+    case priceLabel = "price_label"
   }
 }
 
@@ -184,17 +200,19 @@ struct CoreUsageRingModel: Equatable, Sendable {
 
   let activeCoreProvider: String
   let connectedSubscriptions: [AccountRateLimitSnapshot]
+  let keyAccounts: [KeyAccountPrice]
   let observedAt: Date?
 
-  init(core: String, accounts: [AccountRateLimitSnapshot], observedAt: Date? = nil) {
+  init(core: String, accounts: [AccountRateLimitSnapshot], keyAccounts: [KeyAccountPrice] = [], observedAt: Date? = nil) {
     activeCoreProvider = core
     connectedSubscriptions = accounts
+    self.keyAccounts = keyAccounts
     self.observedAt = observedAt
   }
 
   init?(desktopPayload: Object) {
     guard let document = UsageDocument(payload: desktopPayload) else { return nil }
-    self.init(core: document.coreProvider, accounts: document.accounts, observedAt: document.observedAt)
+    self.init(core: document.coreProvider, accounts: document.accounts, keyAccounts: document.keyAccounts, observedAt: document.observedAt)
   }
 
   var core: AccountRateLimitSnapshot? {

@@ -22,7 +22,7 @@ from .notebook_workspace import CodeFolder
 from .notebook_workspace_git import _open_git_repo, _read_git
 from .notebook_writeup_draft import HeldBack
 from .notebook_writeup_evidence import CitedFiles, HoldReason, hold_numbers, number_problem
-from .notebook_writeup_numbers import FactKind
+from .notebook_writeup_numbers import Bound, FactKind
 from .notebook_writeup_page import Change, ChangeKind, Mark, marks
 from .notebook_writeup_record import private_path
 from .project_git import GitRead
@@ -121,6 +121,16 @@ def _in_sources(
             yield Finding(FindingCode.EVIDENCE_NOT_CURRENT, pin.block_id, sentence, f"{pin.source_path}: {status}")
 
 
+def _sign_mismatch(item: Bound) -> bool:
+    """True when a nonzero number in text has the opposite sign of its bound evidence fact."""
+    return (
+        item.fact is not None
+        and item.fact.value != 0.0
+        and item.number.value != 0.0
+        and (item.fact.value < 0) != (item.number.value < 0)
+    )
+
+
 def _in_numbers(root: Path, present: Sequence[Mark], pins: Sequence[EvidencePin]) -> Iterable[Finding]:
     """A number the researcher typed needs a source as much as one the draft wrote."""
     files = CitedFiles(root)
@@ -131,11 +141,12 @@ def _in_numbers(root: Path, present: Sequence[Mark], pins: Sequence[EvidencePin]
         )
         facts = [fact for file in cited for fact in file.facts]
         generated, _ = hold_numbers(mark.text, facts)
-        known = {abs(item.number.value) for item in generated}
+        known = {item.number.value for item in generated}
         numbers, _ = hold_numbers(mark.block.text, facts)
         missing = [
             item.number.text for item in numbers
-            if abs(item.number.value) not in known and (item.fact is None or item.fact.kind is FactKind.DIFFERENCE)
+            if item.number.value not in known
+            and (item.fact is None or item.fact.kind is FactKind.DIFFERENCE or _sign_mismatch(item))
         ]
         if missing:
             # A file that changed is found as such above, and its new text was read.

@@ -13,6 +13,7 @@ from collections.abc import Iterable, Sequence
 from functools import cache
 from pathlib import Path
 
+from .agent_accounts import ACCOUNTS
 from .effort_state import effort_label
 from .model_catalog import ModelCatalogEntry
 from .model_catalog_schema import ModelLifecycle, SupportState
@@ -22,7 +23,11 @@ from .model_routes import Capability, ModelRoute, ProviderRoutes, all_provider_r
 __all__ = ["records", "render", "render_routes", "render_text"]
 
 _RECORDS = Path(__file__).with_name("schema") / "model_records.json"
-_PROVIDERS = {"inkling-2-mini": "Synth", "chatgpt-subscription": "ChatGPT"}
+_PROVIDERS = {
+    **{account.provider: account.label for account in ACCOUNTS},
+    "reflection-subscription": "Reflection",
+    "on-device": "On-device",
+}
 _STATUS = {
     ModelLifecycle.ACTIVE: "In service", ModelLifecycle.DEPRECATED: "Being retired",
     ModelLifecycle.SHUT_DOWN: "Retired",

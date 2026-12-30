@@ -37,6 +37,8 @@ from uuid import uuid4
 
 from .cells import sanitize_text
 from .limits import LIMITS
+from .limits_python import LIMITS as PY_LIMITS
+from .panel_pill import PillMalformed, PillPlace, place_from, place_json
 from .redact import redact as redact_secrets
 from .rex_layers import Bounds, RexLayerError
 
@@ -76,6 +78,7 @@ SIDE_PANELS_LIVE_MAX: Final[int] = int("4")
 DEFAULT_MAX_LIVE_SURFACES: Final[int] = SIDE_PANELS_LIVE_MAX
 
 _MAX_STORE_BYTES: Final[int] = LIMITS.image_attachment_bytes_max
+_MAX_RETIRED_RECORDS: Final[int] = PY_LIMITS.surface_retired_records
 _MAX_ID_CHARS: Final[int] = LIMITS.plugin_host_identity_chars_max
 _MAX_TITLE_CHARS: Final[int] = LIMITS.rex_pick_choice_chars_max
 _MAX_SUMMARY_CHARS: Final[int] = LIMITS.feedback_message_bytes_max
@@ -782,6 +785,14 @@ class SurfaceIntent:
         )
 
 
+def _saved_place(raw: object) -> PillPlace:
+    """A place that cannot be read is the row in the window. It must not make the whole graph unreadable."""
+    try:
+        return place_from(raw)
+    except PillMalformed:
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class SurfaceRecord:
     """Canonical immutable record for a surface in the daemon SurfaceGraph."""
@@ -809,6 +820,8 @@ class SurfaceRecord:
     version: int = 1
     created_at: str = ""
     updated_at: str = ""
+    # Where the person put the panel's pill. Only their own action sets it: no payload and no scene can.
+    pill_place: PillPlace = None
 
     def __post_init__(self) -> None:
         clean_id = _validate_semantic_id(self.surface_id, "surface_id")
@@ -978,6 +991,8 @@ class SurfaceRecord:
             "version": self.version,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            # A client older than 0.0.8 reads past it, and puts the pill's panel among the hidden ones.
+            **({} if self.pill_place is None else {"pill_place": place_json(self.pill_place)}),
         }
 
     @classmethod
@@ -1030,6 +1045,7 @@ class SurfaceRecord:
             version=raw.get("version", 1),
             created_at=raw.get("created_at", ""),
             updated_at=raw.get("updated_at", ""),
+            pill_place=_saved_place(raw.get("pill_place")),
         )
 
 
@@ -1409,7 +1425,128 @@ def _read_regular_json(path: Path) -> dict[str, Any] | None:
     return parsed
 
 
-def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
+def _encode_store_payload(payload: Mapping[str, Any]) -> bytes:
+    return (json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _build_store_payload(
+    surfaces: Mapping[str, SurfaceRecord],
+    scenes: Mapping[str, Mapping[str, Any]],
+    revision: int,
+    max_live_surfaces: int,
+) -> dict[str, Any]:
+    return {
+        "schema": SURFACE_GRAPH_SCHEMA,
+        "revision": revision,
+        "max_live_surfaces": max_live_surfaces,
+        "updated_at": _utc_now(),
+        "surfaces": {sid: surfaces[sid].to_dict() for sid in sorted(surfaces)},
+        "scene_checkpoints": {name: dict(scenes[name]) for name in sorted(scenes)},
+    }
+
+
+_RETIRED_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
+    {"managed_by", "revision", "daemon_run_id", "source", "view", "panel_kind", "event_projection"}
+)
+
+
+def _compact_retired_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    kept: dict[str, Any] = {}
+    # A person can close a registration while its server is still publishing updates.
+    keys = _RETIRED_PAYLOAD_KEYS
+    if payload.get("managed_by") == "outside_agent":
+        keys = keys | {"registered"}
+    for key in keys:
+        if key not in payload:
+            continue
+        value = payload[key]
+        if value is None or isinstance(value, (bool, int)) or isinstance(value, str) and len(value) <= 256:
+            kept[key] = value
+    return kept
+
+
+def _strip_retired_record(record: SurfaceRecord) -> SurfaceRecord:
+    compacted_payload = _compact_retired_payload(record.payload)
+    if (
+        record.payload == compacted_payload
+        and not record.summary
+        and not record.diagnostics
+        and record.evidence is None
+        and not record.approved_targets
+        and not record.command
+        and record.local_url is None
+        and record.pill_place is None
+    ):
+        return record
+    return SurfaceRecord(
+        surface_id=record.surface_id,
+        title=record.title,
+        kind=record.kind,
+        owner_role=record.owner_role,
+        intent=record.intent,
+        trust_state=record.trust_state,
+        evidence=None,
+        summary="",
+        diagnostics=(),
+        payload=compacted_payload,
+        command=(),
+        local_url=None,
+        stale=record.stale,
+        invalidated_reason=record.invalidated_reason,
+        badged=False,
+        badge_reason=None,
+        active_host=None,
+        approved_targets=(),
+        redacted_kinds=record.redacted_kinds,
+        version=record.version,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+        pill_place=None,
+    )
+
+
+def _compact_retired_surfaces(
+    surfaces: Mapping[str, SurfaceRecord],
+    scenes: Mapping[str, Mapping[str, Any]],
+    revision: int,
+    max_live_surfaces: int,
+) -> tuple[dict[str, SurfaceRecord], bytes]:
+    """Prune and strip retired records so long-running stores never exceed `_MAX_STORE_BYTES`."""
+    kept = dict(surfaces)
+    retired_ids = sorted(
+        (sid for sid, rec in kept.items() if not rec.is_live),
+        key=lambda sid: (kept[sid].updated_at, kept[sid].created_at, sid),
+    )
+    if len(retired_ids) > _MAX_RETIRED_RECORDS:
+        for sid in retired_ids[:-_MAX_RETIRED_RECORDS]:
+            kept.pop(sid, None)
+        retired_ids = retired_ids[-_MAX_RETIRED_RECORDS:]
+
+    encoded = _encode_store_payload(_build_store_payload(kept, scenes, revision, max_live_surfaces))
+    compact_target = max(1, (_MAX_STORE_BYTES * 3) // 4)
+    if len(encoded) <= compact_target or not retired_ids:
+        return kept, encoded
+
+    changed = False
+    for sid in retired_ids:
+        stripped = _strip_retired_record(kept[sid])
+        if stripped is not kept[sid]:
+            kept[sid] = stripped
+            changed = True
+    if changed:
+        encoded = _encode_store_payload(_build_store_payload(kept, scenes, revision, max_live_surfaces))
+
+    while len(encoded) > compact_target and retired_ids:
+        drop_count = max(1, len(retired_ids) // 2) if len(encoded) > _MAX_STORE_BYTES and len(retired_ids) > 4 else 1
+        for sid in retired_ids[:drop_count]:
+            kept.pop(sid, None)
+        retired_ids = retired_ids[drop_count:]
+        encoded = _encode_store_payload(_build_store_payload(kept, scenes, revision, max_live_surfaces))
+
+    return kept, encoded
+
+
+def _atomic_write_bytes_0600(path: Path, encoded: bytes) -> None:
     parent = _validate_parent_dir(path.parent, create=True)
     try:
         existing = os.lstat(path)
@@ -1429,9 +1566,6 @@ def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
                 "store_not_regular", "storage", "Store path must be a regular file."
             )
 
-    encoded = (json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n").encode(
-        "utf-8"
-    )
     tmp_path = parent / f".{path.name}.{uuid4().hex}.tmp"
     flags = (
         os.O_WRONLY
@@ -1456,6 +1590,10 @@ def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp_path)
         raise
+
+
+def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
+    _atomic_write_bytes_0600(path, _encode_store_payload(payload))
 
 
 # ---------------------------------------------------------------------------
@@ -1579,15 +1717,14 @@ class SurfaceGraphStore:
         scenes: Mapping[str, Mapping[str, Any]],
         revision: int,
     ) -> None:
-        payload = {
-            "schema": SURFACE_GRAPH_SCHEMA,
-            "revision": revision,
-            "max_live_surfaces": self.max_live_surfaces,
-            "updated_at": _utc_now(),
-            "surfaces": {sid: surfaces[sid].to_dict() for sid in sorted(surfaces)},
-            "scene_checkpoints": {name: dict(scenes[name]) for name in sorted(scenes)},
-        }
-        _atomic_write_json_0600(self.path, payload)
+        _, encoded = _compact_retired_surfaces(surfaces, scenes, revision, self.max_live_surfaces)
+        if len(encoded) > _MAX_STORE_BYTES:
+            raise SurfaceStorageError(
+                "store_too_large",
+                "storage",
+                f"Store payload exceeds maximum allowed byte size ({_MAX_STORE_BYTES} bytes).",
+            )
+        _atomic_write_bytes_0600(self.path, encoded)
 
     @staticmethod
     def _live_count(surfaces: Mapping[str, SurfaceRecord]) -> int:
@@ -1743,7 +1880,7 @@ class SurfaceGraphStore:
         if defer_for_typing:
             next_visibility = (
                 record.intent.visibility
-                if record.intent.visibility is SurfaceVisibility.VISIBLE
+                if record.intent.visibility in (SurfaceVisibility.VISIBLE, SurfaceVisibility.MINIMIZED)
                 else SurfaceVisibility.HIDDEN_WARM
             )
             badged = True
@@ -1880,6 +2017,24 @@ class SurfaceGraphStore:
             )
             surfaces[surface_id] = updated
             self._save_state_unlocked(surfaces, scenes, revision + 1)
+            return updated
+
+    def keep_as_pill(self, surface_id: str, place: PillPlace) -> SurfaceRecord:
+        """Shrink a panel to its pill, in the app's window or over other apps. Only the person's own action comes here."""
+        with self._locked(write=True):
+            surfaces, scenes, revision = self._load_state_unlocked()
+            record = surfaces.get(surface_id)
+            if record is None:
+                raise SurfaceNotFoundError(surface_id)
+            if not record.is_live:
+                raise SurfaceValidationError("surface_retired", "pill", f"Cannot keep retired surface {surface_id!r}.")
+            updated = replace(
+                record, intent=replace(record.intent, visibility=SurfaceVisibility.MINIMIZED), pill_place=place,
+                diagnostics=tuple(note for note in record.diagnostics if note != "session:background"),
+                badged=False, badge_reason=None)
+            if updated != record:
+                updated = surfaces[surface_id] = replace(updated, version=record.version + 1, updated_at=_utc_now())
+                self._save_state_unlocked(surfaces, scenes, revision + 1)
             return updated
 
     def update_surface(
@@ -2030,6 +2185,7 @@ class SurfaceGraphStore:
                 version=record.version + 1,
                 created_at=record.created_at,
                 updated_at=_utc_now(),
+                pill_place=record.pill_place,
             )
             surfaces[surface_id] = updated
             self._save_state_unlocked(surfaces, scenes, revision + 1)
@@ -2055,22 +2211,23 @@ class SurfaceGraphStore:
                 owner_role=record.owner_role,
                 intent=replace(record.intent, visibility=SurfaceVisibility.RETIRED),
                 trust_state=record.trust_state,
-                evidence=record.evidence,
-                summary=record.summary,
+                evidence=None,
+                summary="",
                 diagnostics=tuple(next_diags[-_MAX_DIAGNOSTICS:]),
-                payload=record.payload,
-                command=record.command,
-                local_url=record.local_url,
+                payload=_compact_retired_payload(record.payload),
+                command=(),
+                local_url=None,
                 stale=record.stale,
                 invalidated_reason=record.invalidated_reason,
                 badged=False,
                 badge_reason=None,
                 active_host=None,
-                approved_targets=record.approved_targets,
+                approved_targets=(),
                 redacted_kinds=record.redacted_kinds,
                 version=record.version + 1,
                 created_at=record.created_at,
                 updated_at=_utc_now(),
+                pill_place=None,
             )
             surfaces[surface_id] = updated
             self._save_state_unlocked(surfaces, scenes, revision + 1)
@@ -2139,6 +2296,7 @@ class SurfaceGraphStore:
                     version=record.version + 1,
                     created_at=record.created_at,
                     updated_at=now,
+                    pill_place=record.pill_place,
                 )
                 surfaces[sid] = updated
                 invalidated.append(updated)

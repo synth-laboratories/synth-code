@@ -22,6 +22,7 @@ extension NotebookWorkspace: NSTextFieldDelegate {
   var showsPage: Bool { !opensNewPage && matches == nil }
 
   func goToToday() {
+    if mode == .agents { setMode(.notebook) }
     if !hold(.today) { today() }
   }
 
@@ -39,6 +40,7 @@ extension NotebookWorkspace: NSTextFieldDelegate {
     switch action {
     case "links": return "Links"
     case "backlinks": return "Linked references"
+    case "claims": return "Open claims"
     default: return query
     }
   }
@@ -49,14 +51,16 @@ extension NotebookWorkspace: NSTextFieldDelegate {
   }
 
   func updateCaption() {
-    guard matches == nil, !opensNewPage else { contextLine.stringValue = ""; return }
+    refreshClaims()
+    guard matches == nil, !opensNewPage else { contextLine.stringValue = ""; zoomPath.update([]); return }
     let count = response?.blocks.count ?? 0
     let questions = response?.blocks.filter(\.question).count ?? 0
     var labels = ["Local"]
     if count > 0 { labels.append("\(count) " + (count == 1 ? "block" : "blocks")) }
     if questions > 0 { labels.append("\(questions) " + (questions == 1 ? "question" : "questions")) }
+    if response?.claimsUnreadable == true { labels.append("Claim records unreadable") }
     if isMultiSelect { labels.append("\(selectedBlockIDs.count) selected") }
-    if zoomID != nil { labels.append("Subtree") }
+    if let trail = zoomBreadcrumb() { labels[0] = trail }
     contextLine.stringValue = labels.joined(separator: "   ·   ")
   }
 
@@ -90,6 +94,7 @@ extension NotebookWorkspace: NSTextFieldDelegate {
     let title = heading.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !title.isEmpty else { return }
     guard !busy else { self.titling?.waits = true; return }
+    if saving.token != nil, holdAsked(.title) { return }
     switch titling.target {
     case .newPage: request("page-create", text: title)
     case .rename(let pageID):

@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
@@ -34,8 +35,9 @@ from .credential_links import (
     walk,
 )
 from .limits import LIMITS
+from .private_notes import is_store
 
-__all__ = ("BWRAP", "CredentialScanLimit", "Hidden", "SandboxRefused", "SandboxUnavailable", "hidden", "host_view", "require")
+__all__ = ("BWRAP", "CredentialScanLimit", "Hidden", "SandboxRefused", "SandboxUnavailable", "hidden", "host_view", "relisted", "require")
 
 BWRAP: Final = Path("/usr/bin/bwrap")
 SOCKET_TABLE: Final = Path("/proc/net/unix")
@@ -101,21 +103,62 @@ def _host_sockets(table: Path) -> list[Path]:
     return found
 
 
-def host_view(visible: tuple[Path, ...], *, network: bool, table: Path = SOCKET_TABLE) -> list[str]:
+def host_view(visible: tuple[Path, ...], *, network: bool, table: Path | None = SOCKET_TABLE,
+              reach: Sequence[str] = ()) -> list[str]:
     """The whole disk read-only, without the host's sockets and temporary files.
 
     VISIBLE are directories shown even when they lie in a hidden place, such as a temporary
-    workspace. Raises SandboxRefused when the host's sockets are not known.
+    workspace. TABLE is None for a process that starts with the filter of ``bubblewrap_filter``: it opens no
+    socket, so none needs closing by name. REACH are the mounts of a command that sees less of the disk: they
+    show folders again, so the sockets are closed after them. Raises SandboxRefused when the host's sockets are
+    not known.
     """
+    disk = [*_disk(visible, network=network), *reach]
+    return disk if table is None else [*disk, *_closed_sockets(visible, network=network, table=table)]
+
+
+def relisted(argv: list[str], visible: tuple[Path, ...], reason: str, *, network: bool,
+             table: Path = SOCKET_TABLE, reach: Sequence[str] = ()) -> list[str] | None:
+    """ARGV, made with :func:`host_view` of the same VISIBLE, NETWORK and REACH, with the sockets that are open now.
+
+    None when REASON, Bubblewrap's own words for not starting, names none of its sockets.
+    Raises SandboxRefused when the host's sockets are not known.
+    """
+    disk = [*_disk(visible, network=network), *reach]
+    first = next((at + len(disk) for at in range(len(argv)) if argv[at : at + len(disk)] == disk), None)
+    if first is None:
+        return None
+    last = first
+    # A bind of the job's own folder always comes before the next closed file, so this run is the sockets.
+    while argv[last : last + 2] == ["--ro-bind", _CLOSED]:
+        last += 3
+    if not any(path in reason for path in argv[first + 2 : last : 3]):
+        return None
+    return [*argv[:first], *_closed_sockets(visible, network=network, table=table), *argv[last:]]
+
+
+def _private() -> list[Path]:
+    return [*_PRIVATE, *(place for place in (Path("/var/run"),) if place.is_dir() and not place.is_symlink())]
+
+
+def _shown(visible: tuple[Path, ...], network: bool) -> list[Path]:
+    resolver = Path("/etc/resolv.conf").resolve()
+    return [*visible, *((resolver,) if network and resolver.is_file() else ())]
+
+
+def _disk(visible: tuple[Path, ...], *, network: bool) -> list[str]:
+    private = _private()
     argv = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    private = [*_PRIVATE, *(place for place in (Path("/var/run"),) if place.is_dir() and not place.is_symlink())]
     for place in private:
         argv.extend(("--tmpfs", str(place)))
-    resolver = Path("/etc/resolv.conf").resolve()
-    shown = [*visible, *((resolver,) if network and resolver.is_file() else ())]
-    for path in shown:
+    for path in _shown(visible, network):
         if any(path.is_relative_to(place) for place in private):
             argv.extend(("--ro-bind", str(path), str(path)))
+    return argv
+
+
+def _closed_sockets(visible: tuple[Path, ...], *, network: bool, table: Path) -> list[str]:
+    private, shown, argv = _private(), _shown(visible, network), []
     for socket in _host_sockets(table):
         if any(socket.is_relative_to(path) for path in shown) or not any(socket.is_relative_to(place) for place in private):
             argv.extend(("--ro-bind", _CLOSED, str(socket)))
@@ -129,6 +172,12 @@ class Hidden:
     directories: tuple[Path, ...]
     files: tuple[Path, ...]
     restored: tuple[Path, ...]
+    # Notebook stores in the workspace. Commands and Advisor close them; a notebook's own server does not.
+    stores: tuple[Path, ...] = ()
+
+    def only(self, there: Callable[[Path], bool]) -> Hidden:
+        """What of this is THERE for a command that sees less of the disk."""
+        return Hidden(*(tuple(filter(there, paths)) for paths in (self.directories, self.files, self.restored, self.stores)))
 
     def masks(self) -> list[str]:
         """Empty the directories, then put their public files back."""
@@ -141,13 +190,15 @@ class Hidden:
         return [part for path in self.files if path not in named for part in ("--ro-bind", _CLOSED, str(path))]
 
 
-def hidden(home: Path, workspace: Path | None, homes: CredentialHomes, writes: tuple[Path, ...] = ()) -> Hidden:
-    """The credential places of HOME and HOMES, and every credential file in WORKSPACE and directly in HOME.
+def hidden(home: Path, workspace: Path | None, homes: CredentialHomes, writes: tuple[Path, ...] = (),
+           *extra: Path) -> Hidden:
+    """The credential places of HOME and HOMES, and every credential file in WORKSPACE, in EXTRA (folders outside
+    it that the person opened) and directly in HOME.
 
     Bubblewrap cannot match names, so a credential file elsewhere on the disk stays readable on
     Linux. Bubblewrap mounts on real paths only, so links are followed first. WRITES are the paths
     a card may change: packages installed there stay removable. Raises CredentialScanLimit when
-    WORKSPACE has too many entries to check or too many files to hide.
+    WORKSPACE or EXTRA has too many entries to check or too many files to hide.
     """
     places = [(home.joinpath(*directory).resolve(), directory) for directory in USUAL_PLACES if directory[0] != "library"]
     places.extend(homes.directories)
@@ -155,9 +206,13 @@ def hidden(home: Path, workspace: Path | None, homes: CredentialHomes, writes: t
     files.extend(homes.files)
     if home.is_dir():
         files.extend(entry for entry in home.iterdir() if credential_file(str(entry), homes))
-    if workspace is not None:
-        for entry in walk(workspace):
+    stores: list[Path] = []
+    searched = tuple(folder for folder in (workspace, *extra) if folder is not None)
+    for folder in searched:
+        for entry in walk(folder):
             if entry.is_dir(follow_symlinks=False):
+                if is_store(entry.name):
+                    stores.append(Path(entry.path))
                 if (directory := usual_place(Path(entry.path))) is not None:
                     places.append((Path(entry.path), directory))
                 continue
@@ -167,14 +222,14 @@ def hidden(home: Path, workspace: Path | None, homes: CredentialHomes, writes: t
     places = [(place, directory) for place, directory in dict.fromkeys(places) if place.is_dir()]
     directories = tuple(place for place, _ in places)
     closed = dict.fromkeys(path for file in files if (path := file.resolve()).is_file())
-    if workspace is not None:
-        closed.update(dict.fromkeys(other_names(workspace, {*closed, *placed_files(home, homes)})))
+    for folder in searched:
+        closed.update(dict.fromkeys(other_names(folder, {*closed, *placed_files(home, homes)})))
     shut = tuple(path for path in closed
                  if not any(path.is_relative_to(place) for place in directories) and not _installed(path, writes))
-    if len(shut) + len(directories) > LIMITS.command_credential_hidden_max:
+    if len(shut) + len(directories) + len(stores) > LIMITS.command_credential_hidden_max:
         raise CredentialScanLimit
     restored = (path for place, directory in places for path in public_files(place, directory) if path.exists())
-    return Hidden(directories, shut, tuple(restored))
+    return Hidden(directories, shut, tuple(restored), tuple(stores))
 
 
 def _installed(path: Path, writes: tuple[Path, ...]) -> bool:

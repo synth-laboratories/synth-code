@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from .limits import LIMITS
+from .notebook_authorship import AUTHORSHIP_KEY
 from .notebook_limited import cut_text
 from .notebook_links import NotebookLinks
 from .notebook_outline import OutlineEditor, OutlineError, OutlineErrorCode, block_metadata
@@ -16,6 +17,7 @@ from .notebook_project import Block
 __all__ = ["Template", "insert_template", "templates"]
 
 _PAGE = "roam/templates"
+_COPIED = ("collapsed", "notebook_links", AUTHORSHIP_KEY)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +84,7 @@ def insert_template(
     copies = {}
     for made, line in zip(created, template.lines, strict=True):
         metadata = block_metadata(made)
-        metadata |= {key: value for key, value in block_metadata(line).items() if key in ("collapsed", "notebook_links")}
+        metadata |= {key: value for key, value in block_metadata(line).items() if key in _COPIED}
         copies[made.id] = replace(made, metadata=json.dumps(metadata, sort_keys=True, separators=(",", ":")))
     anchor = next((block for block in page.blocks if block.id == anchor_id), None)
     gives_way = (

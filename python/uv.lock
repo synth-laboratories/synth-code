@@ -2454,7 +2454,7 @@ wheels = [
 
 [[package]]
 name = "synth-code"
-version = "0.0.7"
+version = "0.0.9"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -2503,7 +2503,7 @@ requires-dist = [
     { name = "rich", specifier = "==15.0.0" },
     { name = "scipy", marker = "python_full_version >= '3.12' and extra == 'speech'", specifier = "==1.18.1" },
     { name = "synth-ai", specifier = "==0.44.2" },
-    { name = "synth-containers", extras = ["atif2"], marker = "python_full_version >= '3.12' and extra == 'trajectories'", specifier = ">=0.4.2.dev20260903" },
+    { name = "synth-containers", marker = "python_full_version >= '3.12' and extra == 'trajectories'", specifier = "==0.5.1" },
     { name = "synth-glyph", specifier = ">=0.0.6,<0.1" },
     { name = "tracepress", marker = "extra == 'tracepress'", specifier = "==0.2.7" },
     { name = "zstandard", specifier = "==0.26.0" },

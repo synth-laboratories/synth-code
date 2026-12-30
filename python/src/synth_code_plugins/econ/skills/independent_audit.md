@@ -18,15 +18,23 @@ witnesses, or unstated assumptions.
 ## Audit Protocol
 1. **Independence Requirement:** the audit must be performed independently from
    compilation (`independent = True`). Compilation output alone is refused.
-2. **Witness & Boundary Inspection:** construct a `WitnessInspectionCard` with
+2. **Break the Statement First:** in this order, before anything speaks for it:
+   - hypotheses that can never all hold,
+   - a small counterexample,
+   - a Lean statement weaker than the text (extra hypotheses, a special case,
+     a fixed constant) or stronger than the text,
+   - Lean's default values outside a function's usual domain: division by zero,
+     truncated subtraction on `Nat`, `Real.sqrt` of a negative number, an empty
+     index set.
+3. **Witness & Boundary Inspection:** construct a `WitnessInspectionCard` with
    concrete parameter values, boundary checks (e.g., interiority, feasibility,
    stability margin $\rho < 1$), and explicit `ModelMismatchRisk` flags.
-3. **Model-Mismatch Screen:** explicitly test for:
+4. **Model-Mismatch Screen:** explicitly test for:
    - definition drift between informal prose and formal Lean definitions,
    - vacuous or degenerate parameter regimes,
    - boundary discretization or timing mismatches in dynamic models,
    - unstated regularity, integrability, or equilibrium-selection assumptions.
-4. **Ledger Update:** record `semantic_verification` bound to the exact
+5. **Ledger Update:** record `semantic_verification` bound to the exact
    `target_sha256`. Any edit to the target file immediately invalidates the
    audit.
 

@@ -94,6 +94,9 @@ impl PulseUpdate {
 pub(crate) enum AdapterFact {
     #[serde(rename = "message.completed")]
     MessageCompleted(Message),
+    /// The text of a checkpoint step (`checkpoint_text`).
+    #[serde(rename = "step.checkpoint_written")]
+    CheckpointWritten(Message),
     #[serde(rename = "tool.started")]
     ToolStarted(Tool),
     #[serde(rename = "tool.finished")]
@@ -195,6 +198,8 @@ struct StoredTool {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaced_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<String>,
     role: String,
 }
@@ -253,6 +258,9 @@ struct TurnFinished<'a> {
     usage_ref: Option<BlobRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     edit_ref: Option<&'a BlobRef>,
+    /// Calls that were sent again after their answer was lost. `usage` holds only the answers that came.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeated_calls: Option<u32>,
 }
 
 /// What `finish` settled: the terminal fact cursor and the compacted receipt.
@@ -286,6 +294,7 @@ impl TurnFacts<'_> {
     pub(crate) fn adapter_update(&self, fact: AdapterFact) -> Result<()> {
         match fact {
             AdapterFact::MessageCompleted(message) => self.message(&message),
+            AdapterFact::CheckpointWritten(message) => self.checkpoint(message),
             AdapterFact::ToolStarted(tool) => self.tool(ToolFact::Started, tool),
             AdapterFact::ToolFinished(tool) => self.tool(ToolFact::Finished, tool),
             AdapterFact::ReasoningSummary { item, text } => {
@@ -461,6 +470,32 @@ impl TurnFacts<'_> {
         Ok(())
     }
 
+    /// A checkpoint step's text is the agent's note to itself, never chat (`checkpoint_text`).
+    fn checkpoint(&self, message: Message) -> Result<()> {
+        ensure!(identity(&message.message_id), "invalid_message_identity");
+        let step = crate::checkpoint_text::latest_step(self.tx, self.run, self.turn)?
+            .context("checkpoint_text_without_checkpoint_step")?;
+        // A step that is sent again after a restart answers with the same message.
+        let written: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE run=? AND cause=? AND kind=?
+             AND json_extract(payload,'$.message_id')=?)",
+            params![self.run, self.reservation, crate::checkpoint_text::CHECKPOINT_WRITTEN, message.message_id],
+            |row| row.get(0),
+        )?;
+        if written {
+            return Ok(());
+        }
+        let subject = SubjectId::Message(&message.message_id);
+        let payload = crate::checkpoint_text::CheckpointWrittenFact {
+            step,
+            role: self.role.to_owned(),
+            message_id: message.message_id.clone(),
+            index: message.index,
+            text: self.inline_or_store(message.text)?,
+        };
+        self.append(crate::checkpoint_text::CHECKPOINT_WRITTEN, subject, payload)
+    }
+
     fn message_completed(&self, message_id: &str) -> Result<bool> {
         Ok(self.tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE run=? AND cause=? AND kind='message.completed'
@@ -573,6 +608,11 @@ impl TurnFacts<'_> {
             Some(fact) => (Some(fact.upstream_acceptance), fact.completed_step_usage),
             None => (None, None),
         };
+        // A count for display: a journal that cannot give it still ends the turn.
+        let repeated_calls = crate::step_sends::repeated(self.tx, self.run, self.turn).unwrap_or_else(|error| {
+            eprintln!("turn_repeated_calls_unreadable run={} turn={}: {error:#}", self.run, self.turn);
+            None
+        });
         let mut payload = TurnFinished {
             outcome,
             message_ids: ids,
@@ -585,6 +625,7 @@ impl TurnFacts<'_> {
             usage: Wire::Absent,
             usage_ref: None,
             edit_ref,
+            repeated_calls,
         };
         let compact = receipt
             .map(|receipt| self.compact_receipt(receipt))
@@ -821,6 +862,7 @@ impl TurnFacts<'_> {
             touched: tool.touched,
             inferred: tool.inferred,
             replaced_by: tool.replaced_by,
+            folder: tool.folder,
             path: tool.path,
             role: self.role.to_owned(),
         };

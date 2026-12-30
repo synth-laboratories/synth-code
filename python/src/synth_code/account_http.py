@@ -7,13 +7,16 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from http import HTTPStatus
 from http.client import HTTPException
 from urllib import error, request
 
 from .limits import LIMITS
 from .shoal import CREDENTIAL_EXPIRED, SESSION_EXPIRED, opener
+from .sign_in_token import AuthorityRefusal, AuthorityRefused, bearer_after_refusal
 
 INKLING = "inkling-2-mini"
+CREDENTIAL_UNAVAILABLE = "customer_credential_unavailable"
 
 
 SERVICE_HTTP = "service_http"
@@ -96,8 +99,8 @@ def parse_eligibility_payload(
         "session_kind": session_kind,
         "eligible": body["eligible"],
         "funding_source": funding_source,
-        "remaining_micros": remaining if type(remaining) is int and remaining >= 0 else 0,
-        "max_lease_micros": max_lease if type(max_lease) is int and max_lease >= 0 else 0,
+        "remaining_micros": remaining if type(remaining) is int and remaining >= 0 else None,
+        "max_lease_micros": max_lease if type(max_lease) is int and max_lease >= 0 else None,
         "reset_at": reset_at,
         "code": sanitize_error_code(body.get("code")),
         "reason_category": sanitize_reason_category(body.get("reason_category")),
@@ -180,6 +183,7 @@ class AdapterError(RuntimeError):
         retry_after: str | None = None,
         reason_category: str | None = None,
         request_id: str | None = None,
+        service_code: object = None,
     ):
         self.kind = code if isinstance(code, AdapterCode) else AdapterCode.parse(code)
         self.code = str(self.kind)
@@ -187,20 +191,36 @@ class AdapterError(RuntimeError):
         self.retry_after = retry_after
         self.reason_category = sanitize_reason_category(reason_category)
         self.request_id = sanitize_request_id(request_id)
+        # What the service itself said, where ``code`` names only the HTTP status.
+        self.service_code = sanitize_error_code(service_code)
         super().__init__(self.code)
 
 
-def _parse_core_error(response) -> tuple[str, str | None, str | None]:
-    """Parse safe `(code, reason_category, request_id)` from a structured Core error body."""
-    raw = response.read(LIMITS.account_http_response_bytes_max + 1)
-    if len(raw) > LIMITS.account_http_response_bytes_max:
-        return SERVICE_HTTP, None, None
+def sign_in_error(refused: AuthorityRefused) -> AdapterError:
+    """The account call's error for a sign-in authority that gave no token."""
+    if refused.code is AuthorityRefusal.CREDENTIAL_STORE_BUSY:
+        return AdapterError(refused.code.value, uncertain=False)
+    return AdapterError(AdapterCode(CREDENTIAL_UNAVAILABLE, refused.code.value), uncertain=False)
+
+
+def _error_body(response) -> Mapping[str, object]:
+    """The JSON object of an error reply; empty when it is not one, or was cut."""
     try:
-        body = json.loads(raw)
-    except (TypeError, ValueError):
-        return SERVICE_HTTP, None, None
-    if not isinstance(body, Mapping):
-        return SERVICE_HTTP, None, None
+        raw = response.read(LIMITS.account_http_response_bytes_max + 1)
+        body = json.loads(raw) if len(raw) <= LIMITS.account_http_response_bytes_max else None
+    except (OSError, HTTPException, ValueError):
+        return {}
+    return body if isinstance(body, Mapping) else {}
+
+
+def service_code(body: Mapping[str, object]) -> object:
+    """The code of an error reply, in Core's envelope or as a plain problem document."""
+    envelope = body.get("error")
+    return envelope.get("code") if isinstance(envelope, Mapping) else body.get("code")
+
+
+def _parse_core_error(body: Mapping[str, object]) -> tuple[str, str | None, str | None]:
+    """Parse safe `(code, reason_category, request_id)` from a structured Core error body."""
     err = body.get("error")
     err_obj = err if isinstance(err, Mapping) else {}
     code = sanitize_error_code(err_obj.get("code")) or SERVICE_HTTP
@@ -214,9 +234,31 @@ def _parse_core_error(response) -> tuple[str, str | None, str | None]:
 
 
 def api(url, token, *, payload=None, key=None, method=None, typed_core_errors=False):
-    mutating = payload is not None or (
-        method is not None and method not in ("GET", "HEAD")
-    )
+    """One JSON call. A saved sign-in whose token ended early is renewed, and the call sent once more.
+
+    A 401 means that the service did nothing, and the second call carries the same key and body.
+    """
+    options = {"payload": payload, "key": key, "method": method, "typed_core_errors": typed_core_errors}
+    try:
+        return _call(url, token, **options)
+    except AdapterError as refused:
+        try:
+            renewed = bearer_after_refusal(
+                url, token, refused.kind.status or 0, refused.service_code, reads=not _mutating(payload, method)
+            )
+        except AuthorityRefused as failure:
+            raise sign_in_error(failure) from failure
+        if renewed is None:
+            raise
+    return _call(url, renewed, **options)
+
+
+def _mutating(payload: object, method: str | None) -> bool:
+    return payload is not None or method not in (None, "GET", "HEAD")
+
+
+def _call(url, token, *, payload, key, method, typed_core_errors):
+    mutating = _mutating(payload, method)
     headers = {"Authorization": "Bearer " + token}
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -243,8 +285,9 @@ def api(url, token, *, payload=None, key=None, method=None, typed_core_errors=Fa
     except error.HTTPError as exc:
         header_req_id = extract_request_id(exc.headers)
         with exc:
+            body = _error_body(exc) if typed_core_errors or exc.code == HTTPStatus.UNAUTHORIZED else {}
             if typed_core_errors:
-                code, reason_category, body_req_id = _parse_core_error(exc)
+                code, reason_category, body_req_id = _parse_core_error(body)
             else:
                 code, reason_category, body_req_id = SERVICE_HTTP, None, None
         retry_after = (
@@ -258,6 +301,7 @@ def api(url, token, *, payload=None, key=None, method=None, typed_core_errors=Fa
             retry_after=retry_after,
             reason_category=reason_category,
             request_id=body_req_id or header_req_id,
+            service_code=service_code(body),
         ) from exc
     # A connection dropped before or inside the reply arrives raw, not as a URLError.
     except (TimeoutError, error.URLError, ConnectionError, HTTPException) as exc:

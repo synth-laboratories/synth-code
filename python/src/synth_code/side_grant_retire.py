@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .account_http import AdapterError, api
-from .side_grant import FILENAME, GrantRefused, is_grant_id, read
+from .side_grant import ENDED_FILENAME, FILENAME, GrantRefused, is_grant_id, read
 
 __all__ = ["Local", "Remote", "Retired", "account_revoke", "retire", "revoke"]
 
@@ -114,6 +114,7 @@ def account_revoke(grant_id: str) -> dict[str, str]:
 def _remove(path: Path) -> Local:
     try:
         path.unlink(missing_ok=True)
+        path.with_name(ENDED_FILENAME).unlink(missing_ok=True)
     except OSError:
         return Local.NOT_REMOVED
     return Local.REMOVED

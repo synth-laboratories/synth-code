@@ -41,6 +41,8 @@ class ProjectFileRefusal(StrEnum):
     CHANGED = "project_file_changed"
     UNREADABLE = "project_file_unreadable"
     NOT_UTF8 = "project_file_not_utf8"
+    LABELLED = "project_file_labelled"
+    ORIGIN_UNREADABLE = "project_file_origin_unreadable"
 
     @property
     def words(self) -> str:
@@ -55,6 +57,8 @@ _WORDS: Final = {
     ProjectFileRefusal.CHANGED: "changed while it was read",
     ProjectFileRefusal.UNREADABLE: "cannot be read",
     ProjectFileRefusal.NOT_UTF8: "not text",
+    ProjectFileRefusal.LABELLED: "its label is stricter than the project's",
+    ProjectFileRefusal.ORIGIN_UNREADABLE: "counts as Local only, because the record of its project cannot be read",
 }
 
 
@@ -157,13 +161,15 @@ def _locate(folder: Path, name: Path) -> _Located | None:
     named = folder / name
     try:
         real = named.resolve(strict=True)
-        project = _project_of(folder.resolve(strict=True))
+        project = project_of(folder.resolve(strict=True))
     except (FileNotFoundError, NotADirectoryError):
         return None
     except (OSError, RuntimeError) as error:  # a loop of links is a RuntimeError before Python 3.13
         raise ProjectFileRefused(str(name), ProjectFileRefusal.UNREADABLE) from error
     if credential_file(str(named)) is not None or credential_file(str(real)) is not None:
         raise ProjectFileRefused(str(name), ProjectFileRefusal.CREDENTIAL)
+    if _stricter(real, project):
+        raise ProjectFileRefused(str(name), ProjectFileRefusal.LABELLED)
     if not real.is_relative_to(project):
         raise ProjectFileRefused(str(name), ProjectFileRefusal.OUTSIDE)
     inside = real.relative_to(project)
@@ -173,7 +179,19 @@ def _locate(folder: Path, name: Path) -> _Located | None:
     return _Located(str(name), project, inside) if inside.parts else None
 
 
-def _project_of(folder: Path) -> Path:
+def _stricter(real: Path, project: Path) -> bool:
+    """Whether the person gave the file a stricter label than its project. Nobody asked for this read, so the file is
+    left out, and the session keeps its own label."""
+    from .project_rules import RulesUnreadable, rules_of
+
+    try:
+        rules = rules_of(project)
+    except RulesUnreadable:
+        return True
+    return any(label > rules.label and real.is_relative_to(file) for rule in rules.all for file, label in rule.files)
+
+
+def project_of(folder: Path) -> Path:
     """The repository that holds ``folder``, else ``folder``.
 
     A home folder kept in git is not the project of every folder below it.

@@ -12,7 +12,7 @@ extension NotebookWorkspace {
 
   func switchMode(_ raw: String) {
     guard let mode = NotebookMode(rawValue: raw.lowercased()) else { return }
-    setMode(mode)
+    choose(mode)
   }
 
   func setPendingCount(_ count: Int) {
@@ -38,6 +38,12 @@ extension NotebookWorkspace {
     remember()
   }
 
+  /// Sends the note that was written in the capture field, once the store takes it.
+  func capture() {
+    guard let note = state.captureDraft, !holdAsked(.capture) else { return }
+    request("capture", pageID: state.pageID, text: note)
+  }
+
   @objc func quickCapture() {
     guard project != nil, !busy else { return }
     guard response != nil else {
@@ -45,7 +51,6 @@ extension NotebookWorkspace {
       setMode(.notebook)
       return
     }
-    let currentPageID = state.pageID
     let controller = NotebookTextPromptController(
       title: "Capture to Today",
       initialValue: state.captureDraft ?? "",
@@ -58,7 +63,7 @@ extension NotebookWorkspace {
         self.dismissPrompts()
         self.state.captureDraft = value
         self.remember()
-        self.request("capture", pageID: currentPageID, text: value)
+        self.capture()
       },
       onCancel: { [weak self] in
         self?.dismissPrompts()
@@ -134,81 +139,5 @@ extension NotebookWorkspace {
         self?.dismissPrompts()
       })
     presentSheetPrompt(controller)
-  }
-
-  func textView(
-    _ textView: NSTextView,
-    shouldChangeTextIn affectedCharRange: NSRange,
-    replacementString: String?
-  ) -> Bool {
-    guard textView === editor, replacementString == "/", affectedCharRange.length == 0,
-      !editor.hasMarkedText(), window != nil,
-      let at = Range(affectedCharRange, in: editor.string)
-    else { return true }
-    let prefix = editor.string[..<at.lowerBound]
-    guard prefix.last?.isWhitespace ?? true else { return true }
-    slashAnchor = NSRange(location: affectedCharRange.location, length: 1)
-    DispatchQueue.main.async { [weak self] in self?.showInsertMenu() }
-    return true
-  }
-
-  private func showInsertMenu() {
-    guard let anchor = slashAnchor,
-      let span = Range(anchor, in: editor.string), editor.string[span] == "/",
-      editor.selectedRange().location == anchor.location + 1
-    else { return }
-    let menu = NSMenu()
-    for (title, action) in [
-      ("Page link", "[["), ("Block reference", "(("), ("Embed", "{{embed: (("),
-      ("Question", "question"), ("Ask an agent", "ask"), ("Source", "source"),
-      ("Evidence", "evidence"), ("Python cell", "experiment"), ("Lean", "theory"),
-      ("Paper", "paper"),
-    ] {
-      let item = NSMenuItem(title: title, action: #selector(insertAction(_:)), keyEquivalent: "")
-      item.target = self
-      item.representedObject = action
-      menu.addItem(item)
-    }
-    if let templates = response?.templates, !templates.isEmpty {
-      let choices = NSMenu()
-      for template in templates {
-        let item = NSMenuItem(title: template.name, action: #selector(insertTemplate(_:)), keyEquivalent: "")
-        item.target = self
-        item.representedObject = template.id
-        choices.addItem(item)
-      }
-      let item = NSMenuItem(title: "Template", action: nil, keyEquivalent: "")
-      item.submenu = choices
-      menu.addItem(item)
-    }
-    let rect = editor.firstRect(forCharacterRange: anchor, actualRange: nil)
-    let line = editor.window.map { editor.convert($0.convertFromScreen(rect), from: nil) }
-    open(menu, by: line ?? NSRect(x: 8, y: 8, width: 0, height: 0), in: editor)
-    slashAnchor = nil
-  }
-
-  /// The lines go after the open one, which is saved first, or where the new line stands.
-  @objc private func insertTemplate(_ sender: NSMenuItem) {
-    guard let template = sender.representedObject as? String, let anchor = slashAnchor,
-      let range = Range(anchor, in: editor.string), editor.string[range] == "/"
-    else { return }
-    editor.insertText("", replacementRange: anchor)
-    afterSave { [weak self] in
-      guard let self else { return }
-      self.request(
-        "template", pageID: self.state.pageID, blockID: self.state.blockID ?? self.zoomID, text: template,
-        suffix: self.state.blockID == nil ? "inside" : nil)
-    }
-  }
-
-  @objc private func insertAction(_ sender: NSMenuItem) {
-    guard let action = sender.representedObject as? String, let anchor = slashAnchor,
-      let range = Range(anchor, in: editor.string), editor.string[range] == "/"
-    else { return }
-    let literal = ["[[", "((", "{{embed: (("].contains(action)
-    editor.insertText(literal ? action : "", replacementRange: anchor)
-    // The opening of a link offers its own list.
-    if action == "question" { startQuestion() }
-    else if !literal { onResearchAction?(action, ownSelection) }
   }
 }

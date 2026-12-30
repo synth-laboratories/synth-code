@@ -59,14 +59,15 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python python3 -B -m pytest -q -s tests/tes
 
 ## Passive import preview and local revision history
 
-`notebook_roam.handle(project, owner, action, params)` also exposes passive JSON/EDN dry-run previews and read-only local snapshot history via `synth_code.notebook_history`:
+`notebook_roam.handle(project, owner, action, params)` also exposes passive JSON/EDN dry-run previews and local snapshot history via `synth_code.notebook_history`:
 
 | Action | Parameters | Result |
 | --- | --- | --- |
 | `import_preview` | `payload` or `path`, optional `format`, `max_pages` (<= 4096), `max_blocks` (<= 20000) | Passively parses a bounded Roam JSON or EDN export (up to 4 MiB) without mutating the project, reporting page/block counts, title/UID collisions (up to 200), and reference statistics. |
-| `history_list` | optional `limit` (1–200, default 50), `page_id` | Chronologically lists retained local project snapshots (`O_NOFOLLOW`, read-only). |
+| `history_list` | optional `limit` (1–200, default 50), `page_id` | Chronologically lists retained local project snapshots (`O_NOFOLLOW`, read-only). `made_at` and `change` come from the record of each save, and are null when it is not there. |
 | `history_diff` | `page_id`, `from_revision`, `to_revision` | Computes a read-only block-level diff for one page between two retained 64-hex revision digests. |
 | `history_restore_preview` | `page_id`, `target_revision`, `expected_current_revision` | Previews restoring a page from a retained snapshot without mutating the project; refuses stale current revisions. |
+| `history_restore` | the preview's `page_id`, `target_revision`, `expected_current_revision` and `approval_digest` | Saves the page as it was, as one more revision. The owner's app only. Refuses `concurrent_edit`, `preview_missing`, `page_deleted`, `lines_on_another_page`, `lines_from_another_page` and `the_day_has_another_page`. A grant loses each line whose restored words it does not reach now. |
 
 ## Small tools written by an agent
 

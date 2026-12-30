@@ -6,13 +6,20 @@ import gc
 from collections.abc import Sequence
 from dataclasses import dataclass
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from .activity_grouping import ActivityGroup
 from .cells import fit_cells
-from .conversation import LatestAnswer
-from .plugin_host import PinPositions
 from .render_types import DisplayRole, Row
-from .terminal_layout import TranscriptProjector, detail_rows
+from .terminal_inspection import Inspection
+from .terminal_layout import TranscriptProjector, detail_rows, page_rows, page_window
+
+if TYPE_CHECKING:
+    from .automation_view import AutomationsView
+    from .conversation import LatestAnswer
+    from .inline_views import InlineViews
+    from .math_macros import Scope
+    from .result_cards import ResultCards
 
 __all__ = ["TerminalViewport", "retain_rows"]
 
@@ -43,16 +50,33 @@ class VisibleTranscript:
     detail_offset: int
 
 
+class _EmptyPinPositions:
+    """Identity pin mapping used before any tool pins or SurfaceHost exist."""
+
+    __slots__ = ()
+    inserted: tuple[tuple[int, int], ...] = ()
+
+    def base_row(self, visible_row: int) -> tuple[int, int]:
+        return visible_row, 0
+
+    def visible_row(self, base_row: int, pill: int = 0) -> int:
+        return base_row
+
+
+_EMPTY_PIN_POSITIONS = _EmptyPinPositions()
+
+
 class TerminalViewport:
     def __init__(self, journal, commands, surfaces) -> None:
         self.journal = journal
         self.commands = commands
         self.surfaces = surfaces
         self.transcript = TranscriptProjector()
+        self.inspection = Inspection()
         self.projected: Sequence = []
         self.group_rows: dict[str, int] = {}
         self.side_rows: list = []
-        self._pin_positions = PinPositions()
+        self._pin_positions = _EMPTY_PIN_POSITIONS
         self._transcript_key = None
         self._side_key = None
         self.side_clock: int | None = None
@@ -69,18 +93,38 @@ class TerminalViewport:
         self.transcript.invalidate()
         self._transcript_key = None
 
+    def hold_manuscript(self, scope: Scope) -> None:
+        self.transcript.hold_manuscript(scope)
+        self._transcript_key = None
+
+    def hold_automations(self, view: AutomationsView, through: int) -> None:
+        if self.transcript.hold_automations(view, through):
+            self._transcript_key = None
+
+    def hold_inline(self, views: InlineViews) -> None:
+        self.transcript.hold_inline(views)
+        self._transcript_key = None
+
+    def hold_results(self, cards: ResultCards | None) -> None:
+        self.transcript.hold_results(cards)
+        self._transcript_key = None
+
+    def hold_queued(self, queued: frozenset[str]) -> None:
+        if self.transcript.hold_queued(queued):
+            self._transcript_key = None
+
     def update(
         self, panes, capacity, offset, *, follow, trace, side_models,
         carded: frozenset[str] = frozenset(),
     ) -> int:
-        journal, host = self.journal, self.surfaces.host
+        journal = self.journal
         panels = journal.panels
         expanded_auto = frozenset(self.surfaces.auto_group_expanded)
         transcript_key = (
             journal.cursor,
             journal.live_revision,
-            host.generation,
-            self.surfaces.agent_ui.revision,
+            self.surfaces.host_generation,
+            self.surfaces.agent_ui_revision,
             len(self.commands),
             tuple(panels.seen.items()),
             panes.core_width,
@@ -123,10 +167,10 @@ class TerminalViewport:
         capacity, width, panel_open, tool_selection_permitted,
     ) -> VisibleTranscript:
         inspecting = bool(overlay or shown)
-        details = detail_rows(overlay, shown, overlay_command, width)
+        details = page_rows(detail_rows(overlay, shown, overlay_command, width), width)
         detail_offset = min(max(0, detail_offset), max(0, len(details) - capacity))
         if inspecting:
-            body = details[detail_offset : detail_offset + capacity]
+            body = page_window(details, detail_offset, capacity, width)
         else:
             body = self.projected[offset : offset + capacity]
             if not panel_open and capacity >= 3 and body and offset > 0:
@@ -134,6 +178,20 @@ class TerminalViewport:
         groups = self.highlight_groups(body, offset) if not (inspecting or panel_open) else {}
         tools = self.select_visible_tools(body, offset, permitted=tool_selection_permitted)
         return VisibleTranscript(body, groups, tools, details, detail_offset)
+
+    def start_inspection(self, key, body, offset, groups) -> bool:
+        conversation = self.transcript._conversation
+        frame = conversation._frame if conversation is not None else None
+        return self.inspection.start(key, frame, groups, self.highlight_tools(body, offset, mark=False))
+
+    def inspect(self, body, groups, offset, capacity, width, waiting, *, can_edit: bool) -> list[Row]:
+        conversation = self.transcript._conversation
+        frame = conversation._frame if conversation is not None else None
+        tools = self.highlight_tools(body, offset, mark=False) if self.inspection.active else {}
+        return self.inspection.rows(
+            body, frame, groups, tools, width=width, capacity=capacity,
+            timeline=self.journal.timeline, waiting=waiting, can_edit=can_edit,
+        )
 
     def _top_edge(self, offset: int, width: int) -> Row | None:
         """The mark on the pane's top row while an answer is cut there, else None."""
@@ -185,7 +243,7 @@ class TerminalViewport:
         conversation = self.transcript._conversation
         if conversation is None:
             return (key,)
-        groups = tuple(ActivityGroup.decode(group) for group in self.surfaces.host.activity_groups)
+        groups = tuple(ActivityGroup.decode(group) for group in self.surfaces.host_activity_groups)
         return conversation.follow_group(key, groups)
 
     def _project(
@@ -193,7 +251,7 @@ class TerminalViewport:
         carded: frozenset[str] = frozenset(),
         expanded_auto_groups: frozenset[str] = frozenset(),
     ) -> int:
-        journal, host = self.journal, self.surfaces.host
+        journal = self.journal
         base_row, pill = self._pin_positions.base_row(offset)
         anchor = self.transcript.viewport_anchor(base_row) if not follow else None
         rows, _ = self.transcript.project(
@@ -204,6 +262,7 @@ class TerminalViewport:
             trace,
             follow,
             live_transcript=journal.live.transcript,
+            grade_history=getattr(journal, "grade_history", None),
             activity_groups=self.surfaces.activity_groups,
             viewport_anchor=anchor,
             viewport_rows=capacity,
@@ -213,12 +272,13 @@ class TerminalViewport:
         )
         if self.transcript.retained:
             retain_rows()
-        self.projected, self.group_rows, self._pin_positions = host.pin_rows(
+        self.projected, self.group_rows, self._pin_positions = self.surfaces.pin_rows(
             rows,
             self.transcript.tool_rows,
             width,
             self.transcript.activity_group_rows,
             live_turns=journal.live.active,
+            empty_pins=_EMPTY_PIN_POSITIONS,
         )
         if anchor is not None and (restored := self.transcript.viewport_offset(anchor)) is not None:
             return self._pin_positions.visible_row(restored, pill)

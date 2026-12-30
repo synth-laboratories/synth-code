@@ -9,6 +9,7 @@ use crate::{
     turn_actor::{ControlBatch, JobPhase, Turn, TurnMsg},
 };
 use anyhow::{Context, Result, ensure};
+use engine_core::limits::PROVIDER_REQUEST_WRITE_TIMEOUT_SECONDS;
 use serde::Serialize;
 use serde_json::json;
 use std::{path::Path, time::Duration};
@@ -46,6 +47,9 @@ struct AdapterRequest<'a> {
     adapter_custody_fd: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     adapter_session: Option<u64>,
+    /// What this request may not take off this Mac (`turn_context::security_md`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    this_mac_only: Vec<String>,
 }
 
 pub(crate) async fn run_adapter(
@@ -57,6 +61,17 @@ pub(crate) async fn run_adapter(
     let binding = dispatch.session_binding();
     let timeout =
         Duration::from_secs(LIMITS.timeout_seconds(&binding.role, dispatch.provider().id()));
+    use crate::step_loop::StepJournal as _;
+    let run = turn.run.to_owned();
+    let this_mac_only = turn
+        .journal
+        .transact(move |db| {
+            let tx = db.transaction()?;
+            let lines = crate::turn_context::security_md::this_mac_only(&tx, &run)?;
+            tx.commit()?;
+            Ok(lines)
+        })
+        .await?;
     // Every provider turn owns a fresh adapter process; nothing is pooled.
     let mut session = ProviderSession::spawn(turn, directory)?;
     let request = AdapterRequest {
@@ -65,6 +80,7 @@ pub(crate) async fn run_adapter(
         budgets: &LIMITS,
         adapter_custody_fd: session.custody_fd,
         adapter_session: None,
+        this_mac_only,
     };
 
     let mut stream = AdapterStream::default();
@@ -140,6 +156,37 @@ impl SessionFraming {
 }
 
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(PROVIDER_REQUEST_WRITE_TIMEOUT_SECONDS);
+
+/// Give the adapter its request. `None`: the turn was stopped first.
+///
+/// The part of the request that the pipe cannot hold waits until the adapter's Python has started
+/// and reads. Stop ends that wait. Other controls that come meanwhile are returned, to be written
+/// after the request.
+async fn write_request(
+    turn: &Turn<'_>,
+    input: &mut ChildStdin,
+    request: &AdapterRequest<'_>,
+    wait: Duration,
+    controls: &mut watch::Receiver<TurnMsg>,
+) -> Result<Option<Vec<ControlBatch>>> {
+    let mut claimed = Vec::new();
+    let mut written = std::pin::pin!(write_frame(turn, input, request, wait));
+    loop {
+        tokio::select! {
+            biased;
+            notice = controls.changed() => {
+                notice.context("turn_control_mailbox_closed")?;
+                let batch = turn.claim_controls().await?;
+                if batch.phase != JobPhase::Running {
+                    return Ok(None);
+                }
+                claimed.push(batch);
+            }
+            done = &mut written => return done.map(|()| Some(claimed)),
+        }
+    }
+}
 
 async fn read_adapter(
     turn: &Turn<'_>,
@@ -151,7 +198,14 @@ async fn read_adapter(
     framing: &mut SessionFraming,
 ) -> Result<AdapterOutcome> {
     let (child, input, output) = (&mut session.child, &mut session.input, &mut session.output);
-    write_frame(turn, input, request, deadline).await?;
+    let wait = remaining(deadline).min(REQUEST_WRITE_TIMEOUT);
+    let Some(claimed) = write_request(turn, input, request, wait, controls).await? else {
+        return Ok(turn.cancelled());
+    };
+    for batch in claimed {
+        stream.after = batch.cursor;
+        write_controls(turn, input, batch, deadline, framing.reservation).await?;
+    }
     let mut first_frame = true;
     let mut reader = AdapterReader::default();
     let mut stopping: Option<Instant> = None;
@@ -281,6 +335,7 @@ async fn write_control(
     deadline: Instant,
     reservation: Option<u64>,
 ) -> Result<()> {
+    let wait = remaining(deadline).min(CONTROL_WRITE_TIMEOUT);
     match reservation {
         Some(reservation) => {
             write_frame(
@@ -290,35 +345,40 @@ async fn write_control(
                     adapter_control_reservation: reservation,
                     control,
                 },
-                deadline,
+                wait,
             )
             .await
         }
-        None => write_frame(turn, input, control, deadline).await,
+        None => write_frame(turn, input, control, wait).await,
     }
+}
+
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 async fn write_frame(
     turn: &Turn<'_>,
     input: &mut ChildStdin,
     frame: &impl Serialize,
-    deadline: Instant,
+    wait: Duration,
 ) -> Result<()> {
     let mut bytes = serde_json::to_vec(frame)?;
     bytes.push(b'\n');
-    time::timeout_at(
-        deadline.min(Instant::now() + CONTROL_WRITE_TIMEOUT),
-        input.write_all(&bytes),
-    )
-    .await
-    .map_err(|_| {
-        let mut fault = turn.fault(
+    time::timeout(wait, input.write_all(&bytes))
+        .await
+        .map_err(|_| {
+            let mut fault = turn.fault(
             FaultCode::AdapterTransport,
-            "adapter stdin write exceeded deadline",
+            format!(
+                "the adapter did not read a frame of {} bytes from its standard input within {}ms",
+                bytes.len(),
+                wait.as_millis()
+            ),
         );
-        fault.in_doubt = true;
-        fault
-    })??;
+            fault.in_doubt = true;
+            fault
+        })??;
     Ok(())
 }
 
@@ -381,6 +441,10 @@ impl AdapterReader {
 }
 
 #[cfg(test)]
+#[path = "worker_write_tests.rs"]
+mod write_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde::Deserialize;
@@ -400,12 +464,14 @@ mod tests {
                 "request_identity":"journal/run/swarm-dispatch/turn/1"
             }"#,
         )?)?;
+        let private = "a \"private\" line";
         let request = AdapterRequest {
             dispatch: &dispatch,
             adapter_timeout_seconds: 15,
             budgets: &LIMITS,
             adapter_custody_fd: 4,
             adapter_session: Some(27),
+            this_mac_only: vec![private.to_owned()],
         };
         #[derive(Deserialize)]
         struct Envelope {
@@ -414,6 +480,7 @@ mod tests {
             delegated_write: bool,
             adapter_custody_fd: i32,
             adapter_session: Option<u64>,
+            this_mac_only: Vec<String>,
         }
         #[derive(Deserialize)]
         struct SwarmRequest {
@@ -427,7 +494,7 @@ mod tests {
         assert!(actual.delegated_write);
         assert_eq!(actual.adapter_custody_fd, 4);
         assert_eq!(actual.adapter_session, Some(27));
+        assert_eq!(actual.this_mac_only, [private]);
         Ok(())
     }
-
 }

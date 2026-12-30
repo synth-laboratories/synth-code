@@ -10,26 +10,34 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
-import importlib
 import json
 import os
 import re
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from .limits import LIMITS
+from .notebook_authorship import without_authors
 from .notebook_bridge_security import (
     _is_non_public_ip,
     contains_host_home_path,
-    is_env_offline,
     map_index_audience_to_v2,
-    validate_https_origin,
+)
+from .notebook_index_custody import PinAccess, PinCustody, PinRetention
+from .notebook_index_parts import (
+    IndexBridgeError,
+    IndexBridgeRefusalCode,
+    NotePart,
+    is_whole,
+    part_text,
+    redacted,
+    selected_parts,
 )
 from .notebook_lock import let_go
 from .notebook_project import (
@@ -58,9 +66,9 @@ __all__ = [
     "PinnedIndexCitation",
     "ScopedIndexQuery",
     "build_scoped_index_query",
-    "execute_scoped_index_query",
     "list_pinned_index_citations",
     "pin_index_citation_to_notebook",
+    "update_pin_custody",
 ]
 
 SCOPED_QUERY_SCHEMA = "synth.notebook-index-query.v1"
@@ -84,7 +92,6 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\Z")
 _SYNTH_URI_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _ALLOWED_PIN_SCHEMES = frozenset({"https", "synth-index"})
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 
 
 class IndexAudienceScope(StrEnum):
@@ -100,27 +107,6 @@ class IndexAudienceScope(StrEnum):
 
     def to_v2_audience(self) -> str:
         return map_index_audience_to_v2(self.value)
-
-
-class IndexBridgeRefusalCode(StrEnum):
-    """Typed fail-closed refusal codes for the Notebook Index bridge."""
-
-    WHOLE_NOTEBOOK_REFUSED = "index_bridge_whole_notebook_refused"
-    OFFLINE_REFUSED = "index_bridge_offline_refused"
-    AUDIENCE_INVALID = "index_bridge_audience_invalid"
-    BLOCK_NOT_FOUND = "index_bridge_block_not_found"
-    CITATION_INVALID = "index_bridge_citation_invalid"
-    HOST_PATH_REFUSED = "index_bridge_host_path_refused"
-    PLUGIN_UNAVAILABLE = "index_bridge_plugin_unavailable"
-    STORAGE_ERROR = "index_bridge_storage_error"
-
-
-class IndexBridgeError(ValueError):
-    """Typed refusal raised by the Notebook Index bridge without silent fallback."""
-
-    def __init__(self, code: IndexBridgeRefusalCode, detail: str) -> None:
-        self.code = code
-        super().__init__(f"{code.value}: {detail}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +167,10 @@ class ScopedIndexQuery:
 
 @dataclass(frozen=True, slots=True)
 class PinnedIndexCitation:
-    """Immutable Synth Index citation pinned into a local notebook's private evidence store."""
+    """A Synth Index citation as saved in the notebook's private evidence store.
+
+    This is the stored record. Show, quote or export it only through ``notebook_index_pins``.
+    """
 
     pin_id: str
     project_id: str
@@ -198,6 +187,7 @@ class PinnedIndexCitation:
     clickable_uri: str | None
     pinned_at: str
     pin_digest_sha256: str
+    custody: PinCustody = field(default_factory=PinCustody)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -209,6 +199,7 @@ class PinnedIndexCitation:
             "audience_scope": self.audience_scope.value, "asset_id": self.asset_id,
             "title": self.title, "excerpt": self.excerpt, "clickable_uri": self.clickable_uri,
             "pinned_at": self.pinned_at, "pin_digest_sha256": self.pin_digest_sha256,
+            "custody": self.custody.to_dict(),
         }
 
 
@@ -222,7 +213,7 @@ def _block_digest(block: Block) -> str:
             "id": block.id,
             "text": block.text,
             "references": list(block.references),
-            "metadata": block.metadata,
+            "metadata": without_authors(block).metadata,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -262,7 +253,7 @@ def _coerce_audience(audience_scope: str | IndexAudienceScope) -> IndexAudienceS
 
 def build_scoped_index_query(
     project: NotebookProject,
-    selection_block_ids: Sequence[str],
+    selection: Sequence[str | NotePart],
     audience_scope: str | IndexAudienceScope,
     max_selection_bytes: int = DEFAULT_MAX_SELECTION_BYTES,
     *,
@@ -271,7 +262,7 @@ def build_scoped_index_query(
     endpoint_configured: bool = True,
     offline: bool = False,
 ) -> ScopedIndexQuery:
-    """Build a strictly bounded query from ONLY the selected notebook blocks.
+    """Build a strictly bounded query from ONLY the selected blocks, or the chosen part of each.
 
     Hard-refuses whole-notebook uploads (`index_bridge_whole_notebook_refused`) and
     offline/unconfigured remote lookups (`index_bridge_offline_refused`) with zero
@@ -288,30 +279,8 @@ def build_scoped_index_query(
             IndexBridgeRefusalCode.WHOLE_NOTEBOOK_REFUSED,
             f"max_selection_bytes must be an integer in 1..{MAX_SELECTION_BYTES}",
         )
-    if isinstance(selection_block_ids, (str, bytes)) or not selection_block_ids:
-        raise IndexBridgeError(
-            IndexBridgeRefusalCode.WHOLE_NOTEBOOK_REFUSED,
-            "Explicit non-empty selection_block_ids are required; whole-notebook upload is refused",
-        )
-
-    ordered_ids: list[str] = []
-    seen: set[str] = set()
-    for raw_id in selection_block_ids:
-        if not isinstance(raw_id, str) or not raw_id.strip():
-            raise IndexBridgeError(
-                IndexBridgeRefusalCode.WHOLE_NOTEBOOK_REFUSED,
-                "Selection block IDs must be non-empty strings",
-            )
-        cleaned = raw_id.strip()
-        if cleaned in {"*", "all", "ALL", "notebook", "project"}:
-            raise IndexBridgeError(
-                IndexBridgeRefusalCode.WHOLE_NOTEBOOK_REFUSED,
-                f"Wildcard selection {cleaned!r} refused; select specific blocks only",
-            )
-        if cleaned not in seen:
-            seen.add(cleaned)
-            ordered_ids.append(cleaned)
-
+    parts = selected_parts(selection)
+    ordered_ids = [part.block_id for part in parts]
     if len(ordered_ids) > MAX_SELECTION_BLOCKS:
         raise IndexBridgeError(
             IndexBridgeRefusalCode.WHOLE_NOTEBOOK_REFUSED,
@@ -331,7 +300,10 @@ def build_scoped_index_query(
             "Notebook contains no blocks to select",
         )
     non_empty_ids = {bid for bid, (_, blk) in blocks_by_id.items() if blk.text.strip()}
-    selected_set = set(ordered_ids)
+    selected_set = {
+        part.block_id for part in parts
+        if part.block_id in blocks_by_id and is_whole(blocks_by_id[part.block_id][1].text, part)
+    }
     if (total_blocks > 1 and selected_set == set(blocks_by_id)) or (
         len(non_empty_ids) > 1 and non_empty_ids.issubset(selected_set)
     ):
@@ -343,7 +315,7 @@ def build_scoped_index_query(
     excerpts: list[SelectedBlockExcerpt] = []
     text_parts: list[str] = []
     total_bytes = 0
-    for block_id in ordered_ids:
+    for block_id, part in zip(ordered_ids, parts, strict=True):
         found = blocks_by_id.get(block_id)
         if found is None:
             raise IndexBridgeError(
@@ -351,7 +323,7 @@ def build_scoped_index_query(
                 f"Selected block {block_id!r} does not exist in notebook project",
             )
         page_id, block = found
-        cleaned_text = _BEARER_RE.sub("Bearer <redacted>", block.text).strip()
+        cleaned_text = part_text(block.text, part)
         if not cleaned_text:
             raise IndexBridgeError(
                 IndexBridgeRefusalCode.BLOCK_NOT_FOUND,
@@ -423,55 +395,6 @@ def build_scoped_index_query(
         limit=bounded_limit,
         notebook_uploaded=False,
     )
-
-
-def execute_scoped_index_query(
-    query: ScopedIndexQuery,
-    *,
-    client: Any | None = None,
-    endpoint_url: str | None = None,
-    auth_token: str | None = None,
-    transport: Any | None = None,
-    allowed_hosts: Sequence[str] | None = None,
-    offline: bool = False,
-) -> dict[str, Any]:
-    """Execute a pre-built ``ScopedIndexQuery`` via an explicitly configured Index client."""
-    if offline or is_env_offline():
-        raise IndexBridgeError(
-            IndexBridgeRefusalCode.OFFLINE_REFUSED,
-            "Cannot execute remote Index query while offline",
-        )
-    if client is None or endpoint_url is not None:
-        try:
-            cleaned_url = validate_https_origin(endpoint_url, allowed_hosts=allowed_hosts)
-        except (ValueError, TypeError) as exc:
-            raise IndexBridgeError(IndexBridgeRefusalCode.OFFLINE_REFUSED, str(exc)) from exc
-    if client is None:
-        try:
-            mod = importlib.import_module("synth_code_plugins.synth_index.client")
-        except ModuleNotFoundError as exc:
-            raise IndexBridgeError(
-                IndexBridgeRefusalCode.PLUGIN_UNAVAILABLE,
-                "Optional synth_index plugin is not installed in this build",
-            ) from exc
-        client = mod.SynthIndexClient(
-            endpoint_url=cleaned_url,
-            auth_token=auth_token,
-            transport=transport,
-            offline=False,
-        )
-
-    result = client.search(
-        query.query_text,
-        collections=query.collections or None,
-        limit=query.limit,
-    )
-    payload = result.to_dict() if hasattr(result, "to_dict") else dict(result)
-    payload["notebook_uploaded"] = False
-    payload["selection_block_ids"] = list(query.selection_block_ids)
-    payload["selection_digest_sha256"] = query.selection_digest_sha256
-    payload["audience_scope"] = query.audience_scope.value
-    return payload
 
 
 def _validate_citation_uri(uri: str | None) -> str | None:
@@ -613,16 +536,49 @@ def _load_pins(directory: int, project_id: str) -> list[dict[str, Any]]:
         ) from exc
 
 
+def _save_pins(directory: int, project_id: str, entries: list[dict[str, Any]]) -> None:
+    ledger = {"schema": INDEX_CITATION_SCHEMA, "project_id": project_id, "citations": entries}
+    raw = json.dumps(ledger, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    _write(directory, _CITATIONS_LEDGER, raw)
+
+
+def update_pin_custody(
+    project: NotebookProject, change: Callable[[PinnedIndexCitation], PinCustody]
+) -> int:
+    """Replace the custody of each pin with what ``change`` returns. Saved text is never touched."""
+    snapshot = project.read()
+    with _evidence_dir(project, write=False) as existing:
+        if existing is None:
+            return 0
+    with _evidence_dir(project, write=True) as directory:
+        assert directory is not None
+        entries = _load_pins(directory, snapshot.project_id)
+        changed = 0
+        for entry in entries:
+            pin = _pin_from_entry(entry)
+            custody = change(pin)
+            if custody != pin.custody:
+                entry["custody"] = custody.to_dict()
+                changed += 1
+        if changed:
+            _save_pins(directory, snapshot.project_id, entries)
+    return changed
+
+
 def pin_index_citation_to_notebook(
     project: NotebookProject,
     citation_payload: Mapping[str, Any],
     *,
     anchor_block_id: str | None = None,
+    account: str | None = None,
 ) -> PinnedIndexCitation:
     """Pin an authorized Synth Index citation into the local notebook's private evidence store.
 
     Enforces immutable ``(contribution_id, revision_id, revision_digest_sha256, audience_scope)``
     provenance, blocks local host-home path leaks, and never mutates researcher prose.
+
+    ``account`` is the signed-in account that read the source, never a value from the payload.
+    The title and excerpt are saved only for a known account and with ``local_retention: permitted``.
     """
     if not isinstance(citation_payload, Mapping):
         raise IndexBridgeError(
@@ -671,14 +627,8 @@ def pin_index_citation_to_notebook(
                 "asset_id contains disallowed traversal or exceeds 128 bytes",
             )
 
-    title = _BEARER_RE.sub(
-        "Bearer <redacted>",
-        str(citation_payload.get("title") or contribution_id).strip(),
-    )
-    excerpt = _BEARER_RE.sub(
-        "Bearer <redacted>",
-        str(citation_payload.get("excerpt") or citation_payload.get("snippet") or "").strip(),
-    )
+    title = redacted(str(citation_payload.get("title") or contribution_id).strip())
+    excerpt = redacted(str(citation_payload.get("excerpt") or citation_payload.get("snippet") or "").strip())
     _reject_host_home_path("title", title)
     _reject_host_home_path("excerpt", excerpt)
     if len(title.encode("utf-8")) > MAX_TITLE_BYTES:
@@ -691,6 +641,9 @@ def pin_index_citation_to_notebook(
             IndexBridgeRefusalCode.CITATION_INVALID,
             f"Citation excerpt exceeds {MAX_EXCERPT_BYTES} UTF-8 bytes",
         )
+    permitted = account is not None and citation_payload.get("local_retention") == PinRetention.PERMITTED
+    if not permitted:
+        title, excerpt = contribution_id, ""
     clickable_uri = _validate_citation_uri(
         citation_payload.get("clickable_uri") or citation_payload.get("uri")
     )
@@ -742,6 +695,11 @@ def pin_index_citation_to_notebook(
         clickable_uri=clickable_uri,
         pinned_at=pinned_at,
         pin_digest_sha256=_sha256_bytes(provenance_bytes),
+        custody=PinCustody(
+            account=account,
+            access=PinAccess.UNCONFIRMED if account is None else PinAccess.CONFIRMED,
+            retention=PinRetention.PERMITTED if permitted else PinRetention.NOT_PERMITTED,
+        ),
     )
 
     with _evidence_dir(project, write=True) as directory:
@@ -753,47 +711,54 @@ def pin_index_citation_to_notebook(
                 "pinned index citation limit reached",
             )
         entries.append(pin.to_dict())
-        ledger_raw = json.dumps(
-            {
-                "schema": INDEX_CITATION_SCHEMA,
-                "project_id": snapshot.project_id,
-                "citations": entries,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
-        _write(directory, _CITATIONS_LEDGER, ledger_raw)
+        _save_pins(directory, snapshot.project_id, entries)
 
     return pin
 
 
 def list_pinned_index_citations(project: NotebookProject) -> tuple[PinnedIndexCitation, ...]:
-    """Passively read all pinned Synth Index citations from the notebook's evidence store."""
+    """The stored records. A screen, an agent or an export reads ``notebook_index_pins`` instead."""
     snapshot = project.read()
     with _evidence_dir(project, write=False) as directory:
         if directory is None:
             return ()
         entries = _load_pins(directory, snapshot.project_id)
-    out: list[PinnedIndexCitation] = []
-    for item in entries:
-        out.append(
-            PinnedIndexCitation(
-                pin_id=str(item["pin_id"]),
-                project_id=str(item["project_id"]),
-                project_revision=str(item["project_revision"]),
-                anchor_block_id=item.get("anchor_block_id"),
-                anchor_block_digest_sha256=item.get("anchor_block_digest_sha256"),
-                contribution_id=str(item["contribution_id"]),
-                revision_id=str(item["revision_id"]),
-                revision_digest_sha256=str(item["revision_digest_sha256"]),
-                audience_scope=_coerce_audience(str(item["audience_scope"])),
-                asset_id=item.get("asset_id"),
-                title=str(item["title"]),
-                excerpt=str(item["excerpt"]),
-                clickable_uri=item.get("clickable_uri"),
-                pinned_at=str(item["pinned_at"]),
-                pin_digest_sha256=str(item["pin_digest_sha256"]),
-            )
+    return tuple(_pin_from_entry(item) for item in entries)
+
+
+def _pin_from_entry(item: Mapping[str, Any]) -> PinnedIndexCitation:
+    """Read one saved pin. The file may have been edited, so it meets the same patterns as a new pin."""
+    try:
+        custody = PinCustody.from_entry(item)
+        pin = PinnedIndexCitation(
+            pin_id=str(item["pin_id"]),
+            project_id=str(item["project_id"]),
+            project_revision=str(item["project_revision"]),
+            anchor_block_id=item.get("anchor_block_id"),
+            anchor_block_digest_sha256=item.get("anchor_block_digest_sha256"),
+            contribution_id=str(item["contribution_id"]),
+            revision_id=str(item["revision_id"]),
+            revision_digest_sha256=str(item["revision_digest_sha256"]),
+            audience_scope=_coerce_audience(str(item["audience_scope"])),
+            asset_id=item.get("asset_id"),
+            title=str(item["title"]),
+            excerpt=str(item["excerpt"]),
+            clickable_uri=_validate_citation_uri(item.get("clickable_uri")),
+            pinned_at=str(item["pinned_at"]),
+            pin_digest_sha256=str(item["pin_digest_sha256"]),
+            custody=custody,
         )
-    return tuple(out)
+    except (KeyError, ValueError) as exc:
+        cause = str(exc) if isinstance(exc, ValueError) else "a pinned index citation lacks a field"
+        raise IndexBridgeError(IndexBridgeRefusalCode.STORAGE_ERROR, cause) from exc
+    ids = (pin.pin_id, pin.contribution_id, pin.revision_id)
+    digests = (pin.revision_digest_sha256, pin.pin_digest_sha256)
+    note = "" if pin.anchor_block_id is None else pin.anchor_block_id
+    if (
+        not all(_SAFE_ID_RE.fullmatch(value) for value in ids)
+        or not all(_SHA256_RE.fullmatch(value) for value in digests)
+        or not isinstance(note, str)
+        or not note.isprintable()
+    ):
+        raise IndexBridgeError(IndexBridgeRefusalCode.STORAGE_ERROR, "a pinned index citation has an invalid id or digest")
+    return pin

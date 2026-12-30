@@ -24,13 +24,18 @@ SUPPORTING = "supporting"
 
 
 class Against(StrEnum):
-    """The evidence relations that speak against a claim."""
+    """The evidence relations that speak against or leave open a claim."""
 
     CONTRARY = "contrary"
     FAILED = "failed"
+    INCONCLUSIVE = "inconclusive"
 
 
-_LEAD = {Against.CONTRARY: "Evidence against", Against.FAILED: "Failed attempt on"}
+_LEAD = {
+    Against.CONTRARY: "Evidence against",
+    Against.FAILED: "Failed attempt on",
+    Against.INCONCLUSIVE: "Inconclusive result on",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,7 +79,7 @@ def pinned_against(project: NotebookProject | CodeFolder) -> tuple[PinnedAgainst
         subjects.setdefault(pin.block_id, set()).update(name for name in (pin.run_id, pin.source_path) if name)
     return tuple(
         _against(pin, texts, frozenset(subjects[pin.block_id]))
-        for pin in latest.values() if pin.relation != SUPPORTING
+        for pin in latest.values() if pin.relation in tuple(Against)
     )
 
 

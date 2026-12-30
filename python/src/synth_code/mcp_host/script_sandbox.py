@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Final
 
-from .. import bubblewrap
+from .. import bubblewrap, bubblewrap_filter
 from ..seatbelt import HOMEBREW_LIBRARIES
 
 # Same rules as workspace_evaluator._MAC_PROFILE, without the snapshot: the child reads nothing but
@@ -163,5 +163,5 @@ def command(rpc_in: int, rpc_out: int) -> list[str]:
                 wrapped.extend(("--ro-bind", path, path))
         if not any(prefix.is_relative_to(path) for path in system):
             wrapped.extend(("--ro-bind", str(prefix), str(prefix)))
-        return [*wrapped, "--", *entry]
+        return bubblewrap_filter.closed([*wrapped, "--", *entry])
     raise SandboxUnsupported(sys.platform)

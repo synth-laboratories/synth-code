@@ -57,6 +57,15 @@ _CONTEXT = {
 # Where an agent's review limit is set (`LimitSource`, src/review_limit.rs).
 _LIMIT_SOURCES = {"runtime": "Default", "project": "Project", "profile": "Profile"}
 
+# Closed mapping of Rust `SkipReason` (`src/wakes/stale_card.rs`).
+_WAKE_SKIP_LABELS = {
+    "card_answered": "Already answered",
+    "idle_terminal_panels": "No new panel evidence",
+    "idle_ended_streams": "All streams ended",
+    "role_removed": "Agent removed",
+    "reaction_depth_exceeded": "Reaction depth limit reached",
+}
+
 
 def _policy_rows(policy):
     """Summarize the active role grants without exposing prompt, rule or tool text."""
@@ -334,7 +343,7 @@ class AgentState:
         if kind == "wake.fired":
             return _signal(data.get("key", ""))
         if kind == "wake.skipped":
-            return "Already answered" if data.get("reason") == "card_answered" else "Check skipped"
+            return _WAKE_SKIP_LABELS.get(data.get("reason"), "Check skipped")
         if kind == "side_digest.skipped_unchanged":
             return "No changes"
         if kind == "message.completed" and data.get("phase") == "final":

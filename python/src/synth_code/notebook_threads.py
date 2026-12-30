@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
-import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,8 +14,9 @@ from . import notebook_tool_journal as tool_journal
 from . import notebook_workspace_git as workspace_git
 from .limits import LIMITS
 from .notebook_project import NotebookProject, ProjectSnapshot, new_id
+from .notebook_thread_schema import ThreadError, database as _database
 
-__all__ = ["ThreadError", "handle"]
+__all__ = ["ThreadError", "check_codex_binding", "codex_target", "handle", "has_codex_binding", "queue_codex_steer", "thread_store"]
 
 _MAX_TEXT = ANSWER_MAX = LIMITS.notebook_threads_max_text
 _MAX_THREADS = LIMITS.notebook_threads_max_threads
@@ -28,36 +27,7 @@ _MAX_CITATIONS = LIMITS.notebook_threads_max_citations
 _MAX_BRANCH_ITEMS = LIMITS.notebook_threads_max_branch_items
 _ACTIVE = ("claimed", "delivered")
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS thread (
- id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
- analyst TEXT, supports_steer INTEGER NOT NULL, base_revision TEXT NOT NULL,
- parent_id TEXT, parent_turn_id TEXT, fork_selection TEXT,
- manual_pause INTEGER NOT NULL DEFAULT 0, pause_id TEXT, pause_epoch INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS turn (
- id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES thread(id),
- instruction TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_json TEXT NOT NULL,
- revision TEXT NOT NULL, selection TEXT, mode TEXT NOT NULL, active_turn_id TEXT,
- state TEXT NOT NULL, claim_token TEXT, answer TEXT, citations TEXT, error TEXT,
- completion_json TEXT, UNIQUE(thread_id,idempotency_key)
-);
-CREATE TABLE IF NOT EXISTS turn_clock (turn_id TEXT PRIMARY KEY REFERENCES turn(id), started REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS decision (
- id TEXT PRIMARY KEY, turn_id TEXT NOT NULL UNIQUE REFERENCES turn(id),
- description TEXT NOT NULL, state TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS pause_receipt (
- id TEXT PRIMARY KEY, project_id TEXT NOT NULL, all_projects INTEGER NOT NULL,
- targets TEXT NOT NULL, state TEXT NOT NULL
-);
-"""
-
-
-class ThreadError(ValueError):
-    def __init__(self, code: str, detail: str):
-        self.code = code
-        super().__init__(f"{code}: {detail}")
+_SELECT = "SELECT *, EXISTS(SELECT 1 FROM question_thread WHERE thread_id=thread.id) AS reviewed_question FROM thread"
 
 
 def _json(value: Any) -> str:
@@ -118,52 +88,47 @@ def _selection(value: Any, snapshot: ProjectSnapshot) -> str | None:
     return _json(value)
 
 
-@contextmanager
-def _database(owner: Path, project: NotebookProject):
-    if not owner.is_absolute() or owner.resolve() != owner:
-        raise ThreadError("unsafe_owner", "absolute private directory required")
-    root = project.root.resolve()
-    if owner == root or owner.is_relative_to(root) or root.is_relative_to(owner):
-        raise ThreadError("unsafe_owner", "owner state overlaps project")
-    try:
-        owner.mkdir(mode=0o700, exist_ok=True)
-        metadata = owner.lstat()
-        if (
-            not stat.S_ISDIR(metadata.st_mode)
-            or metadata.st_uid != os.getuid()
-            or metadata.st_mode & 0o077
-        ):
-            raise ThreadError("unsafe_owner", "owner directory permissions")
-        path = owner / "notebook-threads.sqlite3"
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        try:
-            metadata = os.fstat(fd)
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_uid != os.getuid()
-                or metadata.st_mode & 0o077
-                or metadata.st_nlink != 1
-            ):
-                raise ThreadError("unsafe_owner", "database permissions")
-        finally:
-            os.close(fd)
-        db = sqlite3.connect(path, timeout=LIMITS.notebook_database_wait_seconds, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("PRAGMA synchronous=FULL")
-            db.executescript(_SCHEMA + tool_journal.SCHEMA)
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                yield db
-                db.commit()
-            except BaseException:
-                db.rollback()
-                raise
-        finally:
-            db.close()
-    except (OSError, sqlite3.Error) as exc:
-        raise ThreadError("owner_store_error", "thread store unavailable") from exc
+_READ_ONLY_ACTIONS = frozenset({"list", "get", "branch", "inbox", "paused_groups", "plan_get"})
+
+
+def has_codex_binding(project: NotebookProject, owner: Path, thread_id: str) -> bool:
+    with _database(owner, project, write=False) as db:
+        return db.execute("SELECT 1 FROM thread_codex_binding WHERE thread_id=?", (thread_id,)).fetchone() is not None
+
+
+def codex_target(project: NotebookProject, owner: Path, thread_id: str, model: str) -> str:
+    """An approval is valid only for the exact answer shown during review."""
+    with _database(owner, project, write=False) as db:
+        row = db.execute(
+            "SELECT t.id FROM turn t JOIN codex_steer_target c ON t.id=c.turn_id "
+            "WHERE t.thread_id=? AND c.model=? AND t.state='delivered'", (thread_id, model),
+        ).fetchone()
+        if row is None:
+            raise ThreadError("unsupported_steer", "No matching Codex answer")
+        return row["id"]
+
+
+def queue_codex_steer(project: NotebookProject, owner: Path, params: dict, target: str) -> dict:
+    snapshot = project.read()
+    with _database(owner, project, write=True) as db:
+        return _Store(db, snapshot).queue(params, reviewed_target=target)
+
+
+def check_codex_binding(
+    project: NotebookProject, owner: Path, thread_id: str, binding: str, *, claim: bool,
+) -> None:
+    """Only an approved turn can make the first binding. Serialize concurrent claims."""
+    snapshot = project.read()
+    with _database(owner, project, write=claim) as db:
+        _Store(db, snapshot).thread(thread_id)
+        if claim:
+            db.execute(
+                "INSERT INTO thread_codex_binding VALUES (?, ?) ON CONFLICT(thread_id) DO NOTHING",
+                (thread_id, binding),
+            )
+        row = db.execute("SELECT binding FROM thread_codex_binding WHERE thread_id=?", (thread_id,)).fetchone()
+        if row is not None and row["binding"] != binding:
+            raise ThreadError("codex_account_changed", "This thread belongs to another Codex account")
 
 
 def _record(row: sqlite3.Row, *, omit: tuple[str, ...] = ()) -> dict:
@@ -171,7 +136,7 @@ def _record(row: sqlite3.Row, *, omit: tuple[str, ...] = ()) -> dict:
     for key in ("selection", "fork_selection", "citations"):
         if result.get(key) is not None:
             result[key] = json.loads(result[key])
-    for key in ("manual_pause", "supports_steer"):
+    for key in ("manual_pause", "supports_steer", "reviewed_question"):
         if key in result:
             result[key] = bool(result[key])
     if "manual_pause" in result:
@@ -191,14 +156,16 @@ class _Store:
     def project_id(self) -> str:
         return self.snapshot.project_id
 
-    def thread(self, identity: Any) -> sqlite3.Row:
+    def thread(self, identity: Any, *, allow_reviewed: bool = False) -> sqlite3.Row:
         identity = _text(identity, "thread_id", maximum=128)
         row = self.db.execute(
-            "SELECT * FROM thread WHERE id=? AND project_id=?",
+            _SELECT + " WHERE id=? AND project_id=?",
             (identity, self.project_id),
         ).fetchone()
         if row is None:
             raise ThreadError("missing_thread", "thread unavailable in this project")
+        if row["reviewed_question"] and not allow_reviewed:
+            raise ThreadError("restricted_thread", "reviewed evidence only")
         return row
 
     def turn(self, identity: Any) -> sqlite3.Row:
@@ -247,14 +214,19 @@ class _Store:
                 selection,
             ),
         )
+        if parent is not None:
+            self.db.execute(
+                "INSERT INTO thread_codex_binding SELECT ?, binding FROM thread_codex_binding WHERE thread_id=?",
+                (identity, parent["id"]),
+            )
         return {"thread": _record(self.thread(identity))}
 
     def list_threads(self, all_projects: bool) -> list[sqlite3.Row]:
         if all_projects:
-            return list(self.db.execute("SELECT * FROM thread ORDER BY rowid"))
+            return list(self.db.execute(_SELECT + " ORDER BY rowid"))
         return list(
             self.db.execute(
-                "SELECT * FROM thread WHERE project_id=? ORDER BY rowid",
+                _SELECT + " WHERE project_id=? ORDER BY rowid",
                 (self.project_id,),
             )
         )
@@ -275,7 +247,7 @@ class _Store:
         return {"threads": result}
 
     def get(self, params: dict) -> dict:
-        thread = self.thread(params.get("thread_id"))
+        thread = self.thread(params.get("thread_id"), allow_reviewed=True)
         rows = self.db.execute(
             "SELECT turn.*,started AS started_at FROM turn LEFT JOIN turn_clock ON turn_id=turn.id WHERE thread_id=? ORDER BY turn.rowid", (thread["id"],))
         turns = [
@@ -383,7 +355,7 @@ class _Store:
             "limited": incomplete,
         }
 
-    def queue(self, params: dict) -> dict:
+    def queue(self, params: dict, *, reviewed_target: str | None = None) -> dict:
         thread = self.thread(params.get("thread_id"))
         key = _text(params.get("idempotency_key"), "idempotency_key", maximum=128)
         instruction = _text(params.get("instruction"), "instruction")
@@ -407,6 +379,14 @@ class _Store:
             if context_selection is not None:
                 prefs["context_selection"] = context_selection
             request["preferences"] = prefs
+        if "codex_route" in params:
+            route = params["codex_route"]
+            if not isinstance(route, dict) or set(route) != {"model", "effort", "service_tier"}:
+                raise ThreadError("invalid_input", "Codex selection")
+            prefs = request.setdefault("preferences", {})
+            for name, value in route.items():
+                prefs[name] = _text(value, name, maximum=256)
+            prefs["provider"] = "codex"
         requested = _json(request)
         previous = self.db.execute(
             "SELECT * FROM turn WHERE thread_id=? AND idempotency_key=?",
@@ -429,6 +409,11 @@ class _Store:
             ).fetchone()
             if active is None:
                 raise ThreadError("unsupported_steer", "no acknowledged active turn")
+            current = self.db.execute(
+                "SELECT turn_id FROM codex_steer_target WHERE turn_id=?", (active["id"],),
+            ).fetchone()
+            if reviewed_target != (current["turn_id"] if current else None):
+                raise ThreadError("approval_changed", "The running answer changed")
         identity = new_id()
         self.db.execute(
             "INSERT INTO turn(id,thread_id,instruction,idempotency_key,request_json,revision,selection,mode,active_turn_id,state) VALUES(?,?,?,?,?,?,?,?,?,'queued')",
@@ -455,6 +440,10 @@ class _Store:
             return self.result(turn["id"])
         if turn["state"] != "queued":
             raise ThreadError("not_queued", "delivery already reserved")
+        if not cancel and turn["mode"] == "steer" and self.db.execute(
+            "SELECT 1 FROM codex_steer_target WHERE turn_id=?", (turn["active_turn_id"],)
+        ).fetchone():
+            raise ThreadError("approval_changed", "A changed message needs a new review")
         if cancel:
             self.db.execute("UPDATE turn SET state='canceled' WHERE id=?", (turn["id"],))
         else:
@@ -757,13 +746,20 @@ class _Store:
         }
 
     def set_paused(self, params: dict) -> dict:
-        thread = self.thread(params.get("thread_id"))
+        thread = self.thread(params.get("thread_id"), allow_reviewed=True)
         paused = _boolean(params.get("paused"), "paused")
         self.db.execute(
             "UPDATE thread SET manual_pause=?,pause_epoch=pause_epoch+1 WHERE id=?",
             (paused, thread["id"]),
         )
-        return {"thread": _record(self.thread(thread["id"]))}
+        return {"thread": _record(self.thread(thread["id"], allow_reviewed=True))}
+
+
+@contextmanager
+def thread_store(project: NotebookProject, owner: Path):
+    """Use one private transaction for thread creation and its reviewed binding."""
+    with _database(owner, project) as db:
+        yield _Store(db, project.read())
 
 
 def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> dict:
@@ -774,7 +770,7 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
         return workspace_git.git_status(project, owner, params)
     if action == "git_diff":
         return workspace_git.git_diff(project, owner, params)
-    with _database(owner, project) as db:
+    with _database(owner, project, write=action not in _READ_ONLY_ACTIONS) as db:
         store = _Store(db, project.read())
         if action == "plan_get":
             return workspace_git.plan_get(db, store.snapshot, store.thread, params)

@@ -39,6 +39,8 @@ pub(super) fn fixture(label: &str) -> Result<Fixture> {
     let catalog = crate::profile_agents::ToolCatalog::new(crate::tool_registry::catalog_names());
     let agents = crate::profile_agents::defaults().map_err(|refusal| anyhow::anyhow!(refusal.code()))?;
     crate::profile_agents::store::seed(&tx, RUN, &agents, &catalog, &crate::profile_agents::store::ChangeActor::User)?;
+    let profile = r#"{"protocol":1,"core":"chatgpt-subscription","side":"chatgpt-subscription","wake":"manual"}"#;
+    tx.execute("INSERT INTO profiles(run,seq,rev,config) VALUES(?,1,'p1',?)", params![RUN, profile])?;
     tx.commit()?;
     Ok(Fixture { dir, db: Mutex::new(db), cause })
 }
@@ -428,6 +430,8 @@ fn memory_index_is_fixed_at_session_start_and_read_once() -> Result<()> {
     std::fs::create_dir_all(memory.join(".git/refs/heads"))?;
     std::fs::write(memory.join(".git/HEAD"), "ref: refs/heads/main\n")?;
     std::fs::write(memory.join(".git/refs/heads/main"), "abc123\n")?;
+    std::fs::create_dir_all(memory.join("tanha"))?;
+    std::fs::write(memory.join("tanha/cost.md"), "x")?;
     std::fs::write(memory.join("MEMORY.md"), "# Memory index\n- tanha/cost · standard · Cheap first @abc12345\n")?;
     crate::turn_context::memory_index::TEST_ROOT.with(|root| *root.borrow_mut() = Some(memory.clone()));
     let first = with(&fixture, |db| {
@@ -465,6 +469,8 @@ fn advisor_reads_shared_memory_index_and_shares_pin_with_core() -> Result<()> {
     std::fs::create_dir_all(memory.join(".git/refs/heads"))?;
     std::fs::write(memory.join(".git/HEAD"), "ref: refs/heads/main\n")?;
     std::fs::write(memory.join(".git/refs/heads/main"), "def456\n")?;
+    std::fs::create_dir_all(memory.join("tanha"))?;
+    std::fs::write(memory.join("tanha/iron.md"), "x")?;
     std::fs::write(memory.join("MEMORY.md"), "# Standards\n- tanha/iron · standard · Keep Collect Iron @def45678\n")?;
     crate::turn_context::memory_index::TEST_ROOT.with(|root| *root.borrow_mut() = Some(memory.clone()));
     let result = (|| -> Result<_> {

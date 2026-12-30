@@ -320,10 +320,31 @@ static RECORDS: LazyLock<Vec<ModelCatalogEntry>> = LazyLock::new(|| {
         panic!("invalid embedded model records");
     };
     assert!(records.iter().all(|entry| entry.validate().is_ok() && !entry.authorization.authorized));
+    assert!(records.iter().all(|entry| {
+        crate::model_routes::model(&entry.identity.provider_id, &entry.identity.model_id).is_some()
+    }));
+    for (id, provider) in crate::model_routes::providers() {
+        let mut remaining: BTreeSet<_> = provider.model_ids().into_iter().collect();
+        for entry in records.iter().filter(|entry| entry.identity.provider_id == id) {
+            let model = entry.identity.model_id.as_str();
+            assert!(remaining.remove(model), "duplicate or unknown model record: {id}/{model}");
+            assert_eq!(entry.visibility.default, model == provider.default_model());
+            if entry.visibility.default {
+                assert!(!entry.visibility.hidden);
+                assert_eq!(entry.visibility.lifecycle, super::ModelLifecycle::Active);
+                let expected = match &provider.efforts {
+                    crate::model_routes::Efforts::Supported { default, .. } => Some(*default),
+                    _ => None,
+                };
+                assert_eq!(entry.efforts.default, expected);
+            }
+        }
+        assert!(remaining.is_empty(), "missing model record for {id}");
+    }
     records
 });
 
-/// Bundled non-authorizing inventory of all 10 Core-recognized models (SUB-628). The published
+/// Bundled non-authorizing inventory of all Core-recognized models (SUB-628). The published
 /// table and `synth-code model matrix` read the same file.
 pub fn bundled_documented_entries() -> Vec<ModelCatalogEntry> {
     RECORDS.clone()

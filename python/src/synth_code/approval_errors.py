@@ -4,15 +4,37 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from enum import Enum
+from typing import TYPE_CHECKING
 
-from .client import Rejected
 from .labels import is_code, known_refusal
+
+if TYPE_CHECKING:
+    from .client import Rejected
+
+
+def __getattr__(name: str):
+    if name == "Rejected":
+        from .client import Rejected
+
+        return Rejected
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 DELIVERY_UNCERTAIN_LEAD = "Approved · delivery uncertain"
 FRESH_PROPOSAL_RECOVERY = "fresh_proposal_required"
 ALREADY_DECIDED = "effect_already_decided"
 # The decision a settled effect holds, by the phase the runtime reports for it.
-_DECIDED = {"succeeded": "approved", "denied": "denied", "deferred": "put off"}
+_DECIDED = {
+    "succeeded": "approved",
+    "denied": "denied",
+    "deferred": "put off",
+    "refused": "refused",
+    "superseded": "superseded",
+    "dispatching": "dispatching",
+    "in_doubt": "delivery uncertain",
+    "claimed": "claimed",
+}
+_UNCERTAIN_PHASES = frozenset({"dispatching", "in_doubt", "claimed"})
 RECONCILE_RECOVERY = "reconcile_operation"
 
 
@@ -115,6 +137,8 @@ class ApprovalFailed(RuntimeError):
         operation_id: str | None = None,
         cursor: int | None = None,
     ) -> ApprovalFailed:
+        from .client import Rejected
+
         has_refusal = isinstance(error, Rejected) and isinstance(error.refusal, Mapping)
         if isinstance(error, OSError):
             code = "daemon_unreachable"
@@ -157,7 +181,13 @@ def refuse_second_answer(stage: DecisionStage, path: str, *, effect: str, phase:
     """
     decided = _DECIDED.get(phase)
     if decided is not None:
+        if phase == "succeeded":
+            delivery = DeliveryState.SUCCEEDED
+        elif phase in _UNCERTAIN_PHASES:
+            delivery = DeliveryState.DELIVERY_UNCERTAIN
+        else:
+            delivery = DeliveryState.DENIED
         raise ApprovalFailed(
             stage, ALREADY_DECIDED, path, f"already {decided}", retryable=False, effect_id=effect, cursor=cursor,
-            delivery_state=DeliveryState.SUCCEEDED if phase == "succeeded" else DeliveryState.DENIED,
+            delivery_state=delivery,
         )

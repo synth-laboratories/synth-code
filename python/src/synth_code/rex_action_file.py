@@ -66,8 +66,9 @@ _UNSAFE_WORDS = {
 # The first match names the refusal, so the narrower shapes come first.
 _UNSAFE: tuple[tuple[Unsafe, re.Pattern[str]], ...] = (
     (Unsafe.CREDENTIAL, re.compile(
-        r"(?i)-----BEGIN [a-z0-9 ]*KEY|\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{8,}|[a-z][a-z0-9+.-]*://[^/\s@]*:[^/\s@]*@"
-        r"|api[_-]?key|secret|passw(?:or)?d|(?:private|access|signing|ssh)[_-]?key|token\s*[=:]|authorization\s*[=:]"
+        r"(?i)-----BEGIN [a-z0-9 ]*KEY|\b(?:bearer|basic)\s++[a-z0-9._~+/=-]{8,}"
+        r"|(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*+://[^/\s@:]*+:[^/\s@]*+@"
+        r"|api[_-]?key|secret|passw(?:or)?d|(?:private|access|signing|ssh)[_-]?key|token\s*+[=:]|authorization\s*+[=:]"
         r"|(?<![a-z0-9_])(?:sk-[a-z0-9_-]{8,}|(?:gh[opusr]_|github_pat_|xox[abprs]-|akia|asia|aiza)[a-z0-9_-]{12,})"
         r"|\beyj[a-z0-9_-]{10,}\.eyj[a-z0-9_-]{10,}")),
     (Unsafe.ENVIRONMENT, re.compile(

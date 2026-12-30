@@ -14,7 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 from .commands import AskFiles
-from .index_target import shown_name
+from .research_index_text import place
 from .research_lite import ResearchLiteClient, ResearchLiteError, ResearchRefusalCode
 from .research_process import StoppableCall, StopUnconfirmed
 
@@ -30,7 +30,6 @@ RESEARCH_ASK_TIMEOUT_SECONDS = 495.0
 _SOURCES = ("file", "forge", "rhodes")
 _ASK_USAGE = "Usage: /index ask [--source file|forge|rhodes] QUESTION"
 _READER_USAGE = "Usage: /index reader [off | PROVIDER MODEL [EFFORT]]"
-_FILE_PREFIX = "file:"
 
 
 class AskOutcome(StrEnum):
@@ -98,7 +97,7 @@ _REFUSALS: Mapping[AskRefusal, tuple[str, str]] = {
     AskRefusal.PROVIDER_EXITED: ("The program that reaches the model stopped early.", "Ask again. If it repeats, choose another model with /index reader PROVIDER MODEL."),
     AskRefusal.CLI_TIMEOUT: ("Index did not finish in time and was stopped.", "Ask again."),
     AskRefusal.CLI_FAILED: ("Index could not run.", "Reinstall Index, then ask again."),
-    AskRefusal.STOP_UNCONFIRMED: ("Index was told to stop but did not confirm it.", "A model may still be reading. Look for a running synth process before you ask again."),
+    AskRefusal.STOP_UNCONFIRMED: ("Index was told to stop but did not confirm it.", "A model may still be reading. Look for a running synth-research process before you ask again."),
     AskRefusal.MALFORMED_RESPONSE: ("Index sent a reply this version cannot read, so it is not shown.", "Update Synth Code and Index to matching versions."),
 }
 
@@ -124,6 +123,7 @@ class Quote:
     offset: int
     line: int
     quote: str
+    shows: str = ""  # The part of the source it is from, such as "Result".
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +135,7 @@ class ClosestPassage:
     offset: int
     line: int
     heading: str
+    shows: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +146,7 @@ class AskResult:
     evidence: tuple[Quote, ...]
     closest: tuple[ClosestPassage, ...]
     passages_read: int
+    passages_unread: int = 0  # Index Lite before 2026-12-22 does not send it.
 
     def __post_init__(self) -> None:
         """Refuse a reply whose parts disagree, such as an answer without a quote."""
@@ -183,15 +185,15 @@ def _count(value: Any) -> int:
 
 def _quote(raw: Any) -> Quote:
     match raw:
-        case {"ref": str(ref), "sha": str(sha), "offset": offset, "line": line, "quote": str(quote)} if ref and sha and quote.strip():
-            return Quote(ref, sha, _count(offset), _count(line), quote)
+        case {"ref": str(ref), "sha": str(sha), "offset": offset, "line": line, "quote": str(quote), **rest} if ref and sha and quote.strip():
+            return Quote(ref, sha, _count(offset), _count(line), quote, str(rest.get("shows") or ""))
     raise _malformed()
 
 
 def _closest(raw: Any) -> ClosestPassage:
     match raw:
-        case {"ref": str(ref), "sha": str(sha), "offset": offset, "line": line, "heading": str(heading)} if ref and sha:
-            return ClosestPassage(ref, sha, _count(offset), _count(line), heading)
+        case {"ref": str(ref), "sha": str(sha), "offset": offset, "line": line, "heading": str(heading), **rest} if ref and sha:
+            return ClosestPassage(ref, sha, _count(offset), _count(line), heading, str(rest.get("shows") or ""))
     raise _malformed()
 
 
@@ -199,11 +201,11 @@ def _result(question: str, raw: Any) -> AskResult:
     match raw:
         case {
             "outcome": str(outcome), "answer": (str() | None) as answer, "evidence": [*evidence],
-            "closest": [*closest], "passages_read": passages_read,
+            "closest": [*closest], "passages_read": passages_read, **rest,
         } if outcome in set(AskOutcome):
             return AskResult(
                 question, AskOutcome(outcome), answer, tuple(map(_quote, evidence)),
-                tuple(map(_closest, closest)), _count(passages_read),
+                tuple(map(_closest, closest)), _count(passages_read), _count(rest.get("passages_unread", 0)),
             )
     raise _malformed()
 
@@ -243,11 +245,6 @@ def set_reader(client: ResearchLiteClient, chosen: Reader | None) -> Reader | No
     if current != chosen:
         raise _malformed()
     return current
-
-
-def place(ref: str, line: int) -> str:
-    """Name a citation the way a person finds it: `notes/rl.md:12`."""
-    return f"{shown_name(ref)}:{line}" if ref.startswith(_FILE_PREFIX) else shown_name(ref)
 
 
 def ask_command(rest: str) -> AskFiles:
@@ -290,7 +287,7 @@ def reader_command(client: ResearchLiteClient, rest: str) -> str:
         return "Index · Reader\nNo model may read your files.\nChoose one with /index reader PROVIDER MODEL (provider: synth or codex)."
     return (
         f"Index · Reader\n{current.provider} · {current.model} · {current.effort} effort\n"
-        "Each question sends the passages it reads to this model and may use paid tokens.\n"
+        "Each question sends its text and the passages it reads to this model, and nothing else. It may use paid tokens.\n"
         "/index reader off stops this."
     )
 

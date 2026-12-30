@@ -124,6 +124,8 @@ class ApprovedTurn:
     """The part of a reviewed plan that running it needs."""
 
     turn_id: str
+    # The folder whose rule decides which models get the words.
+    project: Path
     revision: str
     analyst: str
     provider: str
@@ -136,6 +138,8 @@ class ApprovedTurn:
     edit: ApprovedExcerpt | None
     # Files whose content the researcher approved by digest.
     pinned_files: Mapping[str, str]
+    expected_codex_binding: str | None = None
+    reasoning_effort: str | None = None
 
     @property
     def tools(self) -> tuple[TurnTool, ...]:
@@ -152,9 +156,10 @@ def _malformed_step(detail: str) -> providers.ModelProviderError:
 def provider_step(turn: ApprovedTurn, request: StepRequest, check: Callable[[], None]) -> StepResult:
     """Run one model step on the approved provider and decode its receipt."""
     receipt = providers.generate_with_provider(
-        request.messages, provider=turn.provider, model_id=turn.model_id, limit=turn.limit, check=check,
+        request.messages, project=turn.project, provider=turn.provider, model_id=turn.model_id, limit=turn.limit, check=check,
         timeout_seconds=request.timeout_seconds, offline=turn.offline, tools=request.tools,
-        conversation=request.conversation, step_index=request.index,
+        conversation=request.conversation, step_index=request.index, expected_codex_binding=turn.expected_codex_binding,
+        reasoning_effort=turn.reasoning_effort,
     )
     # A step offered no tools has none to request.
     requested = receipt["function_calls"] if request.tools else []

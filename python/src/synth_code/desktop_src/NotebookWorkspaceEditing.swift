@@ -12,6 +12,7 @@ struct NotebookBulkOp: Equatable {
   let text: String?
   let suffix: String?
   var html: String? = nil
+  var origins = NotebookTextOrigins()
 
   init(action: String, blockID: String?, text: String? = nil, suffix: String? = nil) {
     self.action = action
@@ -109,6 +110,8 @@ enum NotebookOutlinePaste {
   }
 
   static func normalize(_ raw: String) -> String? {
+    let whole = raw.replacingOccurrences(of: "\r\n", with: "\n")
+    if NotebookTypedBlocks.holds(whole) { return whole }
     let lines = parseLines(raw)
     guard !lines.isEmpty else { return nil }
     var indentStack: [Int] = []
@@ -179,6 +182,10 @@ extension NotebookWorkspace {
 
     if handleAutocompleteCommand(commandSelector) { return true }
     if holdStep(commandSelector) { return true }
+    if let view = NotebookLineView(commandSelector) {
+      apply(view)
+      return true
+    }
     if Self.lineSteps.contains(commandSelector) {
       moveLines(commandSelector == #selector(moveLineUp(_:)) ? .up : .down)
       return true
@@ -223,6 +230,7 @@ extension NotebookWorkspace {
     }
 
     if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+      if NotebookTypedBlocks.keepsReturn(editor.string, caret: editor.selectedRange().location) { return false }
       guard let block = state.blockID else {
         if state.dirty { advanceAfterSave = true; save() }
         return true
@@ -242,6 +250,10 @@ extension NotebookWorkspace {
     }
 
     if commandSelector == #selector(NSResponder.insertTab(_:)) {
+      if NotebookTypedBlocks.inCode(editor.string, caret: editor.selectedRange().location) {
+        editor.insertText("    ", replacementRange: editor.selectedRange())
+        return true
+      }
       nest(.indent)
       return true
     }
@@ -263,6 +275,7 @@ extension NotebookWorkspace {
 
   func textDidChange(_ notification: Notification) {
     guard !updating else { return }
+    lineChanged()
     remember()
     if !busy, matches == nil, draftConflict == nil,
       status.stringValue != "Notebook view state unavailable"
@@ -272,6 +285,8 @@ extension NotebookWorkspace {
     }
     if !state.dirty, draftConflict != nil { takeCurrent() }
     learnReferences()
+    applyReferencedHighlightsToEditor()
+    tintEditor()
     fitRow()
     refreshControls()
     updateInlineAutocomplete()
@@ -290,6 +305,7 @@ extension NotebookWorkspace {
   func textViewDidChangeSelection(_ notification: Notification) { remember() }
 
   @objc func append() {
+    if !busy { settleStray() }
     guard !state.dirty, !busy, response != nil else { return }
     selectedBlockIDs.removeAll()
     saving.stretch = nil
@@ -334,6 +350,8 @@ extension NotebookWorkspace {
     if draftConflict != nil { compareDraft(); return }
     if state.dirty { putAside(state.draft) }
     editor.string = state.original
+    // A save can still be on its way. Its answer puts another line under this text, whose writers are known now.
+    _ = openLine()
     remember()
     if needsLoad { loadIfNeeded() }
     refreshControls()
@@ -341,6 +359,7 @@ extension NotebookWorkspace {
 
   func switchToBlock(_ block: NotebookBlock, focus: Bool, caret: NotebookCaretPlacement = .start) {
     guard !busy else { return }
+    settleStray()
     if draftConflict != nil {
       compareDraft()
       return
@@ -381,6 +400,7 @@ extension NotebookWorkspace {
     editor.string = block.text
     updating = false
     refreshOutline(focus: focus)
+    applyReferencedHighlightsToEditor()
     placeCaret(caret)
     remember()
     refreshControls()
@@ -526,20 +546,23 @@ extension NotebookWorkspace {
       blockID: next.blockID,
       text: next.text,
       suffix: next.suffix,
-      html: next.html)
+      html: next.html,
+      origins: next.origins)
   }
 
   func handleEditorPaste(_ pasteboard: NSPasteboard) -> Bool {
     guard !editor.hasMarkedText(), matches == nil, !isMultiSelect, response != nil else {
       return false
     }
-    guard let raw = pasteboard.string(forType: .string) else { return false }
+    guard let raw = pasteboard.string(forType: .string),
+      !NotebookTypedBlocks.inCode(editor.string, caret: editor.selectedRange().location)
+    else { return false }
     let list = NotebookOutlinePaste.list(on: pasteboard)
     guard
       NotebookOutlinePaste.shouldRouteAsOutline(
         raw, editorText: editor.string, selectedRange: editor.selectedRange(), list: list)
     else { return false }
-    _ = pasteOutline(raw, list: list)
+    _ = pasteOutline(raw, list: list, words: NotebookClipboard.read(pasteboard))
     return true
   }
 
@@ -553,14 +576,15 @@ extension NotebookWorkspace {
     {
       return false
     }
-    return pasteOutline(raw, list: NotebookOutlinePaste.list(on: pasteboard))
+    return pasteOutline(
+      raw, list: NotebookOutlinePaste.list(on: pasteboard), words: NotebookClipboard.read(pasteboard))
   }
 
   @discardableResult
-  func pasteOutline(_ raw: String, list: String? = nil) -> Bool {
+  func pasteOutline(_ raw: String, list: String? = nil, words: NotebookWords? = nil) -> Bool {
     guard response != nil, matches == nil else { return false }
     if draftConflict != nil {
-      status.stringValue = "Block changed · Compare draft"
+      status.stringValue = Self.comparing
       compareDraft()
       return true
     }
@@ -576,6 +600,7 @@ extension NotebookWorkspace {
       return raw.utf8.count >= NotebookOutlinePaste.maxBytes
     }
     var paste = NotebookBulkOp(action: "paste", blockID: nil, text: normalized)
+    if let words { paste.origins = NotebookTextOrigins(words.found(in: normalized)) }
     // The words go before their levels when both do not fit in one request.
     if let list, list.utf8.count + raw.utf8.count < NotebookOutlinePaste.maxBytes { paste.html = list }
     if state.dirty {
@@ -600,7 +625,7 @@ extension NotebookWorkspace {
     }
     if let page = state.pageID {
       selectedBlockIDs.removeAll()
-      request("paste", pageID: page, text: normalized, html: paste.html)
+      request("paste", pageID: page, text: normalized, html: paste.html, origins: paste.origins)
       return true
     }
     if let title = response?.pageTitle, !title.isEmpty {
@@ -746,5 +771,210 @@ extension NotebookWorkspace {
   /// One line is open, so it can be asked about or made a question. A save or a reading in between does not change that.
   var offersLine: Bool {
     response != nil && (state.blockID != nil || state.dirty || !state.draft.isEmpty) && !isMultiSelect && matches == nil && titling == nil
+  }
+}
+
+@MainActor
+extension NotebookBlockTextView {
+  override func copy(_ sender: Any?) {
+    if let workspace = delegate as? NotebookWorkspace, workspace.copySelectedTextRegion() {
+      return
+    }
+    super.copy(sender)
+  }
+}
+
+@MainActor
+extension NotebookWorkspace {
+  static let referenceInChatTitle = "Reference in chat"
+
+  func selectedTextRegion() -> NotebookTextRegion? {
+    guard response != nil, matches == nil, titling == nil, !isMultiSelect,
+      let pageID = state.pageID, !pageID.isEmpty,
+      let blockID = state.blockID, !blockID.isEmpty
+    else { return nil }
+    let range = editor.selectedRange()
+    let full = editor.string as NSString
+    guard range.length > 0, range.location >= 0, range.location + range.length <= full.length else {
+      return nil
+    }
+    let selected = full.substring(with: range)
+    guard !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    let pageTitle = response?.pageTitle.map { NotebookDay.shown($0, .long) } ?? heading.stringValue
+    return NotebookTextRegion(
+      pageID: pageID,
+      pageTitle: pageTitle,
+      blockID: blockID,
+      location: range.location,
+      length: range.length,
+      text: selected
+    )
+  }
+
+  @discardableResult
+  func copySelectedTextRegion() -> Bool {
+    guard let region = selectedTextRegion() else { return false }
+    let full = editor.string as NSString
+    let range = editor.selectedRange()
+    guard range.location >= 0, range.location + range.length <= full.length else { return false }
+    let plain = full.substring(with: range)
+    return NotebookTextRegionPasteboard.write(region, plainText: plain, to: editor.pasteboardProvider())
+  }
+
+  func editorContextMenu(over menu: NSMenu) -> NSMenu {
+    let resolved = chatMenu(over: menu)
+    guard (host ?? self).onQuoteTextRegion != nil, selectedTextRegion() != nil else {
+      return resolved
+    }
+    let item = NSMenuItem(
+      title: Self.referenceInChatTitle,
+      action: #selector(referenceSelectedTextRegion),
+      keyEquivalent: ""
+    )
+    item.target = self
+    resolved.insertItem(item, at: 0)
+    return resolved
+  }
+
+  @objc func referenceSelectedTextRegion() {
+    guard let region = selectedTextRegion() else { return }
+    (host ?? self).onQuoteTextRegion?(region)
+  }
+
+  func referencedRegions(forBlockID blockID: String) -> [NotebookTextRegion] {
+    guard let pageID = state.pageID, !pageID.isEmpty else { return [] }
+    return (host ?? self).referencedTextRegions.filter {
+      $0.pageID == pageID && $0.blockID == blockID
+    }
+  }
+
+  func setReferencedTextRegions(_ regions: [NotebookTextRegion]) {
+    let root = host ?? self
+    root.referencedTextRegions = regions
+    for page in root.family {
+      page.applyReferencedHighlightsToEditor()
+      page.applyReferencedHighlightsToVisibleRows()
+    }
+  }
+
+  func applyReferencedHighlightsToEditor() {
+    guard let storage = editor.textStorage else { return }
+    let total = storage.length
+    let matching = state.blockID.map { referencedRegions(forBlockID: $0) } ?? []
+    guard !matching.isEmpty || hasAppliedEditorRegionHighlights else { return }
+    let fullRange = NSRange(location: 0, length: total)
+    storage.beginEditing()
+    if total > 0 {
+      storage.removeAttribute(.backgroundColor, range: fullRange)
+      storage.removeAttribute(.underlineStyle, range: fullRange)
+      storage.removeAttribute(.underlineColor, range: fullRange)
+      if !matching.isEmpty {
+        let attrs = NotebookTextRegionHighlight.attributes
+        for region in matching {
+          guard let range = NotebookTextRegionHighlight.clampedRange(
+            location: region.location,
+            length: region.length,
+            totalLength: total
+          ) else { continue }
+          storage.addAttributes(attrs, range: range)
+        }
+      }
+    }
+    storage.endEditing()
+    hasAppliedEditorRegionHighlights = !matching.isEmpty && total > 0
+    editor.typingAttributes = [
+      .font: editor.font ?? Self.font(false),
+      .foregroundColor: Self.text,
+    ]
+    editor.needsDisplay = true
+  }
+
+  func applyReferencedHighlightsToVisibleRows() {
+    guard matches == nil else { return }
+    table.enumerateAvailableRowViews { [weak self] rowView, _ in
+      guard let self,
+        let cell = rowView.view(atColumn: 0) as? NotebookCanvasRow,
+        let blockID = cell.configuredBlockID
+      else { return }
+      cell.applyReferencedTextRegions(self.referencedRegions(forBlockID: blockID))
+    }
+  }
+
+  func syncReferencedHighlightsAfterResponse() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.applyReferencedHighlightsToEditor()
+      self.applyReferencedHighlightsToVisibleRows()
+      if let pending = self.pendingRevealTextRegion, pending.pageID == self.state.pageID {
+        self.pendingRevealTextRegion = nil
+        self.revealTextRegionOnCurrentPage(pending)
+      }
+    }
+  }
+
+  func revealTextRegion(_ region: NotebookTextRegion) {
+    if let host {
+      host.revealTextRegion(region)
+      return
+    }
+    if mode == .agents {
+      setMode(.split)
+    }
+    if state.pageID == region.pageID {
+      pendingRevealTextRegion = nil
+      revealTextRegionOnCurrentPage(region)
+      return
+    }
+    if let pane = besideView.pane(of: region.pageID) {
+      pendingRevealTextRegion = nil
+      besideView.reveal(region.pageID)
+      pane.page.revealTextRegionOnCurrentPage(region)
+      return
+    }
+    pendingRevealTextRegion = region
+    navigate(pageID: region.pageID, blockID: region.blockID)
+  }
+
+  func revealTextRegionOnCurrentPage(_ region: NotebookTextRegion) {
+    guard state.pageID == region.pageID, let blocks = response?.blocks else { return }
+    if matches != nil { clearResults() }
+    guard let targetBlock = blocks.first(where: { $0.id == region.blockID }) else { return }
+    var needsReload = false
+    if zoomID != nil, !visibleBlocks.contains(where: { $0.id == region.blockID }) {
+      zoomID = nil
+      needsReload = true
+    }
+    let parents = Dictionary(uniqueKeysWithValues: blocks.map { ($0.id, $0.parentID) })
+    var cursor = parents[region.blockID] ?? nil
+    while let ancestor = cursor {
+      if revealed.insert(ancestor).inserted { needsReload = true }
+      cursor = parents[ancestor] ?? nil
+    }
+    if needsReload {
+      refreshOutline(focus: false, scroll: false)
+    }
+    guard let row = visibleBlocks.firstIndex(where: { $0.id == region.blockID }) else { return }
+    table.scrollRowToVisible(row)
+    if state.blockID == targetBlock.id || !state.dirty {
+      switchToBlock(targetBlock, focus: true, caret: .start)
+      applyReferencedHighlightsToEditor()
+      let total = (editor.string as NSString).length
+      if let clamped = NotebookTextRegionHighlight.clampedRange(
+        location: region.location,
+        length: region.length,
+        totalLength: total
+      ) {
+        editor.setSelectedRange(clamped)
+        editor.scrollRangeToVisible(clamped)
+        if editor.window != nil {
+          editor.showFindIndicator(for: clamped)
+        }
+      }
+      return
+    }
+    if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NotebookCanvasRow {
+      cell.applyReferencedTextRegions(referencedRegions(forBlockID: targetBlock.id))
+      cell.pulseReferencedHighlight()
+    }
   }
 }

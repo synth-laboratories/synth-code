@@ -396,10 +396,7 @@ fn bind(tx: &Transaction<'_>, run: &str, b: &Binding) -> Result<Value> {
         "advisor_limits_invalid"
     );
     ensure!(
-        matches!(
-            b.provider.as_str(),
-            "inkling-2-mini" | "chatgpt-subscription"
-        ),
+        crate::model_routes::provider(&b.provider).is_some(),
         "advisor_provider_invalid"
     );
     ensure!(

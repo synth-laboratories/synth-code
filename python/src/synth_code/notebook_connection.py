@@ -53,6 +53,7 @@ __all__ = (
     "disconnect",
     "disconnect_run",
     "end",
+    "end_of_grants",
     "find",
     "held",
     "listing",
@@ -423,6 +424,15 @@ def end(project: Project, owner: Path, connection_id: str, reason: EndReason) ->
     if connection.ended is None:
         _end(project, owner, connection, reason)
     return find(project, owner, connection_id)
+
+
+def end_of_grants(project: Project, owner: Path, grant_ids: Sequence[str]) -> None:
+    """Disconnect the runs behind grants that ended because nothing they name is left."""
+    with _store(project, owner) as db:
+        rows = [db.execute("SELECT * FROM run_connection WHERE grant_id=? AND ended IS NULL", (i,)).fetchone() for i in grant_ids]
+    for row in rows:
+        if row is not None:
+            _end(project, owner, Connection._from_row(row), EndReason.DISCONNECTED)
 
 
 def disconnect_run(owner: Path, notes_root: Path, identity: RunIdentity) -> bool:

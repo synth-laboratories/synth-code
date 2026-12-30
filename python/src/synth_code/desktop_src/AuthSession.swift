@@ -7,6 +7,27 @@ enum AuthSessionContract {
   static let actionName = "auth-session"
 }
 
+private func strictAuthBool(_ raw: Any?) -> Bool? {
+  guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+  return number.boolValue
+}
+
+private func strictAuthDouble(_ raw: Any?) -> Double? {
+  guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite else {
+    return nil
+  }
+  return number.doubleValue
+}
+
+private func strictAuthGeneration(_ raw: Any?) -> String? {
+  if let text = raw as? String { return text }
+  if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+     let value = Int(exactly: number.doubleValue), value >= 0, value <= 9_007_199_254_740_991 {
+    return String(value)
+  }
+  return nil
+}
+
 /// Strictly independent account providers surfaced in Synth Code.
 enum AuthProviderKind: String, CaseIterable, Codable, Hashable, Sendable {
   case synth = "synth"
@@ -15,6 +36,10 @@ enum AuthProviderKind: String, CaseIterable, Codable, Hashable, Sendable {
   var displayName: String { self == .synth ? "Synth" : "ChatGPT" }
   /// The runtime's name for the provider this account pays for.
   var wire: String { self == .synth ? "inkling-2-mini" : "chatgpt-subscription" }
+  /// Exact production origin expected for verified snapshots of this provider.
+  var expectedOrigin: String {
+    self == .synth ? "https://api.usesynth.ai" : "https://chatgpt.com/backend-api/codex"
+  }
 
   static func parse(_ raw: String?) -> AuthProviderKind? {
     guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -26,6 +51,35 @@ enum AuthProviderKind: String, CaseIterable, Codable, Hashable, Sendable {
     default: return nil
     }
   }
+}
+
+/// An account that a key of the person opens, as the bridge describes it. The app never holds the key.
+struct KeyAccount: Equatable, Sendable {
+  let provider: String
+  /// The runtime's name for the provider this account pays for.
+  let wire: String
+  let label: String
+  let state: String
+  let connected: Bool
+  /// A key is stored, and agents may not use it.
+  let saved: Bool
+
+  init?(payload: Object) {
+    guard let provider = payload["provider"] as? String, let wire = payload["provider_id"] as? String,
+          let label = payload["label"] as? String, let state = payload["state"] as? String else { return nil }
+    (self.provider, self.wire, self.label, self.state) = (provider, wire, label, state)
+    connected = strictAuthBool(payload["connected"]) ?? false
+    saved = strictAuthBool(payload["saved"]) ?? false
+  }
+
+  static func list(_ payload: Any?) -> [KeyAccount] {
+    (payload as? [Object] ?? []).compactMap(KeyAccount.init(payload:))
+  }
+}
+
+/// The person can sign in, connect a key, or enable the local engine.
+enum AccountKind: Hashable, Sendable {
+  case signIn(AuthProviderKind), key(String), onDevice
 }
 
 /// The one check on a sign-in address before the app opens it, by itself or by a click: https, on a site that belongs to
@@ -112,6 +166,9 @@ enum AuthReasonCategory: String, CaseIterable, Codable, Hashable, Sendable {
     }
   }
 
+  /// The saved sign-in cannot help here. Without a new one the same refusal comes back and no browser opens.
+  var needsNewSignIn: Bool { self == .revoked || self == .missingScope }
+
   var conciseStateLabel: String {
     switch self {
     case .verifyEmail: return "Email unverified"
@@ -149,6 +206,8 @@ enum AuthReasonCategory: String, CaseIterable, Codable, Hashable, Sendable {
 struct AuthProviderSnapshot: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
   let provider: AuthProviderKind
   let authenticated: Bool
+  /// The service's own id of the organization that is signed in. Its name can change, and two can have one name.
+  let accountID: String?
   let identityLabel: String?
   let planLabel: String?
   let inferenceGrantState: String
@@ -162,6 +221,8 @@ struct AuthProviderSnapshot: Equatable, Sendable, CustomStringConvertible, Custo
   let remoteLogoutConfirmed: Bool?
   /// Where the helper found the ChatGPT sign-in (`chatgpt_profile_source`).
   let profileSource: String?
+  /// True when profile metadata is absent (legacy/unit payload) or explicitly production.
+  let isProductionProfile: Bool
 
   /// `Codex` when the helper uses the owner's own Codex sign-in; nil for the app profile.
   var sourceLabel: String? { profileSource == "external_codex" ? "Codex" : nil }
@@ -214,14 +275,16 @@ struct AuthProviderSnapshot: Equatable, Sendable, CustomStringConvertible, Custo
   var debugDescription: String { description }
 
   init(
-    provider: AuthProviderKind, authenticated: Bool, identityLabel: String? = nil,
+    provider: AuthProviderKind, authenticated: Bool, accountID: String? = nil, identityLabel: String? = nil,
     planLabel: String? = nil, inferenceGrantState: String = "signed_out",
     effectiveModelEligible: Bool = false, fundingLabel: String? = nil, resetAtISO: String? = nil,
     accountGeneration: String = "", reasonCategory: String? = nil, retryAction: String? = nil,
-    recoveryTitle: String? = nil, remoteLogoutConfirmed: Bool? = nil, profileSource: String? = nil
+    recoveryTitle: String? = nil, remoteLogoutConfirmed: Bool? = nil, profileSource: String? = nil,
+    isProductionProfile: Bool = true
   ) {
     self.provider = provider
     self.authenticated = authenticated
+    self.accountID = accountID
     self.identityLabel = identityLabel
     self.planLabel = planLabel
     self.inferenceGrantState = inferenceGrantState
@@ -235,6 +298,7 @@ struct AuthProviderSnapshot: Equatable, Sendable, CustomStringConvertible, Custo
       for: reasonCategory, retryAction: retryAction)
     self.remoteLogoutConfirmed = remoteLogoutConfirmed
     self.profileSource = profileSource
+    self.isProductionProfile = isProductionProfile
   }
 
   static func signedOut(
@@ -251,28 +315,91 @@ struct AuthProviderSnapshot: Equatable, Sendable, CustomStringConvertible, Custo
       remoteLogoutConfirmed: remoteLogoutConfirmed)
   }
 
-  init?(payload: Object, defaultProvider: AuthProviderKind? = nil) {
-    guard let provider = AuthProviderKind.parse(payload["provider"] as? String) ?? defaultProvider else {
+  init?(payload: Object, defaultProvider: AuthProviderKind? = nil, envelope: Object? = nil, now: Date = Date()) {
+    let parsedProvider = AuthProviderKind.parse(payload["provider"] as? String)
+    if payload["provider"] != nil && !(payload["provider"] is NSNull) && parsedProvider == nil { return nil }
+    if let parsedProvider, let defaultProvider, parsedProvider != defaultProvider { return nil }
+    guard let provider = parsedProvider ?? defaultProvider else { return nil }
+    let authBool: Bool
+    if let explicit = strictAuthBool(payload["authenticated"]) { authBool = explicit }
+    else if payload["authenticated"] == nil, let connected = strictAuthBool(payload["connected"]) { authBool = connected }
+    else { return nil }
+    if let rawOrg = payload["organization_id"], !(rawOrg is NSNull), !(rawOrg is String) { return nil }
+    let orgID = payload["organization_id"] as? String
+    if let rawProfileName = payload["profile_name"], !(rawProfileName is NSNull) {
+      guard let name = rawProfileName as? String, !name.isEmpty else { return nil }
+    }
+    if let rawProfileMode = payload["profile_mode"], !(rawProfileMode is NSNull) {
+      guard let mode = rawProfileMode as? String, !mode.isEmpty else { return nil }
+    }
+    let profileName = payload["profile_name"] as? String
+    let profileMode = payload["profile_mode"] as? String
+    let isProductionProfile: Bool
+    if profileName != nil || profileMode != nil {
+      if profileName == "production" && profileMode == "production" {
+        isProductionProfile = true
+      } else if profileMode == "isolated" && profileName != nil {
+        isProductionProfile = false
+      } else if authBool {
+        return nil
+      } else {
+        isProductionProfile = false
+      }
+    } else {
+      isProductionProfile = true
+    }
+    if let rawOrigin = payload["origin"], !(rawOrigin is NSNull) {
+      guard let origin = rawOrigin as? String else { return nil }
+      if authBool && origin != provider.expectedOrigin { return nil }
+    }
+    if let rawExpiry = payload["expires_at"], !(rawExpiry is NSNull) {
+      guard let expiry = strictAuthDouble(rawExpiry) else { return nil }
+      if authBool && expiry <= now.timeIntervalSince1970 { return nil }
+    }
+    if let rawVerified = payload["last_verified_at"], !(rawVerified is NSNull) {
+      guard let verified = rawVerified as? String,
+            let instant = UsageWindowModel.parseISO8601(verified) else { return nil }
+      if authBool && instant > now { return nil }
+    }
+    if let rawGen = payload["account_generation"], !(rawGen is NSNull), strictAuthGeneration(rawGen) == nil {
       return nil
     }
-    let authBool: Bool
-    if let explicit = payload["authenticated"] as? Bool { authBool = explicit }
-    else if let connected = payload["connected"] as? Bool { authBool = connected }
-    else { return nil }
+    let generation = strictAuthGeneration(payload["account_generation"])
+      ?? (payload["generation"] as? String) ?? ""
+    if let envelope {
+      if let rawTopOrg = envelope["organization_id"], !(rawTopOrg is NSNull), !(rawTopOrg is String) { return nil }
+      if envelope["organization_id"] != nil || payload["organization_id"] != nil {
+        let topOrg = envelope["organization_id"] as? String
+        if envelope["organization_id"] != nil && topOrg != orgID { return nil }
+      }
+      if let rawTopGen = envelope["account_generation"], !(rawTopGen is NSNull) {
+        guard let topGen = strictAuthGeneration(rawTopGen) else { return nil }
+        if !generation.isEmpty && topGen != generation { return nil }
+      }
+      if let rawTopAuth = envelope["authenticated"], !(rawTopAuth is NSNull) {
+        guard let topAuth = strictAuthBool(rawTopAuth), topAuth == authBool else { return nil }
+      }
+      if let topReason = envelope["reason_category"] as? String,
+         let snapReason = payload["reason_category"] as? String, topReason != snapReason {
+        return nil
+      }
+    }
     let grantState = (payload["inference_grant_state"] as? String)
       ?? (payload["inference_grant"] as? String) ?? (authBool ? "unverified" : "signed_out")
-    let generation: String = (payload["account_generation"] as? String)
-      ?? (payload["account_generation"] as? NSNumber)?.stringValue
-      ?? (payload["generation"] as? String) ?? ""
+    if let rawReady = payload["ready"], !(rawReady is NSNull), strictAuthBool(rawReady) == nil { return nil }
+    if let rawEligible = payload["effective_model_eligible"], !(rawEligible is NSNull),
+       strictAuthBool(rawEligible) == nil { return nil }
+    let rawEligibility = strictAuthBool(payload["ready"])
+      ?? strictAuthBool(payload["effective_model_eligible"])
+      ?? (authBool && grantState.lowercased() == "ready")
+    let effectiveEligible = rawEligibility && isProductionProfile
     self.init(
-      provider: provider, authenticated: authBool,
+      provider: provider, authenticated: authBool, accountID: orgID,
       identityLabel: (payload["identity_label"] as? String)
         ?? (payload["identity"] as? String) ?? (payload["email"] as? String),
       planLabel: (payload["plan_label"] as? String) ?? (payload["plan"] as? String),
       inferenceGrantState: grantState,
-      effectiveModelEligible: (payload["ready"] as? Bool)
-        ?? (payload["effective_model_eligible"] as? Bool)
-        ?? (authBool && grantState.lowercased() == "ready"),
+      effectiveModelEligible: effectiveEligible,
       fundingLabel: (payload["funding_label"] as? String) ?? (payload["funding"] as? String),
       resetAtISO: (payload["allowance_resumes_at"] as? String)
         ?? (payload["reset_at_iso"] as? String) ?? (payload["reset_at"] as? String),
@@ -280,9 +407,10 @@ struct AuthProviderSnapshot: Equatable, Sendable, CustomStringConvertible, Custo
       reasonCategory: (payload["reason_category"] as? String) ?? (payload["reason"] as? String),
       retryAction: payload["retry_action"] as? String,
       recoveryTitle: payload["recovery_title"] as? String,
-      remoteLogoutConfirmed: (payload["revocation_complete"] as? Bool)
-        ?? (payload["remote_logout_confirmed"] as? Bool),
-      profileSource: payload["chatgpt_profile_source"] as? String)
+      remoteLogoutConfirmed: strictAuthBool(payload["revocation_complete"])
+        ?? strictAuthBool(payload["remote_logout_confirmed"]),
+      profileSource: payload["chatgpt_profile_source"] as? String,
+      isProductionProfile: isProductionProfile)
   }
 }
 
@@ -363,7 +491,8 @@ final class AuthSessionCoordinator {
   /// The current sign-in, also before the helper names it: a cancelled or replaced one says nothing more.
   private var beginning = 0
   var isSigningIn: Bool { inFlightOperation == "begin" || activeAttemptId != nil }
-  private(set) var activeCoreProvider: AuthProviderKind = .synth
+  /// nil while Core runs on an account without a sign-in of its own.
+  private(set) var activeCoreProvider: AuthProviderKind? = .synth
   private(set) var cancelledAttemptIds: Set<String> = []
   private var invalidatedGenerations: [AuthProviderKind: Set<String>] = [.synth: [], .chatgpt: []]
   private var localFences: [AuthProviderKind: UInt64] = [.synth: 1, .chatgpt: 1]
@@ -379,11 +508,11 @@ final class AuthSessionCoordinator {
     snapshots[provider] ?? .signedOut(provider)
   }
   func currentFence(for provider: AuthProviderKind) -> UInt64 { localFences[provider] ?? 1 }
-  func setActiveCoreProvider(_ provider: AuthProviderKind) {
+  func setActiveCoreProvider(_ provider: AuthProviderKind?) {
     guard activeCoreProvider != provider else { return }
     let previous = activeCoreProvider
     activeCoreProvider = provider
-    bumpFence(for: previous)
+    if let previous { bumpFence(for: previous) }
   }
 
   static func makeRequestPayload(
@@ -416,8 +545,10 @@ final class AuthSessionCoordinator {
     }
   }
 
+  /// BEGAN runs as soon as the sign-in counts as begun, before its helper is asked: from then on it can be left.
   func begin(
-    provider: AuthProviderKind, mode: AuthInteractionMode = .auto, reasonCategory _: String? = nil
+    provider: AuthProviderKind, mode: AuthInteractionMode = .auto, reasonCategory: String? = nil,
+    began: () -> Void = {}
   ) async {
     guard let transport else {
       onStatusMessage?("\(provider.displayName) sign-in unavailable")
@@ -433,16 +564,20 @@ final class AuthSessionCoordinator {
     let mine = beginning
     inFlightOperation = "begin"
     activeProvider = provider
+    began()
+    let reason = (reasonCategory ?? snapshot(for: provider).reasonCategory).flatMap(AuthReasonCategory.init(rawValue:))
+    let renew = provider == .synth && reason?.needsNewSignIn == true
     let payload = Self.makeRequestPayload(
-      operation: .begin, provider: provider, surface: .desktop, interactionMode: mode)
+      operation: .begin, provider: provider, surface: .desktop, interactionMode: mode,
+      extra: renew ? ["renew": true] : [:])
     do {
       let response = try await transport(AuthSessionContract.actionName, payload)
       guard beginning == mine else { return }
       if inFlightOperation == "begin" && activeProvider == provider { inFlightOperation = nil }
       if let fallback = processPipeEvent(response, expectedFences: [provider: fence], defaultProvider: provider) {
-        await performDeviceFallback(provider: fallback.provider, failedAttemptId: fallback.attemptId)
-      } else if response["event_type"] as? String == "final", response["authenticated"] as? Bool == false,
-                response["cancelled"] as? Bool != true {
+        await performDeviceFallback(provider: fallback.provider, failedAttemptId: fallback.attemptId, renew: renew)
+      } else if response["event_type"] as? String == "final", strictAuthBool(response["authenticated"]) == false,
+                strictAuthBool(response["cancelled"]) != true {
         onStatusMessage?(response["detail"] as? String ?? "\(provider.displayName) sign-in failed")
       }
     } catch {
@@ -453,7 +588,8 @@ final class AuthSessionCoordinator {
         activeAttemptId = nil
         setChallenge(nil)
       }
-      onStatusMessage?("\(provider.displayName) sign-in failed")
+      let cause = (error as? Refusal).map { " · " + $0.localizedDescription } ?? ""
+      onStatusMessage?("\(provider.displayName) sign-in failed" + cause)
     }
   }
 
@@ -512,12 +648,15 @@ final class AuthSessionCoordinator {
         AuthSessionContract.actionName,
         Self.makeRequestPayload(operation: .signOut, provider: provider, surface: .desktop))
       guard currentFence(for: provider) == fence else { return }
-      let parsed = AuthProviderSnapshot(payload: response, defaultProvider: provider)
-        ?? (response["snapshot"] as? Object).flatMap { AuthProviderSnapshot(payload: $0, defaultProvider: provider) }
+      let parsed = (response["snapshot"] as? Object).flatMap {
+        AuthProviderSnapshot(payload: $0, defaultProvider: provider, envelope: response)
+      }
+        ?? AuthProviderSnapshot(payload: response, defaultProvider: provider)
         ?? AuthProviderSnapshot.signedOut(
           provider,
-          accountGeneration: (response["account_generation"] as? String) ?? nextLocalGeneration(after: previousGen),
-          remoteLogoutConfirmed: response["remote_logout_confirmed"] as? Bool)
+          accountGeneration: strictAuthGeneration(response["account_generation"]) ?? nextLocalGeneration(after: previousGen),
+          remoteLogoutConfirmed: strictAuthBool(response["revocation_complete"])
+            ?? strictAuthBool(response["remote_logout_confirmed"]))
       snapshots[provider] = parsed
       onSnapshotsChanged?(snapshots)
       onProviderInvalidated?(provider, parsed.accountGeneration)
@@ -581,7 +720,7 @@ final class AuthSessionCoordinator {
     _ payload: Object, expectedFences: [AuthProviderKind: UInt64]? = nil,
     defaultProvider: AuthProviderKind? = nil
   ) -> (provider: AuthProviderKind, attemptId: String)? {
-    if payload["discarded_stale"] as? Bool == true { return nil }
+    if strictAuthBool(payload["discarded_stale"]) == true { return nil }
     let eventAttemptId = payload["attempt_id"] as? String
     if let eventAttemptId, !eventAttemptId.isEmpty, cancelledAttemptIds.contains(eventAttemptId) { return nil }
     let event = AuthSessionEvent(payload: payload)
@@ -589,7 +728,7 @@ final class AuthSessionCoordinator {
     let finishedAttempt = event == .completed
       || (event == .finished && (operation == .begin || operation == .cancel))
 
-    if event == .cancelled || (finishedAttempt && payload["cancelled"] as? Bool == true) {
+    if event == .cancelled || (finishedAttempt && strictAuthBool(payload["cancelled"]) == true) {
       if let eventAttemptId, !eventAttemptId.isEmpty { cancelledAttemptIds.insert(eventAttemptId) }
       if eventAttemptId == nil || eventAttemptId == activeAttemptId || eventAttemptId == activeChallenge?.attemptId {
         activeAttemptId = nil; activeProvider = nil; inFlightOperation = nil; setChallenge(nil)
@@ -599,8 +738,7 @@ final class AuthSessionCoordinator {
     if event == .invalidation {
       if let provider = AuthProviderKind.parse(payload["provider"] as? String) ?? defaultProvider {
         if let fence = expectedFences?[provider], currentFence(for: provider) != fence { return nil }
-        let newGen = (payload["account_generation"] as? String)
-          ?? (payload["account_generation"] as? NSNumber)?.stringValue
+        let newGen = strictAuthGeneration(payload["account_generation"])
           ?? nextLocalGeneration(after: snapshot(for: provider).accountGeneration)
         if let current = Int(snapshot(for: provider).accountGeneration),
            let incoming = Int(newGen), incoming < current { return nil }
@@ -649,20 +787,23 @@ final class AuthSessionCoordinator {
 
     var updatedAny = false
     if let providersMap = payload["providers"] as? Object {
+      let primaryProvider = AuthProviderKind.parse(payload["provider"] as? String) ?? .synth
       for kind in AuthProviderKind.allCases {
+        let envelopeForKind: Object? = kind == primaryProvider ? payload : nil
         if let row = providersMap[kind.rawValue] as? Object,
-           let snap = AuthProviderSnapshot(payload: row, defaultProvider: kind),
+           let snap = AuthProviderSnapshot(payload: row, defaultProvider: kind, envelope: envelopeForKind),
            applySnapshotIfFresh(snap, expectedFence: expectedFences?[kind]) { updatedAny = true }
       }
     }
     if let snapDict = payload["snapshot"] as? Object,
-       let snap = AuthProviderSnapshot(payload: snapDict, defaultProvider: resolvedProvider) {
+       let snap = AuthProviderSnapshot(payload: snapDict, defaultProvider: resolvedProvider, envelope: payload) {
       if applySnapshotIfFresh(snap, expectedFence: expectedFences?[snap.provider]) { updatedAny = true }
-    } else if let flat = AuthProviderSnapshot(payload: payload, defaultProvider: resolvedProvider) {
+    } else if payload["providers"] == nil || payload["providers"] is NSNull,
+              let flat = AuthProviderSnapshot(payload: payload, defaultProvider: resolvedProvider) {
       if applySnapshotIfFresh(flat, expectedFence: expectedFences?[flat.provider]) { updatedAny = true }
     }
 
-    if finishedAttempt || (updatedAny && payload["completed"] as? Bool == true) {
+    if finishedAttempt || (updatedAny && strictAuthBool(payload["completed"]) == true) {
       if eventAttemptId == nil || eventAttemptId == activeAttemptId || eventAttemptId == activeChallenge?.attemptId {
         activeAttemptId = nil; activeProvider = nil; inFlightOperation = nil; setChallenge(nil)
       }
@@ -670,14 +811,17 @@ final class AuthSessionCoordinator {
     return nil
   }
 
-  private func performDeviceFallback(provider: AuthProviderKind, failedAttemptId: String) async {
+  private func performDeviceFallback(
+    provider: AuthProviderKind, failedAttemptId: String, renew: Bool = false
+  ) async {
     guard let transport, !cancelledAttemptIds.contains(failedAttemptId) else {
       if transport == nil { onStatusMessage?("Browser unavailable") }
       return
     }
     let fence = currentFence(for: provider)
     let payload = Self.makeRequestPayload(
-      operation: .begin, provider: provider, surface: .desktop, interactionMode: .device)
+      operation: .begin, provider: provider, surface: .desktop, interactionMode: .device,
+      extra: renew ? ["renew": true] : [:])
     do {
       let response = try await transport(AuthSessionContract.actionName, payload)
       guard !cancelledAttemptIds.contains(failedAttemptId) else { return }
@@ -729,6 +873,9 @@ final class DeviceCodeChallengeSheet: NSObject, NSWindowDelegate {
   nonisolated(unsafe) private var expiryTimer: Timer?
   private weak var hostWindow: NSWindow?
 
+  enum ExpiredChoice { case retry, local }
+  var onExpired: ((DeviceChallengeState, ExpiredChoice) -> Void)?
+  private var expired = false
   var onCopyCode: ((String) -> Void)?
   var onOpenLink: ((URL) -> Bool) = { NSWorkspace.shared.open($0) }
   var onCancel: ((String) -> Void)?
@@ -741,8 +888,14 @@ final class DeviceCodeChallengeSheet: NSObject, NSWindowDelegate {
     openLinkButton = Button("Open link") { openAction() }
     cancelButton = Button("Cancel") { cancelAction() }
     super.init()
-    copyAction = { [weak self] in self?.performCopyCode() }
-    openAction = { [weak self] in self?.performOpenLink() }
+    copyAction = { [weak self] in
+      guard let self else { return }
+      if self.expired { self.finishExpired(.local) } else { self.performCopyCode() }
+    }
+    openAction = { [weak self] in
+      guard let self else { return }
+      if self.expired { self.finishExpired(.retry) } else { self.performOpenLink() }
+    }
     cancelAction = { [weak self] in self?.performCancel() }
 
     panel.title = "Device sign-in"
@@ -791,14 +944,25 @@ final class DeviceCodeChallengeSheet: NSObject, NSWindowDelegate {
     }
   }
 
-  func present(_ challenge: DeviceChallengeState, from window: NSWindow?) {
+  func configure(_ challenge: DeviceChallengeState) {
+    stopExpiryTimer()
     currentChallenge = challenge
+    expired = false
+    copyButton.isHidden = false
+    copyButton.title = "Copy code"
+    openLinkButton.title = "Open link"
+    openLinkButton.keyEquivalent = "\r"
+    codeField.setAccessibilityLabel("Device code")
     titleField.stringValue = "\(challenge.provider.displayName) sign-in"
     codeField.stringValue = challenge.userCode
     uriField.stringValue = challenge.verificationURI
     openLinkButton.isEnabled = SignInLink.url(challenge.verificationURI, for: challenge.provider) != nil
     refreshExpiryLabel()
-    startExpiryTimer()
+  }
+
+  func present(_ challenge: DeviceChallengeState, from window: NSWindow?) {
+    configure(challenge)
+    if !expired { startExpiryTimer() }
     isPresented = true
     if let window, window.isVisible {
       hostWindow = window
@@ -815,13 +979,20 @@ final class DeviceCodeChallengeSheet: NSObject, NSWindowDelegate {
     let parent = hostWindow
     hostWindow = nil
     currentChallenge = nil
+    codeField.stringValue = ""
+    uriField.stringValue = ""
+    expiryField.stringValue = ""
     isPresented = false
     if let parent, panel.sheetParent === parent { parent.endSheet(panel) }
     panel.orderOut(nil)
   }
 
   func performCopyCode() {
-    guard let code = currentChallenge?.userCode, !code.isEmpty else { return }
+    guard let challenge = currentChallenge, !expired, !challenge.isExpired, !challenge.userCode.isEmpty else {
+      refreshExpiryLabel()
+      return
+    }
+    let code = challenge.userCode
     if let onCopyCode { onCopyCode(code) }
     else {
       NSPasteboard.general.clearContents()
@@ -831,7 +1002,7 @@ final class DeviceCodeChallengeSheet: NSObject, NSWindowDelegate {
 
   @discardableResult
   func performOpenLink() -> Bool {
-    guard let challenge = currentChallenge,
+    guard let challenge = currentChallenge, !expired, !challenge.isExpired,
           let url = SignInLink.url(challenge.verificationURI, for: challenge.provider)
     else { return false }
     return onOpenLink(url)
@@ -843,8 +1014,26 @@ final class DeviceCodeChallengeSheet: NSObject, NSWindowDelegate {
     if let attemptId { onCancel?(attemptId) }
   }
 
+  private func finishExpired(_ choice: ExpiredChoice) {
+    guard expired, let challenge = currentChallenge, let onExpired else { return }
+    dismiss()
+    onExpired(challenge, choice)
+  }
+
   func refreshExpiryLabel(now: Date = Date()) {
-    expiryField.stringValue = currentChallenge?.expiryLabel(now: now) ?? ""
+    guard let challenge = currentChallenge, !expired else { return }
+    expiryField.stringValue = challenge.expiryLabel(now: now)
+    guard let deadline = challenge.expiresAt, deadline <= now else { return }
+    stopExpiryTimer()
+    expired = true
+    codeField.stringValue = "Request expired"
+    codeField.setAccessibilityLabel("Request expired")
+    uriField.stringValue = "This Mac"
+    copyButton.isHidden = onExpired == nil
+    copyButton.title = "Work locally"
+    openLinkButton.title = "Try again"
+    openLinkButton.isEnabled = onExpired != nil
+    openLinkButton.keyEquivalent = ""
   }
 
   private func startExpiryTimer() {

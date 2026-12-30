@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Sequence
 from enum import StrEnum
 
-from synth_code.notebook_lean_check import CheckRefusal, warns_of_placeholder
+from synth_code.notebook_evidence import claim_digest
+from synth_code.notebook_lean_check import CheckRefusal, CheckStatus, warns_of_placeholder
 from synth_code.notebook_outline import block_metadata
-from synth_code.notebook_project import NotebookProject, ProjectSnapshot
+from synth_code.notebook_project import Block, NotebookProject, ProjectSnapshot
 from synth_code.notebook_theory_source import TheoryError, read_sources
 
 __all__ = [
@@ -16,7 +19,13 @@ __all__ = [
     "CompileState",
     "CorrespondenceState",
     "QuestionScopeState",
+    "claim_block",
+    "claim_changed",
+    "current_judgment",
     "epistemic_summary",
+    "judgment_of",
+    "latest_receipt",
+    "review_stale",
     "source_freshness",
 ]
 
@@ -48,6 +57,14 @@ class CorrespondenceState(StrEnum):
     AGREES = "agrees"
     DISAGREES = "disagrees"
     UNCERTAIN = "uncertain"
+    STALE = "stale"
+
+
+# What a person can answer. The other states follow from the record.
+_JUDGMENTS = {
+    state.value: state
+    for state in (CorrespondenceState.AGREES, CorrespondenceState.DISAGREES, CorrespondenceState.UNCERTAIN)
+}
 
 
 class QuestionScopeState(StrEnum):
@@ -58,14 +75,30 @@ class QuestionScopeState(StrEnum):
 
 
 _CHECK_STATUS_TO_COMPILE = {
-    "failed": CompileState.FAILED,
-    "refused": CompileState.REFUSED,
-    "limited": CompileState.LIMITED,
+    CheckStatus.FAILED.value: CompileState.FAILED,
+    CheckStatus.REFUSED.value: CompileState.REFUSED,
+    CheckStatus.LIMITED.value: CompileState.LIMITED,
     "cancelled": CompileState.CANCELLED,
     "in_doubt": CompileState.IN_DOUBT,
-    "unconfirmed": CompileState.UNCONFIRMED,
-    "unavailable": CompileState.UNAVAILABLE,
+    CheckStatus.UNCONFIRMED.value: CompileState.UNCONFIRMED,
+    CheckStatus.UNAVAILABLE.value: CompileState.UNAVAILABLE,
+    CheckStatus.STATEMENT_DIFFERS.value: CompileState.FAILED,
+    CheckStatus.REFERENCE_FAILED.value: CompileState.FAILED,
 }
+
+
+def latest_receipt(
+    records: Sequence[dict], *, file: str, name: str, block_id: str | None = None
+) -> dict | None:
+    """The last check of one declaration, for one claim when BLOCK_ID names it."""
+    matching = [
+        record
+        for record in records
+        if record["preview"]["target"]["file"] == file
+        and record["preview"]["target"]["name"] == name
+        and (block_id is None or record["preview"]["block_id"] == block_id)
+    ]
+    return max(matching, key=lambda item: str(item.get("created_at") or ""), default=None)
 
 
 def source_freshness(
@@ -207,18 +240,57 @@ def _axioms_state(record: dict | None, *, compiled_ok: bool, stale: bool) -> dic
     }
 
 
-def _correspondence_state(record: dict | None, *, project_changed: bool) -> dict:
+def claim_block(snapshot: ProjectSnapshot, block_id: str | None) -> Block | None:
+    blocks = (block for page in snapshot.pages for block in page.blocks)
+    return next((block for block in blocks if block.id == block_id), None)
+
+
+def claim_changed(snapshot: ProjectSnapshot, preview: dict) -> bool:
+    """Whether the checked claim now says something else, or holds under other assumptions.
+
+    A receipt from before 0.0.8 has no claim digest, so any change of its notebook counts.
+    """
+    block = claim_block(snapshot, preview["block_id"])
+    if block is None:
+        return True
+    if "claim_digest" not in preview:
+        return preview["project_revision"] != snapshot.revision
+    return preview["claim_digest"] != claim_digest(block)
+
+
+def review_stale(snapshot: ProjectSnapshot, record: dict) -> bool:
+    """Whether the recorded judgment is about an earlier claim."""
+    reviewed = record["review"].get("claim_digest")
+    if reviewed is None:
+        return claim_changed(snapshot, record["preview"])
+    block = claim_block(snapshot, record["preview"]["block_id"])
+    return block is None or claim_digest(block) != reviewed
+
+
+def judgment_of(value: object) -> CorrespondenceState | None:
+    """The judgment that VALUE records, or None when it is not one that a person can give."""
+    return _JUDGMENTS.get(value) if isinstance(value, str) else None
+
+
+def current_judgment(snapshot: ProjectSnapshot, record: dict) -> str | None:
+    """The review that a pin of this check records now, or None while no judgment is about the claim."""
+    if not record.get("review") or review_stale(snapshot, record):
+        return None
+    said = {key: value for key, value in record["review"].items() if key != "claim_digest"}
+    return json.dumps(said, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
+def _correspondence_state(
+    snapshot: ProjectSnapshot, record: dict | None, *, project_changed: bool
+) -> dict:
     review = record.get("review") if record is not None else None
     history = record.get("review_history") if record is not None else None
     review_count = len(history) if isinstance(history, list) else 0
-    if isinstance(review, dict) and review.get("correspondence") in {
-        "agrees",
-        "disagrees",
-        "uncertain",
-    }:
-        judgment = CorrespondenceState(review["correspondence"])
+    judgment = judgment_of(review.get("correspondence")) if isinstance(review, dict) else None
+    if judgment is not None:
+        state = CorrespondenceState.STALE if review_stale(snapshot, record) else judgment
         return {
-            "state": judgment.value,
+            "state": state.value,
             "reviewed": True,
             "judgment": judgment.value,
             "author": review.get("author"),
@@ -248,11 +320,7 @@ def _question_scope_state(
     link_role: str | None,
     project_changed: bool,
 ) -> dict:
-    block = (
-        next((item for page in snapshot.pages for item in page.blocks if item.id == block_id), None)
-        if block_id
-        else None
-    )
+    block = claim_block(snapshot, block_id)
     if block is None:
         return {
             "state": QuestionScopeState.UNAVAILABLE.value,
@@ -349,7 +417,9 @@ def epistemic_summary(
         {
             "compiles": compiles,
             "axioms": _axioms_state(record, compiled_ok=compiled_ok, stale=sources_changed),
-            "correspondence": _correspondence_state(record, project_changed=project_changed),
+            "correspondence": _correspondence_state(
+                snapshot, record, project_changed=project_changed
+            ),
             "question_scope": _question_scope_state(
                 snapshot,
                 block_id=resolved_block_id,

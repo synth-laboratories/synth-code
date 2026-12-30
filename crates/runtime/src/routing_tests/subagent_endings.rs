@@ -117,7 +117,7 @@ fn every_other_ending_reaches_core_in_words() -> Result<()> {
         (FaultCode::Interrupted, "it failed (Provider interrupted the turn).", "Provider interrupted the turn"),
         (FaultCode::AccessDenied, "it was refused (Provider access denied).", "Provider access denied"),
         (FaultCode::RateLimitExceeded, "it failed (Provider rate limit reached).", "Provider rate limit reached"),
-        (FaultCode::AnswerLost, "it failed (The model service lost the answer).", "The model service lost the answer"),
+        (FaultCode::AnswerLost, "it failed (Answer lost).", "Answer lost"),
     ] {
         let (mut db, turn) = working()?;
         end(&mut db, &turn, code)?;

@@ -70,6 +70,7 @@ pub(crate) enum Answer {
 }
 
 pub(crate) struct ListView {
+    pub(crate) freshness: CatalogFreshness,
     pub(crate) origin: CatalogOrigin,
     pub(crate) observed_at: Option<String>,
     pub(crate) fault: Option<ListFault>,
@@ -77,13 +78,26 @@ pub(crate) struct ListView {
 }
 
 impl ListView {
+    pub(crate) fn account_confirmed(&self) -> bool {
+        self.origin == CatalogOrigin::Live
+            && self.account.is_some()
+            && self.observed_at.is_some()
+            && self.freshness == CatalogFreshness::Fresh
+    }
+
     /// Nobody asked a provider for a list.
     pub(crate) const fn unasked() -> Self {
         Self::built_in(None)
     }
 
     const fn built_in(fault: Option<ListFault>) -> Self {
-        Self { origin: CatalogOrigin::Bundled, observed_at: None, fault, account: None }
+        Self {
+            origin: CatalogOrigin::Bundled,
+            freshness: CatalogFreshness::Unknown,
+            observed_at: None,
+            fault,
+            account: None,
+        }
     }
 }
 
@@ -120,7 +134,8 @@ pub(crate) fn view(db: &Connection, run: &str, provider: &str) -> Result<ListVie
     let key = (run.to_owned(), provider.to_owned());
     let live = fault.is_none() && CONFIRMED.lock().is_ok_and(|confirmed| confirmed.contains(&key));
     let origin = if live { CatalogOrigin::Live } else { CatalogOrigin::Cached };
-    Ok(ListView { origin, observed_at, fault, account })
+    let freshness = freshness(db, origin, observed_at.as_deref())?;
+    Ok(ListView { origin, freshness, observed_at, fault, account })
 }
 
 type Shown = (Option<String>, Option<String>, Option<ListFault>);
@@ -143,8 +158,8 @@ fn shown_list(db: &Connection, run: &str, provider: &str) -> Result<Option<Shown
     }))
 }
 
-pub(crate) fn freshness(db: &Connection, view: &ListView) -> Result<CatalogFreshness> {
-    Ok(match (view.origin, view.observed_at.as_deref()) {
+fn freshness(db: &Connection, origin: CatalogOrigin, observed_at: Option<&str>) -> Result<CatalogFreshness> {
+    Ok(match (origin, observed_at) {
         (CatalogOrigin::Bundled, _) => CatalogFreshness::Unknown,
         (CatalogOrigin::Cached, _) => CatalogFreshness::Stale,
         (CatalogOrigin::Live, None) => CatalogFreshness::Fresh,
@@ -331,7 +346,7 @@ fn announce(
         scope,
         revision,
         previous_revision: Some(previous_revision.to_owned()),
-        freshness: if current.fault.is_none() { CatalogFreshness::Fresh } else { freshness(tx, &current)? },
+        freshness: if current.fault.is_none() { CatalogFreshness::Fresh } else { current.freshness },
         origin,
         observed_at: match current.observed_at { Some(at) => at, None => now(tx)? },
         expires_at: None,
@@ -389,6 +404,13 @@ pub(crate) fn efforts(db: &Connection, run: &str, provider: &str, model: &str) -
     };
     let kept = records.into_iter().find(|kept| kept.entry.identity.model_id == model);
     Ok(route_efforts(provider, model, kept.as_ref().map(|kept| &kept.entry.efforts)))
+}
+
+/// The context window the account's list reports for `model`.
+pub(crate) fn listed_context(db: &Connection, run: &str, provider: &str, model: &str) -> Result<Option<u64>> {
+    let KeptRecords::Read(records) = kept_records(db, run, provider)? else { return Ok(None) };
+    let kept = records.into_iter().find(|kept| kept.entry.identity.model_id == model);
+    Ok(kept.and_then(|kept| kept.entry.limits.context_tokens))
 }
 
 pub(crate) fn route_efforts(provider: &str, model: &str, listed: Option<&EffortSupport>) -> OfferedEfforts {
@@ -452,6 +474,9 @@ pub(crate) fn present(view: &ListView, mut entry: ModelCatalogEntry) -> ModelCat
         };
     }
     let waiting = match (view.origin, view.fault) {
+        (CatalogOrigin::Live, _) if entry.authorization.authorized
+            && entry.authorization.grant_scope.as_deref() == Some("account_model_list")
+            && !view.account_confirmed() => AvailabilityReason::NotChecked,
         (CatalogOrigin::Live, _) => return entry,
         _ if entry.visibility.lifecycle == ModelLifecycle::ShutDown => return entry,
         (CatalogOrigin::Cached, _) if !entry.authorization.authorized => return entry,

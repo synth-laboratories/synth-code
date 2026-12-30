@@ -175,7 +175,9 @@ Selected defaults:
 | `paste_inline_bytes_max` | `1024` bytes | Collapses to `[Pasted N lines]` blob placeholder |
 | `paste_bytes_max` | `32768` bytes | Typed refusal |
 | `rust_step_output_tokens` | `32768` tokens | Per-step model output cap |
-| `approval_grace_seconds` | `0.3` s | Suppresses accidental type-ahead approval keys |
+| `approval_grace_seconds` | `0.7` s | A key pressed this soon after a request appears is text, not an answer |
+| `answer_alone_seconds` | `0.5` s | An answer key counts when no other key follows in this time |
+| `answer_after_typing_seconds` | `1.0` s | Keys are text for this long after the last typed key |
 | `rust_runtime_idle_exit_seconds` | `600` s | Idle runtime exits automatically with no client or active work |
 | `mcp_run_timeout_seconds` | `30` s | Read-only MCP script wall-time cap |
 | `mcp_run_cpu_seconds` | `10` s | Read-only MCP script CPU cap |
@@ -247,7 +249,7 @@ Use `synth-code rex lab-lua` to print the lab Lua to stdout.
   - **Trust rules (`synth_code.lua`):** `synth_code.lua` installs scoped `resume.trust.synth-code*` rules trusting `synth-code --state <under XDG_STATE_HOME/synth-code>` with `--run <id|uuid>` or `--rex-run-hex <id> <id>`. Commands carrying an explicit `--rex-server` socket URI are intentionally not auto-trusted by default so trust is never broadened to arbitrary socket paths. Because `synth_code.lua` does not execute shell commands at config load while Synth Code reports canonicalized `--state` paths, set `XDG_STATE_HOME` to a canonical path (for example `/private/tmp/...` rather than symlinked `/tmp/...` on macOS) so `rex.match.under(...)` trust matching succeeds.
 - **Studio panels over MCP:** an owner connection discovers live panels opened by `synth-code rex-view studio` in the same workspace, run and state directory. To select a custom socket explicitly, pass `--glyph-panel PANEL_ID=/absolute/socket/path` after `mcp serve`, using the panel ID and socket from the Studio receipt. See [MCP servers](MCP.md).
 - **Read-only custom action scope:** the Rex Lua bridge accepts strictly scoped read/navigation, selection, and lab-state requests backed by the session's per-block binding file and token (capped at `4096` bytes per request). Lua actions cannot approve or deny file effects, grant permissions, or launch jobs.
-- **Unrelated policies:** auto-approve (`/yolo`), session approval grants (including standing approvals for one tool) and local usefulness measurement remain beta-only and are not in the public edition; every write waits for an explicit owner decision.
+- **Unrelated policies:** auto-approve (`/yolo`) and local usefulness measurement remain beta-only and are not in the public edition. Every write waits for an explicit owner decision, or for a standing approval that the owner gave to one tool for one hour. A standing approval belongs to the agent that asked: it also covers the agents above that one and the side agents, never an agent below or beside it, and one given to a side agent covers only that agent. A standing approval never covers spending, the network, credentials, exact content, writes outside the project, or what agents may do.
 
 See also [Install](INSTALL.md) · [MCP servers](MCP.md) · [Data and network](NETWORK.md) · [Security](../SECURITY.md)
 

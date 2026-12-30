@@ -207,7 +207,7 @@ fn core_reads_that_a_review_the_owner_asked_for_was_not_given_and_why() -> Resul
     // The owner stopped the last one, and knows it.
     assert_eq!(shown["exchanges"].as_array().map(Vec::len), Some(2), "{shown}");
     for (row, agent, why) in [
-        (0, "advisor", "The model service lost the answer"),
+        (0, "advisor", "Answer lost"),
         (1, "manager", "Sign in required"),
     ] {
         let row = &shown["exchanges"][row];
@@ -255,7 +255,7 @@ fn core_reads_that_the_review_of_paired_evidence_failed_and_nothing_of_other_wak
     let context = ask(&mut db, "core-1", "core", ASK)?;
     assert_eq!(view(&context, "Reviews of new results that were not given")?, json!({"exchanges":[{
         "asked_by":"engine","agent":"advisor",
-        "answer":{"status":"not_given","why":"The model service lost the answer"}
+        "answer":{"status":"not_given","why":"Answer lost"}
     }]}));
     assert!(!context.contains(SIDE_VIEW), "the owner asked nobody: {context}");
     Ok(())
@@ -311,5 +311,34 @@ fn core_reads_what_a_side_agent_told_the_owner_as_data_and_is_not_woken() -> Res
         assert_eq!(carried, round < 7, "Core turn {round}");
         answer(&mut db, &id, "Nothing new.")?;
     }
+    Ok(())
+}
+
+/// The owner put the third message before the second: a side agent reads Core's answers in the order they came.
+#[test]
+fn a_side_agent_reads_cores_answers_in_the_order_in_which_they_came() -> Result<()> {
+    if in_child("a_side_agent_reads_cores_answers_in_the_order_in_which_they_came")? {
+        return Ok(());
+    }
+    let mut db = fixture()?;
+    ask(&mut db, "core-0", "core", ASK)?;
+    for id in ["core-1", "core-2", "core-3", "core-4", "core-5"] {
+        request(&mut db, json!({"op":"submit_input","id":id,"target":"core",
+            "parts":[{"type":"text","text":format!("Ask {id}.")}],"expected_turn_id":null}))?;
+    }
+    answer(&mut db, "core-0", ANSWER)?;
+    request(&mut db, json!({"op":"give_input","id":"core-5"}))?;
+    for id in ["core-5", "core-1", "core-2", "core-3", "core-4"] {
+        let Some(crate::advice::jobs::Claim::Dispatch { id: claimed, .. }) = crate::input_queue::claim(&mut db)? else {
+            anyhow::bail!("{id} did not dispatch");
+        };
+        assert_eq!(claimed, id);
+        answer(&mut db, id, &format!("Did {id}."))?;
+    }
+    let said = view(&ask(&mut db, "review", "side", REVIEW)?, CORE_VIEW)?;
+    let rows = said["exchanges"].as_array().context("exchanges")?;
+    let answers: Vec<_> = rows.iter().filter_map(|row| row["answer"]["text"].as_str()).collect();
+    assert_eq!(answers, ["Did core-1.", "Did core-2.", "Did core-3.", "Did core-4."]);
+    assert_eq!(said["earlier_exchanges_left_out"], 2);
     Ok(())
 }

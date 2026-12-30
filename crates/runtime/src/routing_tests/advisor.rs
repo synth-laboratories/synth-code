@@ -465,15 +465,6 @@ fn a_healthy_run_fires_no_regression_and_the_advisor_only_summarizes() -> Result
     })
 }
 
-/// Every queued input's text for the advisor, parsed.
-fn advisor_inputs(reader: &Connection) -> Result<Vec<Value>> {
-    let mut statement = reader.prepare(
-        "SELECT json_extract(entry,'$.submission.parts[0].text') FROM input_queue WHERE run=? ORDER BY message_seq",
-    )?;
-    let texts = statement.query_map([RUN], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(texts.into_iter().filter_map(|text| serde_json::from_str(&text).ok()).collect())
-}
-
 #[test]
 fn an_owner_watch_request_keeps_setup_on_the_direct_turn() -> Result<()> {
     if in_child("journal::routing_tests::advisor::an_owner_watch_request_keeps_setup_on_the_direct_turn")? {

@@ -13,16 +13,17 @@ final class NotebookConnectionChip: NSButton {
   var onResize: () -> Void = {}
   /// Only the mark, where the line has no room for the words. The tooltip and VoiceOver keep them.
   var iconOnly = false {
-    didSet { if iconOnly != oldValue { imagePosition = iconOnly ? .imageOnly : .imageLeading } }
+    didSet { if iconOnly != oldValue { place() } }
   }
+  private func place() { imagePosition = iconOnly ? .imageOnly : .imageLeading }
   private(set) var wordsWidth: CGFloat = 0
 
   init(port: NotebookConnectionPort) {
     model = NotebookConnectionModel(port: port)
     super.init(frame: .zero)
     isBordered = false
-    font = .systemFont(ofSize: 12, weight: .medium)
-    contentTintColor = NotebookWorkspace.quiet
+    font = WorkspaceType.reading(13)
+    contentTintColor = WorkspaceType.muted
     imagePosition = .imageLeading
     cell?.lineBreakMode = .byTruncatingTail
     target = self
@@ -104,6 +105,11 @@ final class NotebookConnectionChip: NSButton {
   }
 
   /// The mark alone still shows by its color that the run can reach the notebook.
+  var unshared: Bool {
+    guard case .known(let status) = model.phase, case .none = status.place else { return false }
+    return !popover.isShown
+  }
+
   private var shares: Bool {
     guard case .known(let status) = model.phase, case .here(let connection) = status.place,
       case .active(let until, _, _) = connection.state else { return false }
@@ -118,9 +124,10 @@ final class NotebookConnectionChip: NSButton {
     setAccessibilityLabel(text)
     image = NSImage(systemSymbolName: "book", accessibilityDescription: nil)?
       .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
-    let words = (text as NSString).size(withAttributes: [.font: font ?? .systemFont(ofSize: 12)]).width
+    place()  // AppKit draws a new title over the image of a button that shows its image only.
+    let words = (text as NSString).size(withAttributes: [.font: font ?? WorkspaceType.reading(13)]).width
     wordsWidth = ceil(words + (image?.size.width ?? 0)) + 16
-    contentTintColor = shares ? NotebookWorkspace.ink : NotebookWorkspace.quiet
+    contentTintColor = shares ? NotebookWorkspace.ink : WorkspaceType.muted
     if live { onResize() }
     if popover.isShown {
       panel.show()
@@ -128,14 +135,16 @@ final class NotebookConnectionChip: NSButton {
     }
   }
 
-  @objc private func toggle() {
+  @objc private func toggle() { showAccess(relativeTo: self) }
+
+  func showAccess(relativeTo anchor: NSView) {
     if popover.isShown { popover.close(); return }
-    guard window != nil else { return }
+    guard anchor.window != nil, !anchor.isHiddenOrHasHiddenAncestor else { return }
     model.open()
     panel.show()
     popover.contentViewController = panel
     popover.contentSize = panel.view.fittingSize
-    popover.show(relativeTo: bounds, of: self, preferredEdge: .minY)
+    popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
   }
 }
 

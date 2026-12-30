@@ -28,9 +28,9 @@ from .notebook_runtime import (
     _check_executable_file,
     _check_not_overlapping,
     _existing_dir,
-    _host_home,
     _normalize_forbidden,
     _reject_bad_raw_path,
+    host_home,
     load_toolchain_config,
 )
 
@@ -381,7 +381,7 @@ def _isolated_prefix(probe: _InterpreterProbe, interpreter: Path, forbidden: tup
             RuntimeRefusal.PYTHON_ENV_UNREADABLE, "interpreter prefix unreadable"
         ) from exc
     _check_not_overlapping(prefix, prefix, forbidden)
-    if prefix in _BROAD_PREFIXES or _host_home(os.environ, None).is_relative_to(prefix):
+    if prefix in _BROAD_PREFIXES or host_home().is_relative_to(prefix):
         raise RuntimeConfigError(
             RuntimeRefusal.PYTHON_ENV_TOO_BROAD, "interpreter prefix too broad to isolate"
         )

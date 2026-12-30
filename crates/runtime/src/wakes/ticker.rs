@@ -16,7 +16,7 @@ use crate::monitors::probe_runner::{
 use crate::monitors::store::{ProbeApprovalPin, StoredMonitor, bound_workspace};
 use crate::monitors::tick::{Observe as MonitorObserve, ObservedReading};
 use super::deadline::Deadline;
-use crate::{Journal, advice::jobs::Claim};
+use crate::{Journal, accounts::{Accounts, Gate}, advice::jobs::Claim};
 use crate::turn_actor::JobPhase; // lane:roles
 use engine_core::limits::MONITOR_NAME_CHARS_MAX;
 use serde_json::Value;
@@ -61,14 +61,29 @@ impl TickerPass {
 
 /// Fire due wakes first (each `wake.fired` commits before any claim reads inputs),
 /// then claim the next turn with the core slot kept as today.
-pub(crate) async fn pass(journal: &Journal, observed_ms: i64) -> Result<TickerPass> {
-    let wakes = crate::journal_actor::tick_wakes(journal, observed_ms).await?;
-    let claim = crate::journal_actor::claim(journal).await?;
+/// Without an account the claim waits, and the pass looks again soon ([`crate::accounts`]).
+pub(crate) async fn pass_with(journal: &Journal, observed_ms: i64, accounts: &impl Accounts) -> Result<TickerPass> {
+    let mut wakes = crate::journal_actor::tick_wakes(journal, observed_ms).await?;
+    let gate = crate::accounts::gate(journal, accounts).await?;
+    if gate != Gate::Open {
+        let again = i64::try_from(engine_core::limits::ACCOUNT_LOOK_AGAIN_SECONDS * MS_PER_SECOND)?;
+        wakes.look_again(observed_ms.saturating_add(again));
+    }
+    let claim = match gate {
+        Gate::Held { claim: false } => None,
+        Gate::Open | Gate::Held { claim: true } => crate::journal_actor::claim(journal).await?,
+    };
     Ok(TickerPass {
         observed_ms,
         wakes,
         claim,
     })
+}
+
+/// A pass of somebody who is signed in.
+#[cfg(test)]
+pub(crate) async fn pass(journal: &Journal, observed_ms: i64) -> Result<TickerPass> {
+    pass_with(journal, observed_ms, &crate::accounts::Standing::everywhere()).await
 }
 
 /// The ticker's transaction: fire due wakes, then evaluate every run's monitors and wake
@@ -78,8 +93,12 @@ pub(crate) fn journal_pass(tx: &rusqlite::Transaction<'_>, observed_ms: i64) -> 
     // Observation before wakes: Glyph facts journaled here can fire signals this pass.
     crate::glyph_bridge::pass(tx, observed_ms)?;
     let next_campaign_due = crate::campaign_read::notify_terminal(tx, observed_ms)?; // lane:hcread: a launched campaign's end wakes Core
+    let next_swarm_due = crate::swarms::notify_terminal(tx, observed_ms)?; // lane:swarms: a launched swarm's end wakes Core
     let mut pass = super::tick(tx, observed_ms)?;
     if let Some(due) = next_campaign_due {
+        pass.look_again(due);
+    }
+    if let Some(due) = next_swarm_due {
         pass.look_again(due);
     }
     let probe_deadline = std::time::Instant::now() + PROBE_PASS_BUDGET;

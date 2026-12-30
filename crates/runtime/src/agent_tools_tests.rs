@@ -517,7 +517,10 @@ mod profile_tools {
         let agents = agents()?;
         let side = agents.iter().find(|a| a.name == "side");
         let tools = store::AgentRevision::Tools(vec!["notify_user".into()]);
-        assert_eq!(authority(side, Requested::Revise { agent: "side", revision: &tools }), Authority::NeedsApproval);
+        let role = store::AgentRevision::Role(crate::profile_agents::RoleClass::Subagent);
+        for revision in [tools, role, store::AgentRevision::Enabled(true)] {
+            assert_eq!(authority(side, Requested::Revise { agent: "side", revision: &revision }), Authority::NeedsApproval);
+        }
         assert_eq!(authority(side, Requested::Add), Authority::NeedsApproval);
         assert_eq!(authority(side, Requested::Rollback), Authority::NeedsApproval);
         Ok(())

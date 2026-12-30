@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Final
 
-from synth_code.provider_fault import REFUSALS
 from synth_code.wire import SideTurnPhase
 
 from .member_waits import StopReason
@@ -36,7 +35,11 @@ def ended_state(data: Mapping) -> str:
         case "cancelled":
             return TIMED_OUT if outcome.get("reason") == StopReason.DEADLINE else CANCELLED
         case "failed":
-            return REFUSED if isinstance(fault, Mapping) and fault.get("code") in REFUSALS else FAILED
+            if not isinstance(fault, Mapping):
+                return FAILED
+            from synth_code.provider_fault import REFUSALS
+
+            return REFUSED if fault.get("code") in REFUSALS else FAILED
         case "refused":
             return REFUSED
         case _:

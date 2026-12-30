@@ -22,14 +22,13 @@ use crate::{
     journal_reply::CommandReply,
     input_queue::TurnEnd,
     step_receipt::StepReceipt,
-    turn_actor::JobPhase,
+    turn_actor::{JobPhase, Steering},
     turn_settlement::{SteeringPhase, steering},
     turn_steps::{Answered, Requested, StepKey},
     run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId},
 };
 
-/// Operation prefix of queue-owned steers (`input_queue::STEER_OPERATION_PREFIX`).
-const QUEUE_STEER_PREFIX: &str = "input:";
+use crate::input_queue::STEER_OPERATION_PREFIX as QUEUE_STEER_PREFIX;
 
 /// The refusal fact a refused step steer leaves in the journal.
 pub(crate) const STEER_REFUSED: &str = "turn.steer_refused";
@@ -164,7 +163,7 @@ pub(crate) fn supported(reader: Reader, provider: &str) -> bool {
         Reader::Subagent => true,
         Reader::NextTurn => false,
     };
-    reads_steps && matches!(provider, "inkling-2-mini" | "chatgpt-subscription")
+    reads_steps && crate::model_routes::provider(provider).is_some()
 }
 
 /// The live turn an owner message is bound to.
@@ -250,13 +249,28 @@ pub(crate) fn prepare(tx: &Transaction<'_>, key: &StepKey<'_>, reservation: i64,
         params![key.run, key.turn, key.step],
         |row| row.get(0),
     )?;
-    if !requested && let Some(owner) = steering::claim_for_step(tx, key.run, key.turn, reservation)? {
+    if !requested && let Some(owner) = next_addition(tx, key, reservation)? {
         tx.execute(
             "INSERT INTO step_owner_steering(run,turn,reservation,step,operation) VALUES(?,?,?,?,?)",
             params![key.run, key.turn, reservation, key.step, owner.operation],
         )?;
     }
     Ok(())
+}
+
+/// The oldest of what the owner added to this turn: a steer they typed, or a waiting message they gave to it.
+fn next_addition(tx: &Transaction<'_>, key: &StepKey<'_>, reservation: i64) -> Result<Option<Steering>> {
+    let typed: Option<i64> = tx.query_row(
+        "SELECT min(seq) FROM steering WHERE run=? AND id=? AND phase=?",
+        params![key.run, key.turn, SteeringPhase::StepPending.as_str()],
+        |row| row.get(0),
+    )?;
+    match crate::input_queue::given_at(tx, key.run, key.turn)? {
+        Some(given) if typed.is_none_or(|typed| given < typed) => {
+            crate::input_queue::claim_for_step(tx, key.run, key.turn)
+        }
+        _ => steering::claim_for_step(tx, key.run, key.turn, reservation),
+    }
 }
 
 pub(crate) fn journaled(
@@ -272,7 +286,7 @@ pub(crate) fn journaled(
     })?.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(crate) fn new_bytes(tx: &Transaction<'_>, key: &StepKey<'_>) -> Result<u64> {
+pub(crate) fn new_bytes(tx: &Connection, key: &StepKey<'_>) -> Result<u64> {
     Ok(tx.query_row(
         "SELECT length(CAST(s.message AS BLOB)) FROM step_owner_steering a
          JOIN steering s ON s.run=a.run AND s.id=a.turn AND s.operation=a.operation
@@ -294,7 +308,8 @@ pub(crate) fn record_included(
     tx: &Transaction<'_>, key: &StepKey<'_>, request: &Requested,
 ) -> Result<()> {
     let Some((operation, _)) = operation(tx, key)? else { return Ok(()) };
-    if request.replayed {
+    // A message of the queue already has its own `input.steer_claimed`.
+    if request.replayed || operation.starts_with(QUEUE_STEER_PREFIX) {
         return Ok(());
     }
     let input = format!("steer:{}/{}", key.turn, operation);
@@ -405,7 +420,7 @@ pub(crate) fn snapshot(db: &Connection, run: &str) -> Result<Vec<Status>> {
            ORDER BY seq DESC LIMIT ?2
          ), unresolved(turn,operation,seq) AS (
            SELECT id,operation,seq FROM steering WHERE run=?1
-             AND phase IN ({unresolved})
+             AND phase IN ({unresolved}) AND operation NOT GLOB '{QUEUE_STEER_PREFIX}*'
            ORDER BY seq DESC LIMIT ?3
          ), candidates AS (SELECT * FROM recent UNION SELECT * FROM unresolved)
          SELECT c.turn,c.operation,s.phase FROM candidates c

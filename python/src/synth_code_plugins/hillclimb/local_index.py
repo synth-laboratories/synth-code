@@ -18,7 +18,7 @@ from contextlib import closing
 from pathlib import Path
 
 from synth_code.companion.storage import canonical, decode, digest, key
-from synth_code.evidence_refs import EvidenceRef
+from synth_code.evidence_refs import EvidenceRef, EvidenceRefError
 
 SOURCE_BYTES = 16 * 1024 * 1024
 MAX_ROWS = 4096
@@ -101,6 +101,14 @@ def source(project: Path, kind: str, path: str, producer: str | None = None) -> 
         raise IndexRefused("ledger_invalid")
     return {"kind": kind, "path": path, "identity": list(identity), "producer": producer,
             "project": digest(os.fsencode(project))}
+
+
+def _moved(old: object, new: str | None) -> bool:
+    """Whether two citations name different lines of one log. A ledger row has no line."""
+    try:
+        return new is not None and isinstance(old, str) and EvidenceRef.parse(old).locator != EvidenceRef.parse(new).locator
+    except EvidenceRefError:
+        return False
 
 
 def _label(raw, limit=256):
@@ -266,9 +274,11 @@ class LocalIndex:
         for current, record in self._records(grant):
             if (current["producer"], current["item"]) != (ref.get("producer"), ref.get("item")):
                 continue
-            if canonical(current) != canonical(ref):
-                raise IndexRefused("source_changed")
             if grant != self._grant():
                 raise IndexRefused("index_revoked")
+            if canonical(current) != canonical(ref):
+                # The old reference opens nothing in either case. The owner is told which one it is.
+                same = current["sha256"] == ref.get("sha256")
+                raise IndexRefused("source_moved" if same and _moved(ref.get("citation"), current["citation"]) else "source_changed")
             return {"ref": current, "record": record}
         raise IndexRefused("record_missing")

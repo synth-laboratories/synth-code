@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from statistics import stdev
 
+from ..block_window import span
 from ..cells import cell_width
 from ..number_text import estimate, number_column
 from ..transcript_markdown import one_line_formulas
@@ -103,7 +104,7 @@ def _verdict(result):
     return _words(result["decision"]) + against
 
 
-def _comparison(result, selected, prefs):
+def _comparison(result, selected, prefs, *, lifted):
     sides = f"{result['baseline']} → {result['candidate']} · {_SPLITS.get(result['split'], _words(result['split']))}"
     ids = []
     if result["state"] != "matched":
@@ -119,7 +120,7 @@ def _comparison(result, selected, prefs):
     if prefs["order"] == "regressions_first":
         rows.sort(key=lambda r: (not (r["protected"] and r["regression"]), r["delta"]))
     lines = [_verdict(result), _mean(result), sides]
-    if selected:
+    if selected and lifted:
         rows.sort(key=lambda r: r["id"] != selected)
     for line, identity in _pairs(rows, selected, prefs):
         if identity is not None:
@@ -225,7 +226,8 @@ def _script(card, width, height):
             "omitted": len(lines) - len(trimmed), "truncated": sum(cut for _, cut in trimmed)}
 
 
-def render(card, prefs, width, height):
+def render(card, prefs, width, height, first=None):
+    """FIRST is the first line of a display that pages. Without it, what does not fit is only counted."""
     if "excerpt" in card:
         return _excerpt(card, prefs, width, height)
     if card["panel"] == "script":
@@ -245,7 +247,8 @@ def render(card, prefs, width, height):
         lines = ["No action available"]
     elif "question" in card:
         q = card["question"]
-        lines = [*map(one_line_formulas, (q["prompt"], q["consequence"], " · ".join(q["choices"]))),
+        listed = first is not None and "answer" in card["actions"]  # a pane that takes the answer lists the choices itself
+        lines = [*map(one_line_formulas, (q["prompt"], q["consequence"], *([] if listed else [" · ".join(q["choices"])]))),
                  f"{_words(q['caller'])} · {q['task']} · " + ("Blocked" if q["blocked"] else "Continuing")]
         if "record" in card:
             lines.append(record_label(card["record"]))
@@ -255,7 +258,7 @@ def render(card, prefs, width, height):
             due = time.strftime("%d %b %H:%M", time.localtime(q["deadline"]))
             lines.append(f"Turn {q['turn']} · Due {due}")
     elif "comparison" in card:
-        lines, ids = _comparison(card["comparison"], card["case"], prefs)
+        lines, ids = _comparison(card["comparison"], card["case"], prefs, lifted=first is None)
         if review := card.get("guidance"):
             why = [review["next"]["label"]]
             for item in review["reasons"]:
@@ -275,8 +278,8 @@ def render(card, prefs, width, height):
         title = ("Compare" if "peer" in card else "Evidence") + " · " + _words(card["status"])
     if details and (ref := card.get("ref")):
         lines += [f"{ref['producer']} · {ref['item']} · {ref['revision'][:12]}", ref.get("citation", ref["sha256"])]
-    glyph = prefs["format"] == "chart" and width >= 60 and height >= 14
-    engine = "text"
+    glyph = prefs["format"] == "chart" and width >= 60 and height >= 14 and (first is None or len(lines) <= height - 7)
+    engine, window = "text", None if first is None else span(len(lines), height - 2, first)
     if glyph:
         try:
             trimmed = [fitted(line, width - 10) for line in lines[:height - 7]]
@@ -288,8 +291,13 @@ def render(card, prefs, width, height):
         except (ImportError, KeyError, ValueError, TypeError, AttributeError):
             pass
     if engine == "text":
-        trimmed = [fitted(line, width - 1) for line in lines[:height - 2]]
-        labels = [text for text in (fitted(title, width - 1)[0], *(line for line, _ in trimmed), fitted(label, width - 1)[0]) if text]
-    visible = [uid for index, uid in ids if index < len(trimmed)]
-    return {"engine": engine, "width": width, "height": height, "labels": labels, "cases": visible,
+        start, end = (0, height - 2) if window is None else (window.first, window.end)
+        trimmed = [fitted(line, width - 1) for line in lines[start:end]]
+        sign = "" if window is None else fitted(window.more, width - 1)[0]
+        labels = [text for text in (fitted(title, width - 1)[0], *(line for line, _ in trimmed), sign,
+                                    fitted(label, width - 1)[0]) if text]
+        ids = [(index - start, uid) for index, uid in ids]
+    visible = [uid for index, uid in ids if 0 <= index < len(trimmed)]
+    paged = {} if window is None else {"window": [window.first, window.end, window.total]}
+    return paged | {"engine": engine, "width": width, "height": height, "labels": labels, "cases": visible,
             "omitted": max(0, len(lines) - len(trimmed)), "truncated": sum(cut for _, cut in trimmed)}

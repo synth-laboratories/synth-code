@@ -77,28 +77,41 @@ def _open_part(name: str, flags: int, folder: int) -> int:
         raise SourceMissing("source missing") from exc
 
 
+# Many claims can cite one checkpoint of several GB. A state names one content of one file on this
+# computer, so every reader of this process shares what one of them read.
+_LARGE: dict[_FileState, SourceFile] = {}
+
+
+def _measured(stream: BinaryIO, before: _FileState) -> SourceFile:
+    if before.size <= COPIED_BYTES_MAX:
+        data = stream.read(before.size + 1)
+        file = SourceFile(hashlib.sha256(data).hexdigest(), len(data), data)
+    else:
+        file = SourceFile(hashlib.file_digest(stream, "sha256").hexdigest(), before.size, None)
+    if _FileState.of(stream) != before:
+        raise SourceChanging("source changed while it was read")
+    if file.data is None:
+        _LARGE[before] = file
+    return file
+
+
 class EvidenceSources:
     def __init__(self, root: Path) -> None:
         self._root = root
-        # Many claims can cite one checkpoint of several GB.
-        self._large: dict[_FileState, SourceFile] = {}
+
+    def known(self, path: str) -> SourceFile | None:
+        """The digest that can be had at once. None for a large file that was not read since it changed."""
+        with self._opened(path) as stream:
+            state = _FileState.of(stream)
+            if state.size > COPIED_BYTES_MAX:
+                return _LARGE.get(state)
+            return _measured(stream, state)
 
     def measure(self, path: str) -> SourceFile:
         """Digest a file of any size. Only a small file is held in memory."""
         with self._opened(path) as stream:
             before = _FileState.of(stream)
-            if before in self._large:
-                return self._large[before]
-            if before.size <= COPIED_BYTES_MAX:
-                data = stream.read(before.size + 1)
-                file = SourceFile(hashlib.sha256(data).hexdigest(), len(data), data)
-            else:
-                file = SourceFile(hashlib.file_digest(stream, "sha256").hexdigest(), before.size, None)
-            if _FileState.of(stream) != before:
-                raise SourceChanging("source changed while it was read")
-            if file.data is None:
-                self._large[before] = file
-            return file
+            return _LARGE[before] if before in _LARGE else _measured(stream, before)
 
     def read(self, path: str) -> bytes:
         """The content of a file that is parsed, which is never large."""

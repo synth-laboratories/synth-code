@@ -298,7 +298,8 @@ def _block_lines(block: Mapping[str, object]) -> list[str]:
             claim = block["claim"]
             assert isinstance(claim, dict)
             mean = "" if claim["mean_delta"] is None else f" · mean change {claim['mean_delta']}"
-            return [f"**{claim['state']}** · {claim['complete']} of {claim['pairs']} pairs complete{mean}", ""]
+            label = "Observed mean only" if mean else claim["state"]
+            return [f"**{label}** · {claim['complete']} of {claim['pairs']} pairs complete{mean}", ""]
         case "plot":
             columns = list(dict.fromkeys((str(block["x"]), str(block["y"]))))
         case _:

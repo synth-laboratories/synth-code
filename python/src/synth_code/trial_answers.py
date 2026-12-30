@@ -1,4 +1,4 @@
-"""A Rhodes trial as a row, who answered it, and the words that say so beside its model and score."""
+"""A Rhodes trial as a row, who answered it, why it stopped, and the words that say so on a screen."""
 
 from __future__ import annotations
 
@@ -8,10 +8,9 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final
 
-__all__ = ["CAUSES", "AnswersFrom", "ExperimentRow", "ExperimentsDisclosureProjection", "model_line"]
+__all__ = ["CAUSES", "AnswersFrom", "ExperimentRow", "ExperimentsDisclosureProjection", "cause_line", "model_line"]
 
-
-# Why a trial stopped, by the code Rhodes stored. The Mac app has the same words (`TrialCause`).
+# Why a trial stopped, by the code Rhodes stored. The Mac app has the same words for the codes it knows (`TrialCause`).
 CAUSES: Final[Mapping[str, str]] = MappingProxyType({
     "provider_unavailable": "Model not available", "provider_refused": "Model refused",
     "provider_timed_out": "Model timed out", "provider_exit": "Model stopped early",
@@ -66,6 +65,14 @@ def model_line(trial: Mapping[str, Any], trace: Sequence[Mapping[str, Any]]) -> 
     if answers is AnswersFrom.NOT_SAID and any(step.get("provider") == AnswersFrom.STAND_IN for step in trace):
         answers = AnswersFrom.STAND_IN
     return f"Model · {trial['model']}{answers.said}"
+
+
+def cause_line(trial: Mapping[str, Any]) -> str | None:
+    """`Cause · Controller refused`, or None when Rhodes stored no cause. A code without words here is shown as it is."""
+    stored = trial.get("reason")
+    if not isinstance(stored, str) or not stored:
+        return None
+    return f"Cause · {CAUSES.get(stored) or f'Not known ({stored})'}"
 
 
 @dataclass(frozen=True, slots=True)

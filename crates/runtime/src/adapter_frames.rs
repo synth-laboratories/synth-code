@@ -52,8 +52,17 @@ impl RetryProgress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessagePhase {
+    /// Said on the way, before the step's tool calls.
     Commentary,
+    /// The answer. Streamed text has this phase until its step ends without a call.
     Final,
+}
+
+impl MessagePhase {
+    /// Whether a message that streamed as `live` may complete in this phase.
+    pub(crate) fn settles(self, live: Self) -> bool {
+        self == live || (live == Self::Final && self == Self::Commentary)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -118,6 +127,9 @@ pub struct Tool {
     /// 07B: the newer proposal that replaced this call's proposal (not an owner's denial).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_by: Option<String>,
+    /// The folder outside the project that a refused call of Core needed, to show and nothing more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// The workspace file a replaced proposal targeted, when the target names only the tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,

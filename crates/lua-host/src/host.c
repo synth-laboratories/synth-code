@@ -235,13 +235,36 @@ static char *read_library(const char *path, size_t *length) {
   return text;
 }
 
+static int host_load_text(lua_State *L) {
+  size_t length = 0;
+  const char *source = luaL_checklstring(L, 1, &length);
+  const char *chunkname = luaL_optstring(L, 2, source);
+  const char *mode = luaL_optstring(L, 3, "t");
+  if (strcmp(mode, "t") != 0) {
+    return luaL_argerror(L, 3, "only text mode 't' is allowed");
+  }
+  int env = !lua_isnone(L, 4) ? 4 : 0;
+  int status = luaL_loadbufferx(L, source, length, chunkname, "t");
+  if (status == LUA_OK) {
+    if (env != 0) {
+      lua_pushvalue(L, env);
+      if (!lua_setupvalue(L, -2, 1)) lua_pop(L, 1);
+    }
+    return 1;
+  }
+  luaL_pushfail(L);
+  lua_insert(L, -2);
+  return 2;
+}
+
 static int open_libraries(lua_State *L) {
   static const luaL_Reg libraries[] = {
       {LUA_GNAME, luaopen_base},          {LUA_TABLIBNAME, luaopen_table},
       {LUA_STRLIBNAME, luaopen_string},   {LUA_MATHLIBNAME, luaopen_math},
-      {LUA_UTF8LIBNAME, luaopen_utf8},    {LUA_DBLIBNAME, luaopen_debug},
-      {NULL, NULL}};
+      {LUA_UTF8LIBNAME, luaopen_utf8},    {NULL, NULL}};
   static const char *const reach_outside[] = {"dofile", "loadfile", "print", "warn", NULL};
+  /* Only the three debug primitives captured by the trusted sandbox harness before it clears `debug`. */
+  static const char *const safe_debug[] = {"sethook", "getinfo", "getmetatable", NULL};
   static const luaL_Reg host[] = {{"read", host_read},   {"write", host_write},
                                   {"clock", host_clock},
 #ifdef SYNTH_LUA_PROBE
@@ -252,10 +275,22 @@ static int open_libraries(lua_State *L) {
     luaL_requiref(L, library->name, library->func, 1);
     lua_pop(L, 1);
   }
+  /* Never register full `debug` in LUA_LOADED_TABLE or _G; expose only the minimal hook table. */
+  luaopen_debug(L);
+  lua_newtable(L);
+  for (const char *const *name = safe_debug; *name != NULL; name++) {
+    lua_getfield(L, -2, *name);
+    lua_setfield(L, -2, *name);
+  }
+  lua_setglobal(L, LUA_DBLIBNAME);
+  lua_pop(L, 1);
   for (const char *const *name = reach_outside; *name != NULL; name++) {
     lua_pushnil(L);
     lua_setglobal(L, *name);
   }
+  /* Replace base `load` with a text-only wrapper so binary Lua bytecode can never be loaded. */
+  lua_pushcfunction(L, host_load_text);
+  lua_setglobal(L, "load");
   luaL_newlib(L, host);
   lua_setglobal(L, "synth_host");
   return 0;

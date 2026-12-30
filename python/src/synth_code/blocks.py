@@ -20,12 +20,13 @@ from .block_columns import Cell, Column, ColumnMalformed, ColumnName, cell_order
 from .block_memory import Memory, memory_text
 from .block_methods import LABEL_BYTES, METHODS, Effect, MethodName, SortBy
 from .limits import LIMITS
+from .panel_pill import PillFace, PillMalformed, PillState, utc_time
 
 __all__ = [
     "BLOCK_SCHEMA", "BLOCK_SURFACE_PREFIX", "BLOCK_WIDE_SCHEMA", "CALL_SCHEMA", "METHODS", "PANEL_WIDE_SCHEMA", "Answer", "AnswerKind", "Applied", "Block", "BlockCode", "BlockEvent",
     "BlockId", "BlockKind", "BlockRefused", "Call", "CallId", "ClearFilter", "ClearReason", "ClearSelection",
     "DataChanged", "DataRevision", "Draft", "DraftProposed", "DropDraft", "Effect", "EventName", "Filter",
-    "MethodName", "Outcome", "Panel", "PanelRow", "Refused", "Remember", "Request", "Reset", "Row", "RowId", "Select",
+    "MethodName", "Outcome", "Panel", "PanelRow", "Pill", "Refused", "Remember", "Request", "Reset", "Row", "RowId", "Select",
     "Selected", "SelectionCleared", "Sort", "SortBy", "Stage", "View", "ViewChanged", "answered", "apply", "changes",
     "decode_answer", "decode_call", "describe", "event_name", "event_payload", "misfit", "new_block", "project", "refresh",
     "topic", "undrafted", "visible",
@@ -196,7 +197,29 @@ class Remember:
     seen: int | None = None
 
 
-Call: TypeAlias = Filter | Sort | Select | ClearFilter | ClearSelection | Reset | Draft | DropDraft | Remember
+@dataclass(frozen=True, slots=True)
+class Pill:
+    """What the panel's pill shows, and the rows it was said about."""
+
+    face: PillFace
+    about: DataRevision
+
+    def to_json(self) -> dict[str, object]:
+        return {"face": self.face.to_json(), "about": self.about}
+
+    @classmethod
+    def decode(cls, raw: object) -> Pill | None:
+        """None when no face was saved. An unreadable one is dropped: the default face says enough."""
+        try:
+            match raw:
+                case {"face": face, "about": str(about), **rest} if not rest:
+                    return cls(PillFace.decode(face), DataRevision(about))
+        except PillMalformed:
+            pass
+        return None
+
+
+Call: TypeAlias = Filter | Sort | Select | ClearFilter | ClearSelection | Reset | Draft | DropDraft | Remember | Pill
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,6 +429,8 @@ class Block:
     view: View = View()
     answers: tuple[Answer, ...] = ()
     columns: tuple[Column, ...] = ()
+    # Saved beside `block`, not inside it: `synth.block.v1` refuses a field it does not know.
+    pill: Pill | None = None
 
     @property
     def schema(self) -> str:
@@ -530,8 +555,7 @@ def decode_call(request: Request, *, data_revision: DataRevision) -> Call:
         raise BlockRefused(BlockCode.ARGS_MISSING, Stage.DECODE, f"{method.name} needs {', '.join(missing)}")
     for name, value in args.items():
         if not params[name].valid(value):
-            expected = ", ".join(params[name].choices) or params[name].kind.value
-            raise BlockRefused(BlockCode.ARG_INVALID, Stage.DECODE, f"{method.name}.{name} takes {expected}")
+            raise BlockRefused(BlockCode.ARG_INVALID, Stage.DECODE, f"{method.name}.{name} takes {params[name].expected()}")
     match method.name:
         case MethodName.FILTER:
             return Filter(args.get("label"), args.get("min"), args.get("max"), args.get("column"), args.get("text"))
@@ -556,6 +580,13 @@ def decode_call(request: Request, *, data_revision: DataRevision) -> Call:
             text = memory_text(args["values"])
             assert text is not None  # `Param.valid` has just read it.
             return Remember(text, args.get("revision"))
+        case MethodName.PILL:
+            try:
+                since = None if "since" not in args else utc_time(args["since"])
+                face = PillFace(args["name"], PillState(args["state"]), args.get("value"), args.get("unit", ""), since)
+            except PillMalformed as error:
+                raise BlockRefused(BlockCode.ARG_INVALID, Stage.DECODE, str(error)) from error
+            return Pill(face, data_revision)
         case _:
             assert_never(method.name)
 
@@ -659,6 +690,8 @@ def apply(block: Block, call: Call) -> Outcome:
                 raise BlockRefused(BlockCode.STALE, Stage.APPLY, f"The saved values are at revision {kept.revision}")
             # No event: a script that listens to its own memory would only wake itself.
             return _changed(block, view if text == kept.text else replace(view, memory=Memory(text, kept.revision + 1)))
+        case Pill():
+            return Outcome(replace(block, pill=call))
         case _:
             assert_never(call)
 
@@ -693,7 +726,8 @@ def refresh(before: Block, after: Block) -> Outcome:
     if before.data_revision == after.data_revision:
         return Outcome(before)
     view = _fitting(before.view, after)
-    carried = replace(after, view=replace(view, revision=before.view.revision + 1), answers=before.answers)
+    carried = replace(after, view=replace(view, revision=before.view.revision + 1), answers=before.answers,
+                      pill=before.pill)
     changed: tuple[BlockEvent, ...] = (DataChanged(after.id, after.data_revision),)
     if (view.filter, view.sort) != (before.view.filter, before.view.sort):
         changed = (*changed, ViewChanged(after.id, view.filter, view.sort))

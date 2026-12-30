@@ -1,5 +1,8 @@
 """One Lean check: screen, compile in confinement, replay through the kernel, read axioms.
 
+Where the installation has a second kernel, that one then judges the same declaration. A proof that
+it refuses is not shown as one; a second kernel that is absent or was stopped changes nothing.
+
 A check ends in one of three ways, and the status says which. ``CHECKED`` is a proof. ``FAILED``,
 ``REFUSED``, ``UNAPPROVED_AXIOMS`` and ``STATEMENT_DIFFERS`` each rest on something Lean or the
 screen said about the source. Every other status means that nothing is known about it.
@@ -16,9 +19,24 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from .limits import LIMITS
+from .notebook_lean_assumptions import (
+    Assumptions,
+    WitnessReport,
+    WitnessTarget,
+    WitnessVerdict,
+    witness_argument,
+)
 from .notebook_lean_lexer import TheoryError
 from .notebook_lean_project import find_module
 from .notebook_lean_screen import DialectError, declares_notation
+from .notebook_lean_second import (
+    SecondKernelReport,
+    SecondReason,
+    SecondRequest,
+    SecondResult,
+    judge_again,
+)
 from .notebook_lean_verifier import (
     PROGRAM,
     KernelRefusal,
@@ -51,7 +69,7 @@ _KERNEL_GAVE_UP = re.compile(
 )
 # Lean 4.36 puts the word in backticks, older versions in quotes. `admit` is reported as `sorry` too.
 _PLACEHOLDER_WARNING = re.compile(r"declaration uses (?:`sorry`|'sorry')")
-_LIMITS = frozenset({StopReason.CANCELLED, StopReason.TIME_LIMIT, StopReason.OUTPUT_LIMIT})
+_LIMITS = frozenset({StopReason.CANCELLED, StopReason.TIME_LIMIT, StopReason.OUTPUT_LIMIT, StopReason.OUT_OF_MEMORY})
 
 
 def warns_of_placeholder(diagnostics: str) -> bool:
@@ -67,7 +85,22 @@ class CheckRefusal(StrEnum):
     KERNEL_GAVE_UP = "lean_kernel_gave_up"
     NO_DIAGNOSTIC = "lean_ended_without_diagnostic"
     NO_TARGET = "lean_target_missing"
+    SECOND_KERNEL = "lean_second_kernel_refused"
     UNFINISHED = "lean_unfinished_proof"
+    WITNESS_DIFFERS = "lean_witness_statement_differs"
+    WITNESS_UNIVERSES = "lean_witness_universes_differ"
+    WITNESS_NOT_NEEDED = "lean_witness_not_needed"
+    WITNESS_NO_THEOREM = "lean_witness_theorem_missing"
+    WITNESS_UNREAD = "lean_witness_unread"
+
+
+_WITNESS_REFUSALS: Mapping[WitnessVerdict, CheckRefusal] = {
+    WitnessVerdict.STATEMENT_DIFFERS: CheckRefusal.WITNESS_DIFFERS,
+    WitnessVerdict.UNIVERSES_DIFFER: CheckRefusal.WITNESS_UNIVERSES,
+    WitnessVerdict.NOT_NEEDED: CheckRefusal.WITNESS_NOT_NEEDED,
+    WitnessVerdict.NO_THEOREM: CheckRefusal.WITNESS_NO_THEOREM,
+    WitnessVerdict.UNREAD: CheckRefusal.WITNESS_UNREAD,
+}
 
 
 class CheckStatus(StrEnum):
@@ -114,6 +147,8 @@ class CheckRequest:
     allowed_axioms: frozenset[str]
     # Sources whose last file states the same target. The proof there is never used.
     reference: LeanInputs | None = None
+    # Theorems whose assumptions the target is to show can hold. Their files are among the inputs.
+    witness_of: tuple[WitnessTarget, ...] = ()
 
     def __post_init__(self) -> None:
         """Shared files compile once, so the two sides must mean the same bytes by them."""
@@ -121,6 +156,9 @@ class CheckRequest:
         for file, content in shared.items():
             if self.inputs.files.get(file, content) != content:
                 raise ValueError(f"{file} differs between the submission and the reference")
+        for theorem in self.witness_of:
+            if theorem.file not in self.inputs.order:
+                raise ValueError(f"{theorem.file} is not among the sources of its witness")
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +177,10 @@ class CheckOutcome:
     statement_form: StatementForm | None = None
     reference: ReferenceReport | None = None
     refusal: Refusal | None = None
+    assumptions: Assumptions | None = None
+    witness_of: tuple[WitnessReport, ...] = ()
+    # None when the check ended before there was a proof to judge again.
+    second_kernel: SecondKernelReport | None = None
 
     def to_record(self) -> dict[str, object]:
         record: dict[str, object] = {
@@ -151,8 +193,12 @@ class CheckOutcome:
         if self.verified_statement is not None and self.statement_form is not None:
             record["verified_statement"] = self.verified_statement
             record["verified_statement_form"] = str(self.statement_form)
+        if self.assumptions is not None:
+            record["assumptions"] = self.assumptions.to_record()
         if self.refusal is not None:
             record["refusal"] = {"code": self.refusal.code, "detail": self.refusal.detail}
+        if self.second_kernel is not None:
+            record["second_kernel"] = self.second_kernel.to_record()
         return record
 
 
@@ -185,10 +231,13 @@ class _Session:
 
     def program(self, text: str) -> str:
         """Write a program of ours where nothing a source compiled to can already be waiting."""
-        folder = Path(tempfile.mkdtemp(prefix="notebook-", dir=self.staged))
-        file = folder / "Main.lean"
+        file = self.fresh("Main.lean")
         file.write_text(text, encoding="utf-8")
         return str(file.relative_to(self.staged))
+
+    def fresh(self, name: str) -> Path:
+        """A path of ours where nothing can already be waiting."""
+        return Path(tempfile.mkdtemp(prefix="notebook-", dir=self.staged)) / name
 
     def step(self, *arguments: str, on_failure: CheckStatus, import_staged: bool = True) -> str:
         """Run Lean once and return its output, or raise ``_Ended`` with the check's outcome."""
@@ -198,6 +247,7 @@ class _Session:
             ("-t", "0", "-j", "1", *arguments),
             max(0, int(self.deadline - time.monotonic())),
             cancel=self.request.cancel,
+            memory_bytes=LIMITS.notebook_lean_trial_memory_bytes,
             module_folder=self.module_folder if import_staged else None,
             compiled_roots=self.request.inputs.compiled_roots,
         )
@@ -271,6 +321,27 @@ def _kernel_refused(session: _Session, refused: KernelRefusal) -> _Ended:
     return session.ended(status, refused.reason, Refusal(str(code), refused.reason))
 
 
+def _judge_again(session: _Session, stated: Path) -> SecondKernelReport:
+    """Has its own time limit: the time that Lean was given stays Lean's."""
+    request, inputs = session.request, session.request.inputs
+    return judge_again(
+        SecondRequest(
+            executable=request.executable,
+            staged=session.staged,
+            modules={module: session.staged / _compiled(file) for module, file in inputs.modules().items()},
+            compiled_roots=inputs.compiled_roots,
+            stated=stated,
+            permitted=request.allowed_axioms,
+            retain_export=(
+                request.owner / "doppio-latest.ndjson"
+                if (request.owner / "doppio-tool.json").is_file()
+                else None
+            ),
+            cancel=request.cancel,
+        )
+    )
+
+
 def _check_staged(session: _Session) -> CheckOutcome:
     request, inputs = session.request, session.request.inputs
     session.version = session.step("--version", on_failure=CheckStatus.UNAVAILABLE).strip()
@@ -282,10 +353,14 @@ def _check_staged(session: _Session) -> CheckOutcome:
             session.write(file, content)
         session.compile(reference, on_failure=CheckStatus.REFERENCE_FAILED)
         staged += ["--reference", *_staged(reference)]
+    stated = session.fresh("statement.json")
     replay = session.step(
         "--run",
         session.program(PROGRAM),
+        "--shape",
+        str(stated.relative_to(session.staged)),
         request.target,
+        *(witness_argument(module_name(inputs.module_root, item.file), item.name) for item in request.witness_of),
         *staged,
         on_failure=CheckStatus.UNCONFIRMED,
         import_staged=False,
@@ -302,7 +377,7 @@ def _check_staged(session: _Session) -> CheckOutcome:
         raise _kernel_refused(session, report)
     statement, form = _statement(session, report)
     diagnostics = "\n".join(filter(None, session.diagnostics))
-    refusal = None
+    refusal = second = None
     if set(report.axioms) - request.allowed_axioms:
         status = CheckStatus.UNAPPROVED_AXIOMS
     elif report.unfinished:
@@ -312,8 +387,23 @@ def _check_staged(session: _Session) -> CheckOutcome:
         refusal = Refusal(str(CheckRefusal.UNFINISHED), names)
     elif report.reference is not None and report.reference.difference is not None:
         status = CheckStatus.STATEMENT_DIFFERS
+    elif failed := [item for item in report.witness_of if item.verdict is not WitnessVerdict.HOLDS]:
+        # The theorem is proved, but it is not the witness it was linked as.
+        status = CheckStatus.REFUSED
+        detail = "\n".join(item.detail for item in failed)
+        refusal = Refusal(str(_WITNESS_REFUSALS[failed[0].verdict]), detail)
+        diagnostics = "\n".join(filter(None, [diagnostics, detail]))
     else:
         status = CheckStatus.CHECKED
+        second = _judge_again(session, stated)
+        if second.reason is SecondReason.CANCELLED:
+            detail = "Check cancelled"
+            raise session.ended(CheckStatus.LIMITED, detail, Refusal(str(StopReason.CANCELLED), detail))
+        if second.result is SecondResult.REFUSED:
+            status = CheckStatus.UNCONFIRMED
+            detail = f"{second.kernel} {second.version} refused what Lean accepted: {second.detail}"
+            refusal = Refusal(str(CheckRefusal.SECOND_KERNEL), detail)
+            diagnostics = "\n".join(filter(None, [diagnostics, detail]))
     return CheckOutcome(
         status,
         diagnostics,
@@ -323,6 +413,9 @@ def _check_staged(session: _Session) -> CheckOutcome:
         statement_form=form,
         reference=report.reference,
         refusal=refusal,
+        assumptions=report.assumptions,
+        witness_of=report.witness_of,
+        second_kernel=second,
     )
 
 

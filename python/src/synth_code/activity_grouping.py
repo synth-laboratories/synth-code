@@ -9,6 +9,7 @@ from .cells import cell_width
 from .limits import LIMITS
 from .render_types import Row
 from .transcript_frames import ToolKind
+from .turn_speed import TurnSpeeds
 from .view import fit_cells
 
 AUTO_GROUP_PREFIX = "auto:"
@@ -309,7 +310,7 @@ def group_activity(
     consolidate_tools: bool = False,
     expanded_auto_groups: frozenset[str] = frozenset(), work_times=None, replying=frozenset(),
     auto_effects: Sequence[AutoEffectRows] = (), turn_calls=None, replies: Sequence[TurnReply] = (),
-    unfolded: str | None = None,
+    unfolded: str | None = None, speeds: TurnSpeeds | None = None,
 ):
     """Plan the sparse row edits for explicit activity groups and consolidated tool runs.
 
@@ -408,6 +409,8 @@ def group_activity(
                     # A time below one second says nothing.
                     duration = f"{seconds // 60}m" if seconds >= 60 else f"{seconds}s"
                     text = f"Worked for {duration} · {text}"
+                if expanded and speeds is not None and (speed := speeds.line(first.anchor.turn)):
+                    text += f" · {speed}"
                 label = text + (" ▾" if expanded else " ›")
             summary = began.get(first.anchor.turn, first.start)
             summaries[summary, True] = group_id, _fit_label(label, width)

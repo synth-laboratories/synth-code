@@ -40,11 +40,12 @@ struct Model<'a> {
     during: Box<dyn FnMut(usize) -> Result<()> + 'a>,
     /// The runtime dies while this step is in flight.
     dies_at: Option<usize>,
+    started_by: Option<String>,
 }
 
 impl<'a> Model<'a> {
     fn new(script: Vec<&'static str>, sent: &Sent) -> Self {
-        Self { script, sent: Arc::clone(sent), during: Box::new(|_| Ok(())), dies_at: None }
+        Self { script, sent: Arc::clone(sent), during: Box::new(|_| Ok(())), dies_at: None, started_by: None }
     }
 
     fn during(mut self, work: impl FnMut(usize) -> Result<()> + 'a) -> Self {
@@ -59,6 +60,10 @@ impl<'a> Model<'a> {
 }
 
 impl StepTransport for Model<'_> {
+    fn set_started_by(&mut self, turn: Option<String>) {
+        self.started_by = turn;
+    }
+
     async fn send(&mut self, request: &RawValue, key: &str) -> Result<StepReceipt> {
         let body: Value = serde_json::from_str(request.get())?;
         let step = usize::try_from(body["step"].as_u64().context("request without a step")?)?;
@@ -66,6 +71,14 @@ impl StepTransport for Model<'_> {
             .lock()
             .map_err(|_| anyhow::anyhow!("test_sent_poisoned"))?
             .push((key.to_owned(), request.get().to_owned()));
+        // A delegated turn names the turn that it is a part of, Core's or another subagent's. Core's names none.
+        let identity = body["identity"].as_str().context("request without an identity")?;
+        let (run, turn) = identity.rsplit_once('/').context("identity without a turn")?;
+        let started_by = self.started_by.as_deref().and_then(|by| by.strip_prefix(run)?.strip_prefix('/'));
+        anyhow::ensure!(
+            started_by.is_some_and(|by| by != turn && (by == CORE || by.starts_with("node-"))) == turn.starts_with("node-"),
+            "{identity} started by {:?}", self.started_by
+        );
         (self.during)(step)?;
         anyhow::ensure!(self.dies_at != Some(step), "sigkill_while_awaiting_model");
         let calls = self.script.get(step).context("the script has no such step")?;

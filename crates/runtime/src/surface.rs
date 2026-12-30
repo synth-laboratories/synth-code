@@ -5,6 +5,8 @@ pub(crate) mod portal;
 mod activity;
 mod delegation;
 mod grants;
+pub(crate) mod inline_data;
+mod inline_view;
 pub(crate) mod native;
 mod schema;
 pub(crate) mod paired;
@@ -39,6 +41,7 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(source::SCHEMA)?;
     db.execute_batch(view::SCHEMA)?;
     db.execute_batch(agent_ui::SCHEMA)?;
+    db.execute_batch(inline_data::SCHEMA)?;
     db.execute_batch(portal::SCHEMA)?;
     db.execute_batch(grants::SCHEMA)?;
     db.execute_batch(activity::SCHEMA)?;

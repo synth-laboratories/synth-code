@@ -125,6 +125,8 @@ fn reran_with_provider(name: &str) -> Result<bool> {
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", &test])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
+        // Other tests move this process into folders that they remove afterwards.
+        .current_dir(std::env::temp_dir())
         .status()?;
     anyhow::ensure!(status.success(), "{test} failed in its provider child");
     Ok(true)

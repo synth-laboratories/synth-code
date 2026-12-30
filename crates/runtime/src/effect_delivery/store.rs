@@ -3,6 +3,7 @@
 use super::decider::Decider;
 use super::file_authority::FileWitness;
 use serde_json::value::RawValue;
+use crate::extra_folder::{ExtraFolder, Landing};
 use crate::domain_refusal::DomainRefusalCode;
 use crate::fault::CheckValue;
 use crate::files::Action;
@@ -39,6 +40,8 @@ pub(super) struct FileEffect {
     pub operation: OperationId,
     pub state: Effect,
     pub failure: Option<String>,
+    /// The folder outside the workspace that `name` lies in.
+    folder: Option<ExtraFolder>,
     turn: Option<String>,
     dispatch_seq: Option<u64>,
     witness_json: Option<String>,
@@ -106,6 +109,11 @@ fn decode_row(row: &Row<'_>) -> rusqlite::Result<EffectRow> {
 }
 
 impl FileEffect {
+    /// Where its write lands.
+    pub fn landing(&self) -> Landing<'_> {
+        Landing::new(&self.name, self.folder.as_ref())
+    }
+
     pub fn read(connection: &Connection, run: &str, id: &str) -> Result<Self> {
         let row = connection
             .query_row(
@@ -159,6 +167,7 @@ impl FileEffect {
         Ok(Self {
             run: run.to_owned(),
             id: id.to_owned(),
+            folder: crate::extra_folder::of_target(connection, run, &row.name)?,
             name: row.name,
             body: row.body,
             digest,
@@ -214,6 +223,8 @@ pub enum ProposalOrigin<'a> {
     Owner,
     /// A command on an automation the owner approved, started by the ticker.
     Automation,
+    /// The owner asked for it on the card of a connected tool's result (`mcp_bridge::follow`), which checked it.
+    Follow,
     Turn { id: &'a str, actor: &'a str },
 }
 
@@ -221,6 +232,13 @@ pub enum ProposalOrigin<'a> {
 pub(crate) struct ProposalReceipt {
     pub(crate) effect: String,
     pub(crate) digest: String,
+}
+
+/// The phase of an effect, when there is one with this id.
+pub(crate) fn phase(transaction: &Transaction, run: &str, id: &str) -> Result<Option<String>> {
+    Ok(transaction
+        .query_row("SELECT phase FROM effects WHERE run=? AND id=?", params![run, id], |row| row.get(0))
+        .optional()?)
 }
 
 pub(crate) fn propose(
@@ -242,7 +260,15 @@ pub(crate) fn propose(
         identifier(&effect),
         code.required(Some(run), "effect_identifier")
     );
-    crate::files::validate_target(&name, code, Some(run))?;
+    let folder = admitted_folder(transaction, run, &origin, &action, &name)?;
+    if matches!(action, Action::Create | Action::Replace) {
+        // SUB-1538: the person writes these files in an editor, so no card, grant or mode decides it.
+        let workspace = crate::monitors::store::bound_workspace(transaction)?;
+        crate::turn_context::security_md::refuse_write(workspace.as_deref(), &name, Some(run))?;
+    }
+    if folder.is_none() {
+        crate::files::validate_target(&name, code, Some(run))?;
+    }
     const MAX_EDIT_BYTES: u64 = 24 * 1024;
     let bytes = content.len() as u64;
     ensure!(
@@ -257,14 +283,16 @@ pub(crate) fn propose(
             code.required(Some(run), "research_effect_requires_core_turn")
         );
     }
-    if action == Action::PluginRead {
+    if matches!(action, Action::PluginRead | Action::ReadExternal | Action::SecurityChange | Action::OutsideWrite | Action::BoxAgentLaunch) {
         ensure!(
             matches!(&origin, ProposalOrigin::Turn { actor, .. } if *actor == "core"),
-            code.required(Some(run), "plugin_effect_requires_core_turn")
+            code.required(Some(run), "read_effect_requires_core_turn")
         );
     }
     ensure!(
-        !action.needs_a_turn() || matches!(&origin, ProposalOrigin::Turn { .. }),
+        !action.needs_a_turn()
+            || matches!(&origin, ProposalOrigin::Turn { .. })
+            || action == Action::McpCall && matches!(&origin, ProposalOrigin::Follow),
         code.required(Some(run), "effect_requires_agent_turn")
     );
     // One card that cannot be read would fail every later view of the session.
@@ -336,7 +364,7 @@ pub(crate) fn propose(
     // or approval exists. Replays returned above, so an already-applied write is not re-checked.
     // Execution re-checks the pin, covering a change between approval and the write.
     if let (ProposalOrigin::Turn { .. }, Some(pin)) = (&origin, &before) {
-        let (directory, leaf) = crate::files::target(&name)?;
+        let (directory, leaf) = Landing::new(&name, folder.as_ref()).open(false)?;
         let original = crate::files::read_revision(&directory, &leaf, pin)?;
         if action == Action::Replace {
             crate::blobs::put(transaction, run, &original)?;
@@ -350,6 +378,7 @@ pub(crate) fn propose(
     let operation = operation_for(run, seq, &effect, &digest)?;
     let (actor, cause_ref, turn) = match origin {
         ProposalOrigin::Owner => (ActorRef::Owner, CauseRef::System("owner_proposal"), None),
+        ProposalOrigin::Follow => (ActorRef::Owner, CauseRef::System("owner_follow"), None),
         ProposalOrigin::Automation => (ActorRef::Engine, CauseRef::System("automation"), None),
         ProposalOrigin::Turn { id, actor } => {
             (ActorRef::Agent(actor), CauseRef::Turn(id), Some(id))
@@ -397,6 +426,26 @@ pub(crate) fn propose(
     Ok(ProposalReceipt { effect, digest })
 }
 
+/// The person's extra folder, for a target that is not a workspace path. Only Core's own create or
+/// replace may land there, under the exact real name.
+fn admitted_folder(
+    db: &Connection,
+    run: &str,
+    origin: &ProposalOrigin<'_>,
+    action: &Action,
+    name: &str,
+) -> Result<Option<ExtraFolder>> {
+    if !name.starts_with('/') {
+        return Ok(None);
+    }
+    let core = matches!(origin, ProposalOrigin::Turn { actor, .. } if *actor == "core");
+    let writes = matches!(action, Action::Create | Action::Replace);
+    let folder = if core && writes { crate::extra_folder::current(db, run)? } else { None };
+    let folder = folder.filter(|folder| folder.named(name).is_ok_and(|real| real == name));
+    let code = DomainRefusalCode::InvalidTargetOrEffect;
+    Ok(Some(folder.ok_or_else(|| code.required(Some(run), "workspace_relative_target"))?))
+}
+
 pub(crate) fn intent_digest(action: &Action, name: &str, body: &str, before: Option<&str>) -> Result<String> {
     let canonical = if action == &Action::Create {
         serde_json::to_vec(&(name, body))?
@@ -406,7 +455,7 @@ pub(crate) fn intent_digest(action: &Action, name: &str, body: &str, before: Opt
     Ok(format!("{:x}", Sha256::digest(canonical)))
 }
 
-fn operation_for(run: &str, origin: u64, effect: &str, digest: &str) -> Result<OperationId> {
+pub(crate) fn operation_for(run: &str, origin: u64, effect: &str, digest: &str) -> Result<OperationId> {
     let identity = serde_json::to_vec(&(effect, digest))?;
     Ok(operation_id(
         &EntityId(run.to_owned()),
@@ -432,7 +481,7 @@ pub(super) fn append_change(
 pub(super) fn append_policy_approve(
     transaction: &Transaction,
     previous: &FileEffect,
-    decider: Decider,
+    decider: Decider<'_>,
 ) -> Result<u64> {
     persist_change(transaction, previous, &EffectChange::Approve, None, None, decider)
 }
@@ -465,7 +514,7 @@ fn persist_change(
     change: &EffectChange,
     resolution: Option<Resolution<'_>>,
     cancelled: Option<Cancellation<'_>>,
-    decider: Decider,
+    decider: Decider<'_>,
 ) -> Result<u64> {
     persist_change_as(transaction, previous, change, resolution, cancelled, decider, None)
 }
@@ -504,7 +553,7 @@ fn persist_change_as(
     change: &EffectChange,
     resolution: Option<Resolution<'_>>,
     cancelled: Option<Cancellation<'_>>,
-    decider: Decider,
+    decider: Decider<'_>,
     closure: Option<Closure<'_>>,
 ) -> Result<u64> {
     let next = previous.state.advance(change)?;
@@ -573,6 +622,14 @@ fn persist_change_as(
         fields.insert("at".into(), json!(at));
         fields.insert("digest".into(), json!(previous.digest));
         fields.insert("path".into(), json!(previous.name));
+        if let Decider::SessionGrant(granted) = decider {
+            fields.insert("asked_by".into(), serde_json::to_value(granted.asker)?);
+            fields.insert("grant".into(), json!(granted.grant));
+        }
+        if let Decider::Reviewer(reviewed) = decider {
+            fields.insert("asked_by".into(), serde_json::to_value(reviewed.asker)?);
+            fields.insert("review".into(), json!(reviewed.review));
+        }
         if let Some(package) = cancelled.as_ref().and_then(|cause| cause.plugin) {
             fields.insert("plugin".into(), json!(package));
         }

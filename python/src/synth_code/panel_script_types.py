@@ -8,9 +8,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-from .surface_lua import LuaScriptSource, SurfaceLuaError
+if TYPE_CHECKING:
+    from .surface_lua import LuaScriptSource, SurfaceLuaError
 
 SCRIPT: Final = "panels.lua"
 

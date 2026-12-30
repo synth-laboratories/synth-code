@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
+from .agent_accounts import ACCOUNTS
 from .limits import LIMITS
 from .model_routes import all_provider_routes, provider_routes
 
@@ -53,7 +54,10 @@ __all__ = [
 SIDE_MODEL_BINDINGS_FILENAME = "side-model-bindings.json"
 SIDE_MODEL_BINDINGS_SCHEMA = "synth.side-model-bindings.v1"
 DEFAULT_SIDE_PROVIDER = "inkling-2-mini"
-SIDE_MODEL_PROVIDERS: tuple[str, ...] = ("inkling-2-mini", "chatgpt-subscription")
+SIDE_MODEL_PROVIDERS: tuple[str, ...] = (
+    *(account.provider for account in ACCOUNTS),
+    "reflection-subscription",
+)
 SIDE_AGENT_ROLES: tuple[str, ...] = ("advisor", "manager", "visualizer")
 
 _BINDINGS_DOC_KEYS = frozenset({"schema", "bindings", "updated_at", "updated_by"})
@@ -488,7 +492,7 @@ class Usage:
             raise SideAgentsPreferenceError("usage_invalid", "unreported usage requires a non-empty reason and no cost_usd")
 
     @classmethod
-    def reported(cls, tokens: TokenCounts, cost_usd: Decimal | int | float | str) -> Usage:
+    def reported(cls, tokens: TokenCounts, cost_usd: Decimal | float | str) -> Usage:
         if type(cost_usd) is bool:
             raise SideAgentsPreferenceError("usage_invalid", "cost_usd must be numeric")
         try:

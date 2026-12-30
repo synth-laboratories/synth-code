@@ -7,10 +7,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synth-code"
-version = "0.0.7"
+version = "0.0.9"
 description = "A terminal coding agent for researchers with default-on side agents (Inkling via Synth, GPT via ChatGPT), Glyph visual views, Rex Lua pane controls, plugin packs, research records, MCP server support, and approval-gated changes."
 readme = "README.md"
 requires-python = ">=3.11"
+# synth-ai moves together with sdk_sign_in.py: a later one renews the sign-in itself.
 # httpx and pydantic: oauth.py imports them at module scope (versions synth-ai==0.44.2 resolves).
 # synth-ai and mcp are base dependencies: Synth (Inkling) and Codex (ChatGPT) subscriptions
 # are both first-class providers, and Synth sign-in (a Shoal grant) is installed out of the
@@ -59,7 +60,7 @@ status = "synth_code_plugins.subagents.source:subagent_snapshot"  # release:suba
 
 [project.optional-dependencies]
 speech = ["mlx==0.32.5; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12'", "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12'", "numpy==2.5.5; python_version >= '3.12'", "scipy==1.18.1; python_version >= '3.12'"]  # release:side_agents_mcp
-trajectories = ["synth-containers[atif2]>=0.4.2.dev20260903; python_version >= '3.12'", "atif[pydantic]==2.0.0; python_version >= '3.12'"]
+trajectories = ["synth-containers==0.5.1; python_version >= '3.12'", "atif[pydantic]==2.0.0; python_version >= '3.12'"]
 # Deprecated empty alias retained for compatibility; its packages are now base dependencies.
 synth = []
 glyph = []
@@ -118,6 +119,7 @@ synth_code = [
     "desktop_src/*",  # release:side_agents_mcp
     "desktop_src/NotebookStudio/*",  # release:notebook
     "desktop_src/NotebookScripts/*",  # release:notebook
+    "desktop_src/NotebookVendor/*",  # release:notebook
     "desktop_src/NotebookExamples/*/*", "desktop_src/NotebookExamples/*/*/*",  # release:notebook
     "starter.json", "agents.default.json", "schema/*.json", "schema/*.lock", "synth_code.lua", "synth_code_blocks.lua", "THIRD_PARTY_NOTICES.txt",
     "requirements.lock", "release_check.lock",

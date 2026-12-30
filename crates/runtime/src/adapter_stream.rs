@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::{
     adapter_frames::{AdapterFrame, FileChange, Message, MessagePhase, Tool, identity},
+    checkpoint_text::{StepPurpose, WRITING_LABEL},
     budgets::{DIFF_ENTRY_OVERHEAD_BYTES, LIMITS, charge_bytes},
     fault::{EngineFault, FaultCode, FaultIds},
     provider_receipt::{ProviderReceipt, Wire},
@@ -33,6 +34,8 @@ pub struct AdapterStream {
     /// across its steps, and every step's provider response numbers its messages from 0
     /// (`StepEvent::StepStarted`); a whole-turn adapter never moves it off 0.
     step_base: usize,
+    /// What the current step was sent for: a checkpoint's text is journaled, never shown live.
+    purpose: StepPurpose,
     stream_offsets: BTreeMap<StreamKey, usize>,
     text_bytes: usize,
     output_bytes: usize,
@@ -62,6 +65,8 @@ pub enum Effect {
 enum JournalFact<'a> {
     #[serde(rename = "message.completed")]
     MessageCompleted(&'a Message),
+    #[serde(rename = "step.checkpoint_written")]
+    CheckpointWritten(&'a Message),
     #[serde(rename = "reasoning.summary")]
     ReasoningSummary {
         item: &'a str,
@@ -144,7 +149,8 @@ impl AdapterStream {
                     !label.is_empty() && label.len() <= 512 && !label.chars().any(char::is_control),
                     "invalid_progress_label"
                 );
-                if self.latest_progress.as_ref() != Some(&label) {
+                // A checkpoint keeps its own label to its end.
+                if self.purpose == StepPurpose::Work && self.latest_progress.as_ref() != Some(&label) {
                     self.publish(turn, Update::Progress { label: &label })?;
                     self.latest_progress = Some(label);
                 }
@@ -202,8 +208,14 @@ impl AdapterStream {
 
     /// A new step of a stepped turn begins: its provider response numbers its messages
     /// from 0 again. Message ids stay unique across the whole turn.
-    pub(crate) fn begin_step(&mut self) {
+    pub(crate) fn begin_step(&mut self, turn: &Turn<'_>, purpose: StepPurpose) -> Result<()> {
         self.step_base = self.completed.len();
+        self.purpose = purpose;
+        if purpose == StepPurpose::Checkpoint {
+            self.publish(turn, Update::Progress { label: WRITING_LABEL })?;
+            self.latest_progress = Some(WRITING_LABEL.to_owned());
+        }
+        Ok(())
     }
 
     pub fn preserve_partial(&self, turn: &Turn<'_>, mut outcome: AdapterOutcome) -> AdapterOutcome {
@@ -281,7 +293,9 @@ impl AdapterStream {
         );
         open.text.push_str(accepted);
         self.text_bytes += accepted.len();
-        self.publish_chunks(turn, &Stream::Message { id, phase }, offset, accepted)?;
+        if self.purpose == StepPurpose::Work {
+            self.publish_chunks(turn, &Stream::Message { id, phase }, offset, accepted)?;
+        }
         ensure!(
             accepted.len() == text.len(),
             budget_fault(turn, "text_bytes", LIMITS.text_bytes, charge.attempted)
@@ -356,7 +370,10 @@ impl AdapterStream {
         );
         self.account_activity(turn, message.message_id.len() + 128)?;
         self.after = turn
-            .persist_update(JournalFact::MessageCompleted(&message))
+            .persist_update(match self.purpose {
+                StepPurpose::Work => JournalFact::MessageCompleted(&message),
+                StepPurpose::Checkpoint => JournalFact::CheckpointWritten(&message),
+            })
             .await?;
         self.text_bytes = charge.attempted;
         self.open.retain(|open| open.id != message.message_id);
@@ -424,7 +441,7 @@ impl AdapterStream {
     fn check_prefix(&self, message: &Message) -> Result<()> {
         if let Some(open) = self.open.iter().find(|open| open.id == message.message_id) {
             ensure!(
-                open.phase == message.phase && message.text.starts_with(&open.text),
+                message.phase.settles(open.phase) && message.text.starts_with(&open.text),
                 "receipt_conflicts_with_live_prefix"
             );
             ensure!(

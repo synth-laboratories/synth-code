@@ -13,6 +13,8 @@ from .limits import LIMITS
 from .notebook_links import NotebookLinks
 from .notebook_outline_html import with_html_levels
 from .notebook_outline_paste import build_pasted_blocks, parse_structured_paste
+from .notebook_page_blocks import parts_wire
+from .notebook_page_macros import macros_before
 from .notebook_project import Block, NotebookProject, Page, ProjectSnapshot
 
 if TYPE_CHECKING:
@@ -351,7 +353,7 @@ def format_markdown_outline(
     for block in included:
         rel = max(0, depths[block.id] - min_depth)
         prefix = "  " * rel + "- "
-        parts = block.text.splitlines() or [""]
+        parts = block.text.split("\n")
         lines.append(prefix + parts[0])
         cont_prefix = "  " * (rel + 1)
         for cont in parts[1:]:
@@ -378,7 +380,9 @@ def paste_structured_blocks(
         as_children=as_children,
         author=author,
     )
-    editor._replace_page(replace(page, blocks=updated))
+    created = editor.authoring.pasted(created)
+    said = {block.id: block for block in created}
+    editor._replace_page(replace(page, blocks=tuple(said.get(block.id, block) for block in updated)))
     return created
 
 
@@ -524,7 +528,7 @@ def _serialize_page(
         depths, parents, metas = _scan_outline(page.blocks)
         has_links = any("[[" in block.text or "((" in block.text for block in page.blocks)
         links = NotebookLinks(snapshot) if has_links else None
-        for block, meta in zip(page.blocks, metas, strict=True):
+        for block, meta, macros in zip(page.blocks, metas, macros_before(block.text for block in page.blocks), strict=True):
             text = block.text
             display = (
                 links.display_text(block.id)
@@ -536,6 +540,8 @@ def _serialize_page(
                     "id": block.id,
                     "text": text,
                     "display_text": display,
+                    "parts": parts_wire(display),
+                    "macros": macros,
                     "parent_id": parents[block.id],
                     "depth": depths[block.id],
                     "collapsed": bool(meta.get("collapsed", False)),
@@ -587,10 +593,10 @@ def handle(
     project: NotebookProject, owner: Path, action: str, params: dict[str, Any]
 ) -> dict[str, Any]:
     """Handle revision-fenced `outline/*` requests for NotebookStudio."""
-    del owner
+    from .notebook_authorship_review import owner_authoring
     from .notebook_outline import OutlineEditor
 
-    editor = OutlineEditor(project)
+    editor = OutlineEditor(project, authoring=owner_authoring(project, owner))
     if action == "page":
         raw_page_id = params.get("page_id")
         if raw_page_id is not None and not isinstance(raw_page_id, str):
@@ -655,8 +661,9 @@ def handle(
         if parent_id is not None and not isinstance(parent_id, str):
             raise ValueError("invalid_parent_id")
         if raw_page_id is None:
-            created = editor.capture_today(text)
-            page = editor.today()
+            author = _require_str(params, "author") if "author" in params else None
+            created = editor.capture_today(text, author=author)
+            page = next(p for p in editor.snapshot.pages if created in p.blocks)
         else:
             page_id = _require_str(params, "page_id")
             created = editor.append_block(page_id, text, parent_id=parent_id)
@@ -664,6 +671,12 @@ def handle(
         return _serialize_page(editor, page, focus_block_id=created.id)
 
     page_id = _require_str(params, "page_id")
+    if action == "promote_question":
+        block_id = _require_str(params, "block_id")
+        fields = ("assumptions", "subquestions", "possible_answers", "contrary_evidence", "change_conditions")
+        details = {key: _require_str_list(params, key) for key in fields if key in params and params[key] != []}
+        editor.promote_question(page_id, block_id, **details)
+        return _serialize_page(editor, editor.page(page_id), focus_block_id=block_id)
     if action == "edit":
         block_id = _require_str(params, "block_id")
         text = _require_str(params, "text", allow_empty=True)

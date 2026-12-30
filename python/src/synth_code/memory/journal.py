@@ -69,15 +69,24 @@ class MemoryRead:
 class ReadSink(Protocol):
     def record(self, read: MemoryRead) -> None: ...
 
+    def withhold(self, entries: int, origin_unreadable: tuple[str, ...] = ()) -> None:
+        """ENTRIES of stricter projects were left out. ORIGIN_UNREADABLE names those whose record cannot be read."""
+
 
 @dataclass(slots=True)
 class ReadLog:
     """In-process sink; the session drains it into `memory.read.recorded` journal facts."""
 
     reads: list[MemoryRead] = field(default_factory=list)
+    withheld: int = 0
+    origin_unreadable: tuple[str, ...] = ()
 
     def record(self, read: MemoryRead) -> None:
         self.reads.append(read)
+
+    def withhold(self, entries: int, origin_unreadable: tuple[str, ...] = ()) -> None:
+        self.withheld += entries
+        self.origin_unreadable += origin_unreadable
 
     def drain(self) -> tuple[MemoryRead, ...]:
         out, self.reads = tuple(self.reads), []

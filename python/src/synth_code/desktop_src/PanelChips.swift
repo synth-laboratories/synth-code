@@ -31,6 +31,7 @@ final class PanelChipStrip: NSView {
     let shortcutIndex: Int
     private let onClick: () -> Void
     private var hovered = false
+    private var hoverArea: NSTrackingArea?
 
     override var isFlipped: Bool { true }
 
@@ -47,58 +48,144 @@ final class PanelChipStrip: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    var intrinsicWidth: CGFloat {
-      let textW = (item.title as NSString).size(withAttributes: [
-        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-      ]).width
-      return min(150, max(54, ceil(textW) + 28))
+    override func updateTrackingAreas() {
+      super.updateTrackingAreas()
+      if let hoverArea { removeTrackingArea(hoverArea) }
+      let area = NSTrackingArea(
+        rect: bounds,
+        options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+        owner: self,
+        userInfo: nil)
+      addTrackingArea(area)
+      hoverArea = area
     }
 
-    /// Red is for a panel that stopped; an old one is a warning.
-    private var trouble: NSColor { item.crashed ? Ink.coral : VisualPanelTrust.staleInvalidated.badgeTint }
+    override func mouseEntered(with event: NSEvent) {
+      guard !hovered else { return }
+      hovered = true
+      needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+      guard hovered else { return }
+      hovered = false
+      needsDisplay = true
+    }
+
+    var intrinsicWidth: CGFloat {
+      let textW = (item.title as NSString).size(withAttributes: [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: item.active ? .semibold : .medium),
+      ]).width
+      return min(176, max(58, ceil(textW) + 30))
+    }
+
+    private var isDarkSurface: Bool {
+      effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) != .aqua
+    }
+
+    /// Coral is for a panel that stopped; amber is for a stale panel.
+    private var trouble: NSColor {
+      if item.crashed { return isDarkSurface ? Ink.coral : Ink.color(0xac392f) }
+      return isDarkSurface ? VisualPanelTrust.staleInvalidated.badgeTint : VisualPanelTrust.staleInvalidated.badgeTintLight
+    }
+
+    private var liveAccent: NSColor {
+      isDarkSurface ? Ink.mint : Ink.color(0x146750)
+    }
 
     override func draw(_ dirtyRect: NSRect) {
       let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
       let radius = rect.height / 2
       let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-      let fillAlpha: CGFloat = item.active ? 0.16 : item.visible ? 0.11 : hovered ? 0.08 : 0.05
-      Ink.fill(path, Ink.color(0xffffff, fillAlpha))
-      let borderColor: NSColor
-      if item.crashed || item.stale {
-        borderColor = trouble.withAlphaComponent(0.65)
-      } else if item.active {
-        borderColor = Ink.mint.withAlphaComponent(0.7)
-      } else if item.visible {
-        borderColor = Ink.lavender.withAlphaComponent(0.35)
-      } else {
-        borderColor = Ink.color(0xffffff, Ink.contrast ? 0.45 : 0.12)
-      }
-      Ink.line(path, borderColor, 0.85)
+      let dark = isDarkSurface
 
-      let dotRect = NSRect(x: 9, y: (bounds.height - 6) / 2, width: 6, height: 6)
+      if item.active {
+        let topFill = dark ? Ink.color(0xffffff, hovered ? 0.23 : 0.20) : Ink.color(0x146750, hovered ? 0.18 : 0.14)
+        let botFill = dark ? Ink.color(0xffffff, hovered ? 0.15 : 0.12) : Ink.color(0x146750, hovered ? 0.12 : 0.08)
+        NSGradient(starting: topFill, ending: botFill)?.draw(in: path, angle: 90)
+      } else {
+        let baseAlpha: CGFloat
+        if item.visible {
+          baseAlpha = hovered ? 0.16 : 0.12
+        } else {
+          baseAlpha = hovered ? 0.11 : 0.055
+        }
+        let fill = dark ? Ink.color(0xffffff, baseAlpha) : Ink.color(0x1e211f, baseAlpha * 0.72)
+        Ink.fill(path, fill)
+      }
+
+      if item.active && dark {
+        let inner = rect.insetBy(dx: 0.75, dy: 0.75)
+        let innerPath = NSBezierPath(roundedRect: inner, xRadius: inner.height / 2, yRadius: inner.height / 2)
+        Ink.line(innerPath, Ink.color(0xffffff, 0.12), 0.5)
+      }
+
+      let borderColor: NSColor
+      let borderWidth: CGFloat
+      if item.crashed || item.stale {
+        borderColor = trouble.withAlphaComponent(item.active ? 0.85 : 0.68)
+        borderWidth = item.active ? 1.0 : 0.85
+      } else if item.active {
+        borderColor = liveAccent.withAlphaComponent(0.82)
+        borderWidth = 1.0
+      } else if item.visible {
+        borderColor = dark
+          ? Ink.lavender.withAlphaComponent(hovered ? 0.52 : 0.36)
+          : Ink.color(0x146750, hovered ? 0.45 : 0.32)
+        borderWidth = 0.85
+      } else {
+        borderColor = dark
+          ? Ink.color(0xffffff, Ink.contrast ? 0.5 : hovered ? 0.24 : 0.13)
+          : Ink.color(0x222421, Ink.contrast ? 0.45 : hovered ? 0.24 : 0.14)
+        borderWidth = 0.85
+      }
+      Ink.line(path, borderColor, borderWidth)
+
+      let dotSize: CGFloat = 6
+      let dotRect = NSRect(x: 9, y: floor((bounds.height - dotSize) / 2), width: dotSize, height: dotSize)
       let dotPath = NSBezierPath(ovalIn: dotRect)
       let dotColor: NSColor
       if item.crashed || item.stale {
         dotColor = trouble
-      } else if item.visible || item.unreadActivity {
-        dotColor = Ink.mint
+      } else if item.active || item.visible || item.unreadActivity {
+        dotColor = liveAccent
       } else {
-        dotColor = Ink.muted
+        dotColor = dark ? Ink.muted : Ink.color(0x646864)
       }
+
+      if item.crashed || item.stale || item.active || item.unreadActivity {
+        let haloRect = dotRect.insetBy(dx: -2, dy: -2)
+        let haloPath = NSBezierPath(ovalIn: haloRect)
+        Ink.fill(haloPath, dotColor.withAlphaComponent(item.active ? 0.26 : 0.22))
+      }
+
       if item.visible || item.crashed || item.stale || item.unreadActivity {
         Ink.fill(dotPath, dotColor)
       } else {
-        Ink.line(dotPath, dotColor, 1.1)
+        Ink.line(dotPath, dotColor, 1.2)
       }
 
-      let labelRect = NSRect(x: 20, y: 4, width: max(12, bounds.width - 28), height: bounds.height - 8)
+      let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: item.active ? .semibold : .medium)
+      let textHeight = ceil(font.ascender - font.descender)
+      let labelY = max(2, floor((bounds.height - textHeight) / 2))
+      let labelRect = NSRect(x: 20, y: labelY, width: max(12, bounds.width - 28), height: textHeight + 2)
       let style = NSMutableParagraphStyle()
       style.lineBreakMode = .byTruncatingTail
+      let textColor: NSColor
+      if dark {
+        textColor = item.active || item.visible
+          ? Ink.paper
+          : hovered ? Ink.paper.withAlphaComponent(0.92) : Ink.lavender
+      } else {
+        textColor = item.active || item.visible
+          ? Ink.color(0x161815)
+          : hovered ? Ink.color(0x222421) : Ink.color(0x555955)
+      }
       (item.title as NSString).draw(
         in: labelRect,
         withAttributes: [
-          .font: NSFont.systemFont(ofSize: 11, weight: item.active ? .semibold : .medium),
-          .foregroundColor: item.visible ? Ink.paper : Ink.lavender,
+          .font: font,
+          .foregroundColor: textColor,
           .paragraphStyle: style,
         ])
     }

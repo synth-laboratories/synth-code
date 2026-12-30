@@ -27,6 +27,9 @@
 ---| "synth_code_panel_pin" # Keeps a panel on its evidence, or lets it follow again
 ---| "synth_code_panel_close" # Closes a panel; Reopen panel undoes it for a short time
 ---| "synth_code_panel_reopen" # Undoes this person's last close in Rex
+---| "synth_code_notebook_capture" # Adds a note to today's page of this folder's notebook
+---| "synth_code_notebook_search" # Finds a note of this folder's notebook and opens it in the app
+---| "synth_code_notebook_open" # Opens a page of this folder's notebook in the app
 ---| "synth_code_layout_list" # Lists the saved layouts and the one applied here
 ---| "synth_code_layout_save" # Saves where the panels of this session are now, their pins and their evidence
 ---| "synth_code_layout_preview" # Shows what a layout would open and move
@@ -43,12 +46,25 @@
 ---@field panel? "comparison"|"question"
 ---@field pinned? boolean
 ---@field place? "float"|"right"|"left"|"above"|"below"
+---@field query? string
 ---@field question? string
 ---@field replace? boolean
+---@field target? string
+---@field text? string
 ---@field to? "front"|"back"
 ---@field width? number
 ---@field x? number
 ---@field y? number
+
+---@class synth_code.Pill # Say what the panel's pill shows
+---@field name string # Short name
+---@field state "running"|"waiting"|"needs_you"|"done"|"failed"|"stale" # State
+---@field value? number # One number
+---@field unit? string # Unit of the number
+---@field since? string # UTC time, shown as how long ago, in place of the number
+
+---@class synth_code.Returned # What a panel script's event handler may return
+---@field pill synth_code.Pill
 
 ---@class synth_code.Binding
 ---@field action synth_code.Action|string

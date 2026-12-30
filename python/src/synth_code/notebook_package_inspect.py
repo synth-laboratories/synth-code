@@ -9,12 +9,15 @@ import os
 import re
 import stat
 import zipfile
+from bisect import bisect_right
+from itertools import accumulate
 from pathlib import Path
 from typing import Any
 
 from .limits import LIMITS
 from .notebook_limited import cut_text
 from .notebook_package import _path, revision_digest
+from .notebook_path_scrub import machine_paths, readings
 from .notebook_project import NotebookProject, _open_root
 
 __all__ = ["MAX_BYTES", "MAX_FILES", "PackageInspectError", "inspect_package", "inspect_portable_package"]
@@ -43,7 +46,6 @@ _LEAK_RULES: tuple[tuple[str, str, re.Pattern[bytes]], ...] = (
     ("private_var_path", "path", re.compile(rb"(?i)/private/var/[^\s\"'<>|]{1,120}")),
     ("var_folders_path", "path", re.compile(rb"(?i)/var/folders/[^\s\"'<>|]{1,120}")),
     ("file_uri", "path", re.compile(rb"(?i)file:///[^\s\"'<>|]{1,120}")),
-    ("windows_drive_path", "path", re.compile(rb"(?<![A-Za-z0-9_])[A-Za-z]:[/\\](?![/\x00-\x1f])[^\s\"'<>|]{1,120}")),
     ("bearer_token", "secret", re.compile(rb"(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}")),
     ("private_key", "secret", re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("api_key_token", "secret", re.compile(
@@ -83,17 +85,22 @@ def _is_traversal_path(raw: str) -> bool:
 def _scan_leaks(path: str, data: bytes) -> list[dict[str, Any]]:
     if Path(path.lower()).suffix not in _TEXT_SUFFIXES and path != "manifest.json":
         return []
-    findings: list[dict[str, Any]] = []
-    for lineno, line_bytes in enumerate(data.splitlines(), start=1):
-        for rule_name, severity, pattern in _LEAK_RULES:
-            match = pattern.search(line_bytes)
-            if not match:
-                continue
-            excerpt = "[redacted]" if severity == "secret" else cut_text(match.group(0).decode("utf-8", errors="replace"), LIMITS.notebook_package_leak_chars)
-            findings.append({"path": path, "line": lineno, "rule": rule_name, "severity": severity, "excerpt": excerpt})
-            if len(findings) >= 64:
-                return findings
-    return findings
+    findings: dict[tuple[int, str], dict[str, Any]] = {}
+    for text in readings(data):
+        lines = text.splitlines(keepends=True)
+        line_starts = list(accumulate(map(len, lines), initial=0))
+        # A formula may run over several lines, so Windows paths are read from the whole text; in latin-1 a character is a byte.
+        places: dict[int, tuple[str, str, bytes]] = {}
+        for place in machine_paths(text.decode("latin-1")):
+            places.setdefault(bisect_right(line_starts, place.start), (place.kind.value, "path", text[place.start:place.end]))
+        for lineno, line_bytes in enumerate(lines, start=1):
+            found = [(rule, severity, match[0]) for rule, severity, pattern in _LEAK_RULES if (match := pattern.search(line_bytes))]
+            for rule_name, severity, leaked in (*found, *([places[lineno]] if lineno in places else ())):
+                excerpt = "[redacted]" if severity == "secret" else cut_text(leaked.decode("utf-8", errors="replace"), LIMITS.notebook_package_leak_chars)
+                findings.setdefault((lineno, rule_name), {"path": path, "line": lineno, "rule": rule_name, "severity": severity, "excerpt": excerpt})
+                if len(findings) >= 64:
+                    return list(findings.values())
+    return sorted(findings.values(), key=lambda finding: finding["line"])
 
 
 def _scan_auto_exec(path: str, data: bytes) -> list[dict[str, str]]:

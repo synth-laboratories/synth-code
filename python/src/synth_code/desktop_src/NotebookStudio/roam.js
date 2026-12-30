@@ -7,6 +7,12 @@ Studio.register('roam', async function render(ui) {
   const preview = state.preview;
   const receipt = state.receipt;
   const selected = state.path;
+  const badge = (text, tone = "") => h("span", {class: "roam-badge" + (tone ? " " + tone : "")}, text);
+  const statTile = (value, label, tone = "") =>
+    h("div", {class: "roam-stat" + (tone ? " " + tone : "")},
+      h("strong", {class: "roam-stat-val"}, value),
+      h("span", {class: "roam-stat-label"}, label));
+
   async function selectArchive() {
     const path = await choose('open-file');
     if (!path) return;
@@ -27,8 +33,8 @@ Studio.register('roam', async function render(ui) {
         state.showPassiveInput = !state.showPassiveInput;
         await refresh();
       }, "quiet")),
-    selected && h("div", {class:"mono small", title:selected}, selected.split("/").pop()),
-    state.showPassiveInput && h("div", {class:"stack"},
+    selected && h("div", {class:"mono small roam-path", title:selected}, selected.split("/").pop()),
+    state.showPassiveInput && h("div", {class:"stack roam-passive-box"},
       h("input", {
         value: state.passivePath || "",
         placeholder: "Path",
@@ -61,23 +67,25 @@ Studio.register('roam', async function render(ui) {
     const num = v => Number.isInteger(v) ? String(v) : "—";
     root.append(card("Preview import",
       row(
-        status(pp.zero_execution ? "Read-only" : "Unverified", pp.zero_execution ? "good" : "warn"),
-        pp.format && status(String(pp.format).toUpperCase()),
-        pp.truncated && status("Truncated", "warn")
+        badge(pp.zero_execution ? "Read-only" : "Unverified", pp.zero_execution ? "good" : "warn"),
+        pp.format && badge(String(pp.format).toUpperCase()),
+        pp.truncated && badge("Truncated", "warn")
       ),
-      row(
-        status(num(pp.pages_count) + " pages"),
-        status(num(pp.blocks_count) + " blocks"),
-        status(num(pp.daily_notes_count) + " daily notes"),
-        status(num(pp.page_refs_count) + " page refs"),
-        status(num(pp.block_refs_count) + " block refs"),
-        status(collisions.length + " collisions", collisions.length > 0 ? "warn" : "")
+      h("div", {class: "roam-metrics-grid"},
+        statTile(num(pp.pages_count), " pages"),
+        statTile(num(pp.blocks_count), " blocks"),
+        statTile(num(pp.daily_notes_count), " daily notes"),
+        statTile(num(pp.page_refs_count), " page refs"),
+        statTile(num(pp.block_refs_count), " block refs"),
+        statTile(String(collisions.length), " collisions", collisions.length > 0 ? "warn" : "")
       ),
-      collisions.length > 0 && h("div", {class:"list"}, ...collisions.map(c =>
-        h("div", {class:"item"}, row(
-          h("span", {class:"grow"}, c.title),
-          status(String(c.reason || "").replaceAll("_", " "), "warn")
-        )))),
+      collisions.length > 0 && h("div", {class: "roam-collisions"},
+        h("div", {class: "roam-subhead"}, "Conflicts"),
+        h("div", {class: "list"}, ...collisions.map(c =>
+          h("div", {class: "item roam-collision-row"}, row(
+            h("span", {class: "grow roam-page-title"}, c.title),
+            status(String(c.reason || "").replaceAll("_", " "), "warn")
+          ))))),
       pp.preview_digest && detail("Details", {"Preview SHA-256": pp.preview_digest})
     ));
   }
@@ -87,6 +95,7 @@ Studio.register('roam', async function render(ui) {
     const imported = receipt && receipt.preview_id === preview.preview_id;
     const stateText = state.canceled ? "Canceled" : imported ? (receipt.state === "undone" ? "Reverted" : "Imported") :
       stale ? "Project changed" : preview.can_import ? "Ready to import" : "Conflicts";
+    const stateTone = imported && receipt.state !== "undone" ? "good" : blocked ? "warn" : "good";
     const hasDuplicateTitles = Array.isArray(preview.duplicate_page_titles);
     const duplicateTitles = hasDuplicateTitles ? preview.duplicate_page_titles : [];
     const duplicateTitleCount = hasDuplicateTitles ? duplicateTitles.length : null;
@@ -94,23 +103,28 @@ Studio.register('roam', async function render(ui) {
     const warnTone = value => Number.isInteger(value) && value > 0 ? "warn" : "";
     const metricRow = (label, value, tone = "") =>
       h("tr", {}, h("th", {}, label), h("td", {class: tone}, countText(value)));
-    const summaryTable = h("table", {"aria-label": "Import summary"},
-      h("tbody", {},
-        metricRow("Pages", preview.page_count),
-        metricRow("Blocks", preview.block_count),
-        metricRow("Page refs", preview.page_ref_count),
-        metricRow("Block refs", preview.block_ref_count),
-        metricRow("Unresolved refs", preview.unresolved_ref_count, warnTone(preview.unresolved_ref_count)),
-        metricRow("Duplicate titles", duplicateTitleCount, warnTone(duplicateTitleCount)),
-        metricRow("Unsupported syntax", preview.unsupported_syntax_count, warnTone(preview.unsupported_syntax_count))));
+    const summaryTable = h("div", {class: "roam-summary-wrap"},
+      h("table", {"aria-label": "Import summary"},
+        h("tbody", {},
+          metricRow("Pages", preview.page_count),
+          metricRow("Blocks", preview.block_count),
+          metricRow("Page refs", preview.page_ref_count),
+          metricRow("Block refs", preview.block_ref_count),
+          metricRow("Unresolved refs", preview.unresolved_ref_count, warnTone(preview.unresolved_ref_count)),
+          metricRow("Duplicate titles", duplicateTitleCount, warnTone(duplicateTitleCount)),
+          metricRow("Unsupported syntax", preview.unsupported_syntax_count, warnTone(preview.unsupported_syntax_count)))));
     root.append(card("Preview",
-      row(status(stateText, imported && receipt.state !== "undone" ? "good" : blocked ? "warn" : "good"),
-        status(preview.new_pages + " new pages"),
-        status(preview.unchanged_pages + " unchanged"),
-        preview.conflicting_pages > 0 && status(preview.conflicting_pages + " conflicts", "bad")),
-      row(status(preview.new_blocks + " new blocks"),
-        status(preview.unchanged_blocks + " unchanged blocks"),
-        preview.duplicate_uids > 0 && status(preview.duplicate_uids + " duplicate UIDs", "bad")),
+      row(
+        badge(stateText, stateTone),
+        preview.conflicting_pages > 0 && badge(preview.conflicting_pages + " conflicts", "bad"),
+        preview.duplicate_uids > 0 && badge(preview.duplicate_uids + " duplicate UIDs", "bad")
+      ),
+      h("div", {class: "roam-metrics-grid"},
+        statTile(String(preview.new_pages), " new pages", preview.new_pages > 0 ? "good" : ""),
+        statTile(String(preview.unchanged_pages), " unchanged"),
+        statTile(String(preview.new_blocks), " new blocks", preview.new_blocks > 0 ? "good" : ""),
+        statTile(String(preview.unchanged_blocks), " unchanged blocks")
+      ),
       summaryTable,
       !imported && !state.canceled && row(
         h("button",{class:"primary",disabled:blocked,onclick:async()=>{
@@ -126,12 +140,15 @@ Studio.register('roam', async function render(ui) {
       duplicateTitles.length > 0 && detail(
         duplicateTitles.length + " duplicate page titles",
         duplicateTitles.join("\n")),
-      h("div",{class:"list"}, ...preview.pages.map(page =>
-        h("div",{class:"item"},row(h("span",{class:"grow"},page.title),
-          page.title_collision && h("span",{class:"pill warn"},"Duplicate title"),
-          status(page.status === "conflicting" ? "Conflict" : page.status,
-            page.status === "conflicting" ? "bad" : page.status === "new" ? "good" : ""),
-          status(page.blocks + " blocks"))))),
+      h("div", {class: "roam-page-section"},
+        h("div", {class: "roam-subhead"}, "Pages"),
+        h("div", {class: "list roam-page-list"}, ...preview.pages.map(page =>
+          h("div", {class: "item roam-page-row roam-page-" + (page.status || "unchanged")}, row(
+            h("span", {class: "grow roam-page-title"}, page.title),
+            page.title_collision && h("span", {class: "pill warn"}, "Duplicate title"),
+            status(page.status === "conflicting" ? "Conflict" : page.status,
+              page.status === "conflicting" ? "bad" : page.status === "new" ? "good" : ""),
+            status(page.blocks + " blocks")))))),
       preview.unsupported_or_missing_count > 0 && detail(
         preview.unsupported_or_missing_count + " source warnings",
         preview.warnings.map(w => w.kind.replaceAll("_"," ") + " · " + w.uid + " · " + w.detail).join("\n"))
@@ -141,104 +158,20 @@ Studio.register('roam', async function render(ui) {
     const undone = receipt.state === "undone";
     const available = !undone && receipt.revision === project.revision;
     root.append(card("Last import",
-      row(status(undone ? "Reverted" : "Imported", "good"),
-        status((receipt.new_pages || 0) + " pages"),status((receipt.new_blocks || 0) + " blocks")),
-      h("button", {disabled:!available,class:"quiet",onclick:async()=>{
-        const result = await call("roam/undo", {preview_id:receipt.preview_id});
-        state.receipt = {...receipt,...result};
-        await changed();
-      }}, "Undo import"),
-      !undone && !available && status("Project has newer edits", "warn")
+      h("div", {class: "roam-receipt-box"},
+        row(
+          badge(undone ? "Reverted" : "Imported", "good"),
+          status((receipt.new_pages || 0) + " pages"),
+          status((receipt.new_blocks || 0) + " blocks")
+        ),
+        row(
+          h("button", {disabled:!available,class:"quiet",onclick:async()=>{
+            const result = await call("roam/undo", {preview_id:receipt.preview_id});
+            state.receipt = {...receipt,...result};
+            await changed();
+          }}, "Undo import"),
+          !undone && !available && status("Project has newer edits", "warn")
+        ))
     ));
   }
-  const history = state.history;
-  const revisions = Array.isArray(history?.revisions) ? history.revisions : [];
-  const pages = Array.isArray(project.pages) ? project.pages : [];
-  if (pages.length && (!state.historyPageId || !pages.some(p => p.id === state.historyPageId))) {
-    state.historyPageId = pages[0].id;
-  }
-  if (revisions.length) {
-    if (!state.fromRevision || !revisions.some(r => r.revision === state.fromRevision)) {
-      state.fromRevision = revisions[0].revision;
-    }
-    if (!state.toRevision || !revisions.some(r => r.revision === state.toRevision)) {
-      state.toRevision = revisions[revisions.length - 1].revision;
-    }
-  }
-  const makeSelect = (label, options, value, onChange) => h("select", {
-    "aria-label": label,
-    onchange: ev => onChange(ev.target.value),
-  }, ...options.map(([k, text]) => h("option", {value: k, selected: k === value}, text)));
-
-  const diff = state.historyDiff;
-  const restore = state.restorePreview;
-  root.append(card("History",
-    row(
-      button(history ? "Refresh history" : "Load history", async () => {
-        state.history = await call("roam/history_list", {limit: 50});
-        state.historyDiff = null;
-        state.restorePreview = null;
-        await refresh();
-      }, "quiet"),
-      history && status(revisions.length + (revisions.length === 1 ? " snapshot" : " snapshots")),
-      history?.truncated && status("Truncated", "warn")
-    ),
-    revisions.length > 0 && pages.length > 0 && row(
-      makeSelect("Page", pages.map(p => [p.id, p.title]), state.historyPageId, v => {
-        state.historyPageId = v;
-      }),
-      makeSelect("From revision", revisions.map(r => [r.revision, r.revision.slice(0, 8) + " · " + r.summary]),
-        state.fromRevision, v => { state.fromRevision = v; }),
-      makeSelect("To revision", revisions.map(r => [r.revision, r.revision.slice(0, 8) + " · " + r.summary]),
-        state.toRevision, v => { state.toRevision = v; })
-    ),
-    revisions.length > 0 && pages.length > 0 && row(
-      button("Diff", async () => {
-        state.historyDiff = await call("roam/history_diff", {
-          page_id: state.historyPageId,
-          from_revision: state.fromRevision,
-          to_revision: state.toRevision,
-        });
-        await refresh();
-      }, "primary"),
-      button("Restore preview", async () => {
-        state.restorePreview = await call("roam/history_restore_preview", {
-          page_id: state.historyPageId,
-          target_revision: state.fromRevision,
-          expected_current_revision: project.revision,
-        });
-        await refresh();
-      }, "quiet")
-    ),
-    diff && h("div", {class:"stack"},
-      row(
-        status("+" + diff.added.length + " added", diff.added.length > 0 ? "good" : ""),
-        status("−" + diff.removed.length + " removed", diff.removed.length > 0 ? "bad" : ""),
-        status("~" + diff.modified.length + " modified", diff.modified.length > 0 ? "warn" : ""),
-        status(diff.unchanged_count + " unchanged")
-      ),
-      h("div", {class:"list"},
-        ...diff.added.map(b => h("div", {class:"item"}, row(status("+", "good"), h("span", {class:"grow small"}, b.text)))),
-        ...diff.removed.map(b => h("div", {class:"item"}, row(status("−", "bad"), h("span", {class:"grow small"}, b.text)))),
-        ...diff.modified.map(b => h("div", {class:"item"}, h("div", {class:"stack"},
-          row(status("−", "bad"), h("span", {class:"small muted"}, b.before)),
-          row(status("+", "good"), h("span", {class:"small"}, b.after))
-        )))
-      )
-    ),
-    restore && h("div", {class:"stack"},
-      row(
-        status("Restore preview", "good"),
-        status(restore.would_overwrite_blocks + " blocks overwritten", restore.would_overwrite_blocks > 0 ? "warn" : "")
-      ),
-      detail("Details", {"Restore SHA-256": restore.approval_digest})
-    ),
-    revisions.length > 0 && h("div", {class:"list"}, ...revisions.slice().reverse().slice(0, 12).map(r =>
-      h("div", {class:"item"}, row(
-        h("span", {class:"grow small"}, r.summary),
-        r.is_current && status("Current", "good"),
-        status(r.page_count + "p · " + r.block_count + "b")
-      )))),
-    revisions.length > 0 && detail("Details", {Revisions: revisions.slice().reverse().slice(0, 12).map(r => ({summary: r.summary, revision: r.revision}))})
-  ));
 });

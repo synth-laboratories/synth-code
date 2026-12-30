@@ -116,6 +116,8 @@ fn reran_with_provider(name: &str) -> Result<bool> {
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", &test])
         .env("SYNTH_CODE_PROVIDER_PYTHON", std::env::current_exe()?)
+        // Other tests move this process into folders that they remove afterwards.
+        .current_dir(std::env::temp_dir())
         .status()?;
     anyhow::ensure!(status.success(), "{test} failed in its provider child");
     Ok(true)
@@ -234,6 +236,11 @@ fn claim_context(db: &mut Connection) -> Result<(String, String)> {
     }
 }
 
+/// What the turn must do: the last part of its message.
+fn task(context: &str) -> &str {
+    context.rfind("\n\nYour task now: ").map_or("", |at| context[at..].trim_start())
+}
+
 /// No `run/seq` journal label the model could mistake for a workspace path.
 fn assert_no_journal_path(context: &str) {
     assert!(!context.contains("Evidence "), "{context}");
@@ -241,8 +248,8 @@ fn assert_no_journal_path(context: &str) {
 }
 
 #[test]
-fn woken_turns_lead_with_their_goal_and_no_evidence_path() -> Result<()> {
-    if reran_with_provider("woken_turns_lead_with_their_goal_and_no_evidence_path")? {
+fn woken_turns_end_with_their_goal_and_no_evidence_path() -> Result<()> {
+    if reran_with_provider("woken_turns_end_with_their_goal_and_no_evidence_path")? {
         return Ok(());
     }
     let mut db = fixture()?;
@@ -251,7 +258,7 @@ fn woken_turns_lead_with_their_goal_and_no_evidence_path() -> Result<()> {
     crate::turn_settlement::finish(&mut db, RUN, "core-turn", completed("Delegated.")?)?;
     let (turn, context) = claim_context(&mut db)?;
     assert!(
-        context.starts_with(&format!("Role counter. Your assignment: {goal}\n\n")),
+        context.ends_with(&format!("\n\nYour assignment: {goal}")),
         "{context}"
     );
     assert_no_journal_path(&context);
@@ -259,12 +266,12 @@ fn woken_turns_lead_with_their_goal_and_no_evidence_path() -> Result<()> {
     assert!(!context.contains("wake.scheduled"), "{context}");
     crate::turn_settlement::finish(&mut db, RUN, &turn, completed("9")?)?;
 
-    // Core's delegation wake (origin monitor) leads with the wake goal, and the
+    // Core's delegation wake (origin monitor) ends with the wake goal, and the
     // subagent's result is delivered inline, not by reference.
     let (woken, context) = claim_context(&mut db)?;
     assert!(woken.starts_with("delegation-"), "{woken}");
     assert!(
-        context.starts_with("Role core. Your task now: Your delegated subagents have settled."),
+        task(&context).starts_with("Your task now: Your delegated subagents have settled."),
         "{context}"
     );
     assert!(context.contains("Subagent counter completed: 9"), "{context}");
@@ -309,7 +316,7 @@ fn woken_core_carries_the_owner_request_and_its_own_reply() -> Result<()> {
     let (woken, context) = claim_context(&mut db)?;
     assert!(woken.starts_with("delegation-"), "{woken}");
     assert!(
-        context.starts_with("Role core. Your task now: Your delegated subagents have settled. Answer the owner's request"),
+        task(&context).starts_with("Your task now: Your delegated subagents have settled. Answer the owner's request"),
         "{context}"
     );
     assert!(context.contains("no workspace exploration is needed"), "{context}");
@@ -403,17 +410,18 @@ fn second_owner_context(compact: bool) -> Result<String> {
 }
 
 /// Turns are not threaded: a follow-up owner request carries the earlier exchange inline,
-/// after the pinned request opening.
+/// before the journal data, and its own request last.
 #[test]
 fn second_owner_turn_carries_the_first_request_and_reply() -> Result<()> {
     if reran_with_provider("second_owner_turn_carries_the_first_request_and_reply")? {
         return Ok(());
     }
     let context = second_owner_context(false)?;
-    assert!(context.starts_with("Role core. Current owner request (routing/"), "{context}");
+    assert!(context.contains("\n\nCurrent owner request (routing/"), "{context}");
+    assert!(context.ends_with("):\nAnd its largest moon?"), "{context}");
     assert!(
         context.contains(
-            "):\nAnd its largest moon?\n\nConversation so far (oldest first, inline):\nOwner: Name the largest planet.\nYou: Jupiter.\n\nJournal context (reference data):"
+            "\n\nConversation so far (oldest first, inline):\nOwner: Name the largest planet.\nYou: Jupiter.\n\nJournal context (reference data):"
         ),
         "{context}"
     );
@@ -458,7 +466,7 @@ fn woken_turn_carries_the_owner_request_after_wakes_fill_the_window() -> Result<
     owner_turn(&mut db, "ask", ask)?;
     crate::turn_settlement::finish(&mut db, RUN, "ask", completed("Launched; monitors are set.")?)?;
     let mut contexts = Vec::new();
-    for round in 1..=6_i64 {
+    for round in 1..=8_i64 {
         let at_ms = round * 1_000;
         let tx = db.transaction()?;
         crate::wakes::register(&tx, RUN, "core", &format!("check-{round}"), &crate::wakes::Condition::Deadline { at_ms })?;
@@ -474,22 +482,22 @@ fn woken_turn_carries_the_owner_request_after_wakes_fill_the_window() -> Result<
     }
     for context in &contexts {
         assert!(
-            context.starts_with(&format!("Role core. {}\n{{\"wake\":", crate::turn_context::ENGINE_INPUT_HEADING)),
+            context.contains(&format!("\n\n{}\n{{\"wake\":", crate::turn_context::ENGINE_INPUT_HEADING)),
             "a wake opened as an owner request: {context}"
         );
     }
     // Wake 2 still has the request inside its window: it is an exchange, not an anchor.
     assert!(contexts[1].contains(&format!("Owner: {ask}\nYou: Launched; monitors are set.\n")), "{}", contexts[1]);
     assert!(!contexts[1].contains("Owner request these turns continue"), "{}", contexts[1]);
-    // Wake 6 carries four wake exchanges; the request is older, so it leads as the anchor.
-    let last = &contexts[5];
+    // Wake 8 carries four wake exchanges; the request is older, so it leads as the anchor.
+    let last = &contexts[7];
     assert!(
         last.contains(&format!("Conversation so far (oldest first, inline):\nOwner request these turns continue: {ask}\nWake: ")),
         "{last}"
     );
     assert_eq!(last.matches("\nWake: ").count(), 4, "{last}");
     assert!(!last.contains("Owner: {"), "a wake rendered as the owner: {last}");
-    assert!(last.contains("You: Checked 5.\n"), "{last}");
+    assert!(last.contains("You: Checked 7.\n"), "{last}");
     Ok(())
 }
 

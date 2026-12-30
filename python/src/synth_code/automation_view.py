@@ -12,6 +12,7 @@ from datetime import tzinfo
 from types import MappingProxyType
 from typing import Final
 
+from .automation_inline import CardView, card_view
 from .automation_model import (
     Action,
     AutomationAction,
@@ -38,6 +39,7 @@ from .automation_model import (
     UnreadableDefinition,
     Wake,
 )
+from .automation_standing import StandingView, standing_view
 from .automation_times import LocalClock, due_text, moment_text, schedule_words
 from .automation_words import (
     KIND_LABEL,
@@ -187,6 +189,9 @@ class DetailView:
     machine: MachineView | None
     history: tuple[HistoryView, ...]
     controls: tuple[ControlView, ...]
+    card: CardView
+    # None once it has ended.
+    standing: StandingView | None
 
     def control(self, action: AutomationAction) -> ControlView | None:
         return next((control for control in self.controls if control.action is action), None)
@@ -199,6 +204,8 @@ class DetailView:
             "machine": None if self.machine is None else self.machine.to_dict(),
             "history": [entry.to_dict() for entry in self.history],
             "controls": [control.to_dict() for control in self.controls],
+            "card": self.card.to_dict(),
+            "standing": None if self.standing is None else self.standing.to_dict(),
         }
 
 
@@ -263,6 +270,7 @@ class _Reader:
     names: Mapping[str, str]
 
     def detail(self, row: AutomationRow) -> DetailView:
+        card = card_view(row, self.names, LocalClock(self.now_ms, self.zone))
         return DetailView(
             row=RowView(
                 id=row.id, label=plain(row.label), title=self._title(row), kind=KIND_LABEL[row.kind],
@@ -276,6 +284,8 @@ class _Reader:
                     control.action, control_label(control.action), control.allowed,
                     None if control.refusal is None else refusal_label(control.refusal))
                 for control in row.controls),
+            card=card,
+            standing=standing_view(row, card),
         )
 
     def _title(self, row: AutomationRow) -> str:
@@ -308,7 +318,9 @@ class _Reader:
         facts = []
         if row.state_reason is not None and not _told_by_a_step(row):
             facts.append(("Reason", reason_words(row.state_reason)))
-        facts.append(("Owner", role_name(row.owner_role)))
+        if row.purpose is not None:
+            facts.append(("Purpose", plain(row.purpose)))
+        facts.append(("Made by", role_name(row.owner_role)))
         facts.extend(self._definition_facts(row.definition))
         if row.last_checked_ms is not None:
             facts.append(("Last check", self._moment(row.last_checked_ms)))

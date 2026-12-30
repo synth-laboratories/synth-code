@@ -28,6 +28,21 @@ struct NotebookTask: Decodable, Equatable {
     return status.rawValue + " · " + time
   }
 
+  /// Fork from the answered turn, or from the saved block while a turn has no answer.
+  func forkParameters(blocks: [NotebookBlock]?, revision: String?) -> [String: Any]? {
+    var params: [String: Any] = [
+      "thread_id": threadID, "title": String(("Branch · " + title).prefix(220)), "analyst": analyst,
+    ]
+    if !turnID.isEmpty && answer != nil {
+      params["turn_id"] = turnID
+    } else if let block = blocks?.first(where: { $0.id == blockID }), let revision {
+      params["selection"] = [
+        "kind": "block", "target_id": block.id, "revision": revision, "excerpt": block.text,
+      ]
+    } else { return nil }
+    return params
+  }
+
   var status: NotebookTaskStatus {
     if let badge, let status = NotebookTaskStatus(rawValue: badge) { return status }
     if pending > 0 || proposalID != nil { return .needsReview }
@@ -60,13 +75,13 @@ extension NotebookWorkspace {
   /// The notebook builds without the rest of the app, so it holds the app's text colors itself.
   nonisolated static let text = NSColor(name: nil) { appearance in
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-      ? NSColor(srgbRed: 0.89, green: 0.894, blue: 0.902, alpha: 1)
-      : NSColor(srgbRed: 0.161, green: 0.173, blue: 0.188, alpha: 1)
+      ? NSColor(srgbRed: 241/255, green: 244/255, blue: 246/255, alpha: 1)
+      : NSColor(srgbRed: 32/255, green: 36/255, blue: 34/255, alpha: 1)
   }
   nonisolated static let quiet = NSColor(name: nil) { appearance in
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-      ? NSColor(srgbRed: 0.655, green: 0.663, blue: 0.675, alpha: 1)
-      : NSColor(srgbRed: 0.373, green: 0.384, blue: 0.4, alpha: 1)
+      ? NSColor(srgbRed: 178/255, green: 190/255, blue: 198/255, alpha: 1)
+      : NSColor(srgbRed: 98/255, green: 108/255, blue: 105/255, alpha: 1)
   }
   nonisolated static let warn = NSColor(name: nil) { appearance in
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -81,8 +96,8 @@ extension NotebookWorkspace {
   /// The ground of a button that is on.
   nonisolated static let chosenGround = NSColor(name: nil) { appearance in
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-      ? NSColor(srgbRed: 0.141, green: 0.275, blue: 0.235, alpha: 1)
-      : NSColor(srgbRed: 0.863, green: 0.922, blue: 0.906, alpha: 1)
+      ? NSColor(srgbRed: 39/255, green: 63/255, blue: 59/255, alpha: 1)
+      : NSColor(srgbRed: 228/255, green: 242/255, blue: 235/255, alpha: 1)
   }
   /// Text on a ground of `ink`.
   nonisolated static let onInk = NSColor(name: nil) { appearance in
@@ -93,8 +108,8 @@ extension NotebookWorkspace {
   static var ink: NSColor {
     NSColor(name: nil) { appearance in
       appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        ? NSColor(srgbRed: 0.447, green: 0.831, blue: 0.718, alpha: 1)
-        : NSColor(srgbRed: 0, green: 0.412, blue: 0.345, alpha: 1)
+        ? NSColor(srgbRed: 136/255, green: 214/255, blue: 191/255, alpha: 1)
+        : NSColor(srgbRed: 18/255, green: 100/255, blue: 82/255, alpha: 1)
     }
   }
 
@@ -102,6 +117,10 @@ extension NotebookWorkspace {
 
   static func font(_ question: Bool) -> NSFont {
     .systemFont(ofSize: 14, weight: question ? .semibold : .regular)
+  }
+
+  static func sourceFont(_ block: NotebookBlock?) -> NSFont {
+    block?.alignsText == true ? NotebookPartsText.code : font(block?.question == true)
   }
 
   func updateTasks(_ rows: [NotebookTask]) {
@@ -118,10 +137,12 @@ extension NotebookWorkspace {
     elapsedTimer = nil
     guard tasks.values.contains(where: { $0.status == .running && $0.startedAt != nil }) else { return }
     let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
-      MainActor.assumeIsolated {
-        guard let self else { timer.invalidate(); return }
-        for page in [self] + self.besideView.panes.map(\.page) { page.showElapsed() }
+      let updated = MainActor.assumeIsolated {
+        guard let self else { return false }
+        for page in self.family { page.showElapsed() }
+        return true
       }
+      if !updated { timer.invalidate() }
     }
     RunLoop.main.add(timer, forMode: .common)
     elapsedTimer = timer
@@ -136,8 +157,9 @@ extension NotebookWorkspace {
 
   /// Draws every row again and leaves the text being edited, its selection and the scroll place alone.
   func redrawRows() {
-    besideView.redraw()
-    guard response != nil, matches == nil, !editor.hasMarkedText() else { return }
+    for stack in stacks { stack.redraw() }
+    if matches != nil { return table.reloadData() }
+    guard response != nil, !editor.hasMarkedText() else { return }
     let selected = editor.selectedRange()
     let focus = window?.firstResponder === editor
     refreshOutline(focus: focus, scroll: false)
@@ -171,12 +193,22 @@ extension NotebookWorkspace {
     }
     blockDepth = depths
     branchIDs = parents
+    // The journal guarantees parent-before-child order. Fold counts include already hidden grandchildren.
+    var counts = [String: Int]()
+    for block in blocks.reversed() {
+      if let parent = block.parentID {
+        let subtree = 1 + (counts[block.id] ?? 0)
+        counts[parent, default: 0] += subtree
+      }
+    }
+    descendantCounts = counts
+    earlier.read(response)
   }
 
   func numberOfRows(in tableView: NSTableView) -> Int {
     if tableView === pageTable { return response?.pages?.count ?? 0 }
     if let matches { return matches.count }
-    return visibleBlocks.count + (response == nil ? 0 : 1) + (showsReferences ? 1 : 0)
+    return visibleBlocks.count + (response == nil ? 0 : 1) + (showsReferences ? 1 : 0) + (showsEarlier ? 1 : 0)
   }
 
   /// The row under the new line, with the blocks that link to this page.
@@ -204,26 +236,33 @@ extension NotebookWorkspace {
   }
 
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-    tableView === pageTable || matches != nil ? RoundedSelectionRow() : nil
+    if tableView === table, row == earlierRow { return NotebookEarlierRow() }
+    return tableView === pageTable || matches != nil ? RoundedSelectionRow() : nil
   }
 
   func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
     if tableView === pageTable { return 30 }
     if matches != nil { return 52 }
     if isReferences(row) { return NotebookReferencesRow.height(references.count) }
+    if row == earlierRow { return max(1, daysView.fullHeight) }
     let block = visibleBlocks.indices.contains(row) ? visibleBlocks[row] : nil
     let active = showsSource(block)
-    let width = max(72, table.bounds.width - indent(block) - 66 - NotebookCanvasRow.countWidth(block))
+    let side = NotebookCanvasRow.sideWidth(block, lineAuthors(block).mark, hidden: block.flatMap(foldBadgeText) != nil)
+    let width = max(72, table.bounds.width - indent(block) - 66 - side)
     let height: CGFloat
-    if active {
+    var most: CGFloat = 400
+    if !active, let drawn = NotebookPartsText.drawn(block, images: images, width: width) {
+      height = NotebookRowLines(drawn, width: width).height
+      most = .greatestFiniteMagnitude
+    } else if active {
       height = (editor.shown as NSString).boundingRect(
         with: NSSize(width: width, height: 420),
         options: [.usesLineFragmentOrigin, .usesFontLeading],
-        attributes: [.font: Self.font(block?.question == true), .paragraphStyle: NotebookLineSpace.style]
+        attributes: [.font: Self.sourceFont(block), .paragraphStyle: NotebookLineSpace.style]
       ).height
     } else {
       let formatted = NotebookLineSpace.spaced(NotebookInlineFormatter.attributedString(
-        for: block?.text ?? "", links: block?.links ?? [], question: block?.question == true))
+        for: block?.text ?? "", links: block?.links ?? [], macros: block?.macros ?? [], question: block?.question == true))
       height = formatted.boundingRect(
         with: NSSize(width: width, height: 420),
         options: [.usesLineFragmentOrigin, .usesFontLeading]
@@ -232,8 +271,8 @@ extension NotebookWorkspace {
     let task = block.flatMap { tasks[$0.id] }
     let expanded = task.map { state.expandedTasks?.contains($0.blockID) == true } ?? false
     let notes = NotebookCanvasRow.taskHeight(task, expanded: expanded)
-    return (activity(block) == nil ? 0 : 25) + notes
-      + max(NotebookLineSpace.row, min(400, ceil(height) + NotebookLineSpace.around))
+    return (activity(block) == nil && block?.standing == nil ? 0 : 25) + notes
+      + max(NotebookLineSpace.row, min(most, ceil(height) + NotebookLineSpace.around))
   }
 
   func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView?
@@ -258,20 +297,25 @@ extension NotebookWorkspace {
         else { self?.navigate(pageID: match.pageID, blockID: match.blockID) }
       }
     }
+    if row == earlierRow { return nil }
     let block = visibleBlocks.indices.contains(row) ? visibleBlocks[row] : nil
     let cell = NotebookCanvasRow(frame: .zero)
     let active = showsSource(block)
     let multiSelected = block.map { isMultiSelect && selectedBlockIDs.contains($0.id) } ?? false
-    if active { editor.font = Self.font(block?.question == true) }
+    if active { editor.font = Self.sourceFont(block) }
     cell.configure(
       block: block,
       indent: indent(block),
       hasChildren: block.map { branchIDs.contains($0.id) } ?? false,
+      folded: block.flatMap(foldBadgeText),
       editor: active ? editorScroll : nil,
       activity: activity(block),
       isZoomed: block != nil && block?.id == zoomID,
       isOpen: !isMultiSelect && block?.id == state.blockID,
-      isMultiSelected: multiSelected)
+      isMultiSelected: multiSelected,
+      images: images,
+      authors: lineAuthors(block))
+    if active { tintEditor() }
     if let id = block?.id, let task = tasks[id] {
       cell.setTask(task, expanded: state.expandedTasks?.contains(id) == true)
       cell.inlineAction = { [weak self] action in
@@ -298,13 +342,11 @@ extension NotebookWorkspace {
         self.appendOrCommit()
       }
     }
+    if block != nil { cell.dot.onPull = { [weak self] in self?.table.mouseDown(with: $0) } }
     cell.foldRequest = { [weak self] in
-      guard let self, let block, !self.busy else { return }
-      self.afterSave {
-        self.request(
-          block.collapsed == true ? "expand" : "collapse", pageID: self.state.pageID,
-          blockID: block.id)
-      }
+      guard let self, let block, !self.busy, !self.editor.hasMarkedText() else { return }
+      let closing = self.foldBadgeText(for: block) == nil
+      self.afterSave { self.fold(block.id, closing) }
     }
     cell.tickRequest = { [weak self] in
       guard let self, let block, !self.busy else { return }
@@ -323,6 +365,12 @@ extension NotebookWorkspace {
         self.editQuestionDetails()
       }
     }
+    cell.writerRequest = { [weak self, weak cell] in
+      if let block { self?.showAuthors(of: block.id, from: cell?.writer) }
+    }
+    cell.standingRequest = { [weak self] in
+      if let block { self?.openRecord(of: block) }
+    }
     cell.linkRequest = { [weak self] number, beside in
       guard let self, let block else { return }
       self.follow(number, in: block.id, of: self.response, beside: beside)
@@ -335,7 +383,7 @@ extension NotebookWorkspace {
     selectionIndexesForProposedSelection proposedSelectionIndexes: IndexSet
   ) -> IndexSet {
     guard tableView === table, matches == nil else { return proposedSelectionIndexes }
-    if let last = proposedSelectionIndexes.last, isReferences(last) { return tableView.selectedRowIndexes }
+    if let last = proposedSelectionIndexes.last, last > visibleBlocks.count { return tableView.selectedRowIndexes }
     if proposedSelectionIndexes.count > 1 && proposedSelectionIndexes.contains(visibleBlocks.count) {
       var trimmed = proposedSelectionIndexes
       trimmed.remove(visibleBlocks.count)
@@ -360,15 +408,16 @@ extension NotebookWorkspace {
     proposedRow row: Int,
     proposedDropOperation dropOperation: NSTableView.DropOperation
   ) -> NSDragOperation {
-    guard tableView === table, matches == nil, !busy, draftConflict == nil,
-      planDrop(draggedBlocks(info.draggingPasteboard), targetRow: row, dropOperation: dropOperation) != nil
+    let answer = droppedAnswer(info.draggingPasteboard) != nil
+    guard tableView === table, matches == nil, !busy, draftConflict == nil, response != nil,
+      answer || planDrop(draggedBlocks(info.draggingPasteboard), targetRow: row, dropOperation: dropOperation) != nil
     else { return [] }
     if dropOperation == .on, visibleBlocks.indices.contains(row) {
       tableView.setDropRow(row, dropOperation: .on)
     } else {
       tableView.setDropRow(min(row, visibleBlocks.count), dropOperation: .above)
     }
-    return .move
+    return answer ? .copy : .move
   }
 
   func tableView(
@@ -378,6 +427,10 @@ extension NotebookWorkspace {
     dropOperation: NSTableView.DropOperation
   ) -> Bool {
     guard tableView === table, matches == nil, !busy, draftConflict == nil else { return false }
+    if let answer = droppedAnswer(info.draggingPasteboard) {
+      return dropAnswer(
+        answer, words: NotebookClipboard.read(info.draggingPasteboard), row: row, dropOperation)
+    }
     return dropBlocks(draggedBlocks(info.draggingPasteboard), toRow: row, dropOperation: dropOperation)
   }
 
@@ -408,6 +461,7 @@ extension NotebookWorkspace {
       table.deselectAll(nil)
     }
     updating = wasUpdating
+    if host == nil { needsLayout = true }
     if focus && !isMultiSelect { window?.makeFirstResponder(editor) }
   }
 

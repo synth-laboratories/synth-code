@@ -1,0 +1,27 @@
+{
+  "strategy": "component.reward_v1",
+  "inputs": {
+    "metrics": "metric_points.v1"
+  },
+  "outputs": {
+    "point": "point_selection.v1"
+  },
+  "config": {
+    "kind": "reward",
+    "title": "Reward over time",
+    "x": {
+      "field": "step",
+      "title": "Step"
+    },
+    "y": {
+      "field": "reward",
+      "title": "Reward"
+    },
+    "series": [
+      "run_id",
+      "attempt_id",
+      "revision"
+    ],
+    "marker": "circle"
+  }
+}

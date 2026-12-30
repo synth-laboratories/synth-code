@@ -699,7 +699,7 @@ pub(crate) fn core_refusal(
     if record.entry.authorization.authority_source != AuthoritySource::RuntimePolicy {
         return Ok(None);
     }
-    match dispatch::validate_entry_eligible(run, &record) {
+    match dispatch::validate_entry_eligible(db, run, &record) {
         Ok(()) => Ok(None),
         Err(error) => Ok(Some(error.downcast::<crate::fault::Refusal>()?)),
     }

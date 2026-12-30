@@ -1,0 +1,22 @@
+{
+  "strategy": "source.steps_v1",
+  "inputs": {
+    "rows": "experiments.v1",
+    "selected_runs": "experiment_refs.v1"
+  },
+  "outputs": {
+    "metrics": "metric_points.v1"
+  },
+  "config": {
+    "basis": "step",
+    "sample": "reward",
+    "units": "ratio",
+    "cost": "cumulative_usd_micros",
+    "join": [
+      "run_id",
+      "attempt_id",
+      "revision",
+      "step"
+    ]
+  }
+}

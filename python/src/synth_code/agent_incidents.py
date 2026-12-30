@@ -12,11 +12,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
-from .agent_labels import INCIDENT_LABELS, RECOVERY_LABELS, Cause, Recovery
+from .agent_accounts import AgentAccount, Connection, by_provider
+from .agent_labels import INCIDENT_LABELS, RECOVERY_LABELS, SIGN_IN_REQUIRED, Cause, Recovery
 from .agent_stall import RESUMED, STALLED, Stall
 from .limits import LIMITS
 
-__all__ = ["LOST_ANSWER", "SIGN_IN_NEEDED", "AgentIncident", "AgentIncidents", "Incident"]
+__all__ = ["LOST_ANSWER", "SIGN_IN_NEEDED", "AgentIncident", "AgentIncidents", "Incident", "pause_incident",
+           "resumable_providers"]
 
 _MAX_WAKES = LIMITS.agent_incident_wakes_max
 
@@ -73,24 +75,46 @@ class AgentIncident:
 
     @property
     def recovery(self) -> Recovery | None:
+        if (account := self._waits_for) is not None and account.connection is Connection.API_KEY:
+            return Recovery.CONNECT
         return _KINDS[self.cause][1]
+
+    @property
+    def _waits_for(self) -> AgentAccount | None:
+        return by_provider(self.subject) if self.cause is Cause.SIGNED_OUT else None
 
     @property
     def needs_owner(self) -> bool:
         return self.kind in _NEEDS_OWNER
 
     @property
+    def account(self) -> str:
+        """The account that a signed-out agent waits for, or "" where the event names none."""
+        return self._waits_for.label if self._waits_for is not None else ""
+
+    @property
     def cause_label(self) -> str:
+        if (account := self._waits_for) is not None:
+            return f"{account.label} · {account.absent}"
         words = INCIDENT_LABELS[self.cause]
         if self.cause is Cause.EVIDENCE_REPLACED:
             # The line stands under the agent, whose running review is kept: only one that waited is ever replaced.
             words = f"{_WAITING_REVIEW} · {words}"
         return words
 
+    def wire(self, subject: str) -> dict[str, str]:
+        """The Mac's fields. SUBJECT is what the recovery acts on: an input to send again, or a provider."""
+        return {
+            # The app shows the kind as a word of its own, so what was measured says more than the cause's name.
+            "incident": self.detail or self.cause_label, "incident_kind": self.kind.value,
+            "recovery": self.recovery.value if self.recovery is not None else "", "incident_subject": subject,
+        }
+
     @property
     def label(self) -> str:
         words = self.cause_label
-        return words if self.recovery is None else f"{words} · {RECOVERY_LABELS[self.recovery]}"
+        # A wait for a named account is its label and its state. The sign-in itself starts what waits.
+        return words if self.recovery is None or self.account else f"{words} · {RECOVERY_LABELS[self.recovery]}"
 
     @property
     def full_label(self) -> str:
@@ -106,6 +130,16 @@ def _started_by(reserved: Mapping) -> str:
     return ""
 
 
+def pause_incident(provider: str, seq: int, reason: str | None) -> AgentIncident:
+    """A pause that waits for an account ends with the sign-in, and one for any other reason with a resume."""
+    return AgentIncident(Cause.SIGNED_OUT if reason == SIGN_IN_REQUIRED else Cause.PROVIDER_PAUSED, seq, provider)
+
+
+def resumable_providers(pauses: Iterable[Mapping]) -> tuple[str, ...]:
+    """The paused providers that a resume lets go on. One that waits for an account comes back with its sign-in."""
+    return tuple(row["provider"] for row in pauses if row.get("reason") != SIGN_IN_REQUIRED)
+
+
 # The one form of a missing sign-in: the talk, the list and the footer all say this.
 SIGN_IN_NEEDED: Final = AgentIncident(Cause.SIGNED_OUT, 0).label
 
@@ -117,7 +151,7 @@ class AgentIncidents:
         self._rows: Mapping[str, str] = {}
         self._side_provider: str | None = None
         self._open: dict[str, AgentIncident] = {}
-        self._pauses: dict[str, int] = {}
+        self._pauses: dict[str, AgentIncident] = {}
         self._providers: dict[str, str] = {}
         self._turns: dict[str, tuple[str, int, str]] = {}
         """Each running turn: its agent, the event that reserved it, and the input that started it."""
@@ -152,7 +186,7 @@ class AgentIncidents:
         elif kind == "turn.finished":
             self._finished(turn, data, seq)
         elif kind == "provider.paused":
-            self._pauses[data["provider"]] = seq
+            self._pauses[data["provider"]] = pause_incident(data["provider"], seq, data.get("reason"))
         elif kind == "provider.resumed":
             self._pauses.pop(data["provider"], None)
         elif kind == "wake.scheduled" and data.get("role") and data.get("wake_id"):
@@ -235,7 +269,9 @@ class AgentIncidents:
 
     def restore(self, pauses: Iterable[Mapping]) -> None:
         """The provider pauses in force. The runtime's snapshot is authoritative over the events seen."""
-        self._pauses = {row["provider"]: row["seq"] for row in pauses}
+        self._pauses = {
+            row["provider"]: pause_incident(row["provider"], row["seq"], row.get("reason")) for row in pauses
+        }
 
     def provider(self, key: str) -> str:
         """The provider of this agent's latest turn, else the one its profile gives side agents, else ""."""
@@ -244,7 +280,7 @@ class AgentIncidents:
     def current(self, key: str) -> AgentIncident | None:
         provider = self.provider(key)
         if (paused := self._pauses.get(provider)) is not None:
-            return AgentIncident(Cause.PROVIDER_PAUSED, paused, provider)
+            return paused
         return self._open.get(key)
 
     def stalled(self, key: str) -> bool:

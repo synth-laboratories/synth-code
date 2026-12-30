@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import TypedDict
 from unicodedata import category
 
 from rich.segment import Segment
@@ -16,11 +17,12 @@ from .limits import LIMITS
 from .owner_waits import RUNNING, WAITING
 from .row_provenance import LineSource, SourcedText, source_of
 from .tool_call_paths import GUIDE_SUBJECT
+from .tool_phrases import FILE_TOOLS, StepPhrase, command_phrase, file_phrase, tool_kind
 from .tool_retries import NOT_NEEDED, RETRIED
 from .transcript_wrap import wrap_sourced
 from .view import fit_cells, sanitize_text
 
-__all__ = ["tool_name", "tool_rows", "tool_state_word", "trimmed_preview", "width_cells"]
+__all__ = ["ToolView", "output_lines", "step_phrase", "tool_name", "tool_rows", "tool_state_word", "trimmed_preview", "width_cells"]
 
 TOOL_PREVIEW_ROWS = LIMITS.tool_preview_rows
 
@@ -45,7 +47,7 @@ def trimmed_preview(state: str, preview, omitted_lines: int):
 
 
 # Runtime e7e08ce56 gives every stepped call a tool row; a settled agent tool reads as what it did
-# (`• Set up check`, `• Summarized · weekly-import.csv`), never its name (`monitor_create`).
+# (`• Set up watcher`, `• Summarized · weekly-import.csv`), never its name (`monitor_create`).
 AGENT_TOOL_LABELS: dict[str, str] = {
     "panel_update": "Updated view", "open_side_agent_panel": "Opened panel", "ui_manage": "Arranged views",
     # The view tool settles as `ui` (qvb19: `Completed ui`).
@@ -54,8 +56,8 @@ AGENT_TOOL_LABELS: dict[str, str] = {
     "set_workflow_status": "Set workflow status", "read_journal": "Read journal",
     "group_activity": "Grouped activity", "ungroup_activity": "Ungrouped activity",
     "tool_registry_propose": "Proposed tool",
-    "monitor_create": "Set up check", "monitor_update": "Updated check", "monitor_delete": "Removed check",
-    "monitor_list": "Listed checks", "monitor_test": "Tested check", "monitor_templates": "Listed check templates",
+    "monitor_create": "Set up watcher", "monitor_update": "Updated watcher", "monitor_delete": "Removed watcher",
+    "open_tools": "Opened tools", "monitor_list": "Listed watchers", "monitor_test": "Tested watcher", "monitor_templates": "Listed watcher templates",
     "playbook_append_lesson": "Recorded lesson", "playbook_promote": "Promoted playbook",
     "playbook_revise": "Revised playbook", "playbook_rollback": "Rolled back playbook",
     "playbook_strike": "Struck lesson",
@@ -114,7 +116,21 @@ _NOTEBOOK_CALLS: dict[str, tuple[str, str, str]] = {
     "notebook_widget_propose": ("Proposing tool", "Notebook · propose tool", "Propose tool"),
     "notebook_writeup_draft": ("Drafting write-up", "Notebook · draft write-up", "Draft write-up"),
     "notebook_writeup_check": ("Checking write-up", "Notebook · check write-up", "Check write-up"),
+    "notebook_lean_try": ("Trying steps in Lean", "Notebook · try steps in Lean", "Try steps in Lean"),
+    "notebook_lean_close": ("Trying closing tactics", "Notebook · try closing tactics", "Try closing tactics"),
 }
+# The tools of our other servers, by the whole name of the call.
+_SERVICE_CALLS: dict[str, tuple[str, str, str]] = {
+    "synth-index · index_prices": ("Reading Index prices", "Index · read prices", "Read Index prices"),  # release:synth_index
+    "synth-index · index_search": ("Searching Index", "Index · search", "Search Index"),  # release:synth_index
+    "synth-index · index_read_source": ("Opening Index source", "Index · open source", "Open Index source"),  # release:synth_index
+    "synth-index · index_deep_start": ("Starting deep Index search", "Index · start deep search", "Start deep Index search"),  # release:synth_index
+    "synth-index · index_search_status": ("Checking Index search", "Index · check search", "Check Index search"),  # release:synth_index
+    "synth-index · index_search_result": ("Reading Index result", "Index · read result", "Read Index result"),  # release:synth_index
+    "synth-index · index_cancel": ("Cancelling Index search", "Index · cancel search", "Cancel Index search"),  # release:synth_index
+}
+# A tool of any other server: its name is read as words.
+_SERVER_TOOL = re.compile(r"[\w.-]+ · [A-Za-z0-9]+(?:_[A-Za-z0-9]+)+")
 # Before the first call the agent looks up what the notebook server offers: `search WORDS`, `describe TOOL`.
 _NOTEBOOK_LOOKUP = ("Looking up notebook tools", "Notebook · look up tools", "Look up notebook tools")
 _LOOKUPS = ("search ", "describe ")
@@ -132,18 +148,26 @@ def _lookup(target: str) -> tuple[str, str, str] | None:
     return None
 
 
+def _work_phrase(target: str, subject: object) -> StepPhrase | None:
+    """The words of a file or command call, which hold its file or command: `Read audit.csv`."""
+    named = subject if isinstance(subject, str) and subject else None
+    if target == "command_run":
+        return command_phrase(named)
+    return file_phrase(target, named) if target in FILE_TOOLS else None
+
+
 def _phrase(target: str, subject: object, state: str, verb: str) -> tuple[str, str] | None:
     """(verb, target) where the call's own label already is a verb: never `Running Run command`."""
-    if target == "command_run" and state in ("running", "completed"):
-        return "", "Running command" if state == "running" else code_label(target)
+    if (work := _work_phrase(target, subject)) is not None:
+        return {"running": ("", work.running), "completed": ("", work.done)}.get(state, (verb, work.done))
     if target.startswith(_NOTEBOOK_SERVER):
         name = target.removeprefix(_NOTEBOOK_SERVER)
         call = _NOTEBOOK_LOOKUP if name.startswith(_LOOKUPS) else _NOTEBOOK_CALLS.get(name)
     else:
         automation = target == "temper_automation" and isinstance(subject, str)
-        call = _AUTOMATION_CALLS.get(subject) if automation else _lookup(target)
+        call = _AUTOMATION_CALLS.get(subject) if automation else _SERVICE_CALLS.get(target) or _lookup(target)
     if call is None:
-        return None
+        return (verb, target.replace("_", " ")) if _SERVER_TOOL.fullmatch(target) else None
     running, done, asked = call
     return {"running": ("", running), "completed": ("", done)}.get(state, (verb, asked))
 
@@ -207,9 +231,54 @@ def running_words(tool) -> str:
     return "".join(part.text for part in segments).removeprefix("• ").rstrip()
 
 
+def step_phrase(tool: ToolView, width: int) -> StepPhrase:
+    """What a call does, without how it ended: the words of its row, for a list that shows the state apart."""
+    if (work := _work_phrase(tool["target"], tool.get("subject"))) is not None:
+        return work
+    running = _bare_words(tool, width, RUNNING).removeprefix(TOOL_STATE_WORDS[RUNNING] + " · ")
+    # A call that did not end well is named as it was asked for: `Update view`, never `Updated view`.
+    ended = _bare_words(tool, width, "completed" if tool["state"] in (RUNNING, "completed") else tool["state"])
+    return StepPhrase(tool_kind(tool["target"]), running, ended.removeprefix(tool_state_word(tool["state"]) + " · "))
+
+
+def _bare_words(tool: ToolView, width: int, state: str) -> str:
+    bare = {**tool, "state": state, "exit_code": None, "duration_ms": None, "preview": (), "omitted_lines": 0}
+    [(_, segments), *_] = tool_rows(bare, width, 0)
+    return "".join(part.text for part in segments).removeprefix("• ").rstrip()
+
+
+# The program that runs a script of Code Mode (`code_mode.py`).
+CODE_MODE = "synth-js"
+
+
+class ToolView(TypedDict):
+    """What the row of one tool call is drawn from."""
+
+    target: str
+    subject: str | None
+    state: str
+    exit_code: int | None
+    duration_ms: int | None
+    preview: tuple[str, ...]
+    omitted_lines: int
+
+
+def output_lines(tool: ToolView) -> tuple[str, ...]:
+    """What a call printed, for the lines below its row. A refusal reads in words, never its code (qha43:
+    `Refused (plugin_grant_revoked)`)."""
+    subject = tool.get("subject")
+    refused_verb = "Read" if _EXTENSION_READ.search(tool["target"]) else ""
+    if tool["target"] == "temper_automation" and isinstance(subject, str) and subject:
+        # `Validate preview refused · reason not reported`: the step the call asked for (qya39 09B).
+        refused_verb = subject[:1].upper() + subject[1:]
+    return tuple(plain_refusal(line, refused_verb) if isinstance(line, str) else line
+                 for line in trimmed_preview(tool["state"], tool["preview"], tool["omitted_lines"]))
+
+
 def tool_rows(tool, width, sequence, files=()):
-    state = tool["state"]
-    # A finished call is its own state: `• Read file · audit.csv`.
+    # The runtime counts a command that ran as completed, whatever its exit code; its row says that it failed.
+    state = "failed" if tool["state"] == "completed" and tool["exit_code"] not in (None, 0) else tool["state"]
+    # A finished call is its own state: `• Read audit.csv`.
     verb = ("Ran" if tool["exit_code"] is not None else "") if state == "completed" else tool_state_word(state)
     details = []
     if tool["exit_code"] not in (None, 0):
@@ -218,6 +287,8 @@ def tool_rows(tool, width, sequence, files=()):
         duration = tool["duration_ms"]
         details.append(f"{duration} ms" if duration < 1000 else f"{duration / 1000:.1f}s")
     target = tool["target"]
+    if target.partition(" ")[0] == CODE_MODE:
+        target = "script"  # Its source says nothing in half a line. The card and `/event` show all of it.
     if target == "synth_agents/delegate_subagents":
         target = "subagents"
         if state == "running":
@@ -255,14 +326,20 @@ def tool_rows(tool, width, sequence, files=()):
         # `• Read guide · research-core` (qya23 05B): the row target is the guide's own name.
         verb = ("Reading guide ·" if state == "running" else
                 "Read guide ·" if state == "completed" else f"{verb} Read guide ·")
-    elif not delegated and (target.startswith(_NOTEBOOK_SERVER) or _lookup(target) is not None):
+    elif not delegated and (target.startswith(_NOTEBOOK_SERVER) or _SERVER_TOOL.fullmatch(target) or _lookup(target) is not None):
         verb, target = _phrase(target, subject, state, verb) or (verb, target)
     elif not delegated and _TOOL_CODE.fullmatch(target):
         phrase = _phrase(target, subject, state, verb)
-        named_by_action = phrase is not None and target == "temper_automation"
+        named_by_action = phrase is not None and (target == "temper_automation" or _work_phrase(target, subject) is not None)
+        file = subject if target in FILE_TOOLS and isinstance(subject, str) else ""
         verb, target = phrase or (verb, code_label(target))
+        if file:
+            # A narrow row keeps the name of the file.
+            words = width_cells(f"• {verb} · " if verb else "• ") + width_cells(target.removesuffix(file))
+            room = width - words - sum(width_cells(f" · {detail}") for detail in details)
+            target = target.removesuffix(file) + _middle_ellipsis(file, max(LIMITS.tool_row_subject_cells_min, room))
         if isinstance(subject, str) and subject and not named_by_action:
-            # `• Read file · audit.csv` (qfu27 D6): four reads looked identical.
+            # `• Record score · mean_reward 5.5`: calls of one kind look alike without it.
             room = width - width_cells(f"• {verb} · {target} · " if verb else f"• {target} · ") - sum(width_cells(f" · {d}") for d in details)
             details.insert(0, _middle_ellipsis(subject, max(LIMITS.tool_row_subject_cells_min, room)))
     if state != "completed" and verb == tool_state_word(state):
@@ -270,7 +347,7 @@ def tool_rows(tool, width, sequence, files=()):
     if labeled and not target and " " not in verb:
         target = "source"  # `• Summarized source`: a summary with no named source
     elif labeled and not target:
-        verb, target = verb.rsplit(" ", 1)[0], verb.rsplit(" ", 1)[-1]  # `• Set up check`, no empty target
+        verb, target = verb.rsplit(" ", 1)[0], verb.rsplit(" ", 1)[-1]  # `• Set up watcher`, no empty target
     elif labeled and state == "completed":
         verb += " ·"
     prefix = f"• {verb} " if verb else "• "
@@ -290,13 +367,7 @@ def tool_rows(tool, width, sequence, files=()):
             ),
         )
     ]
-    preview = trimmed_preview(state, tool["preview"], tool["omitted_lines"])
-    # A refusal reads in words, never its code (qha43: `Refused (plugin_grant_revoked)`).
-    refused_verb = "Read" if _EXTENSION_READ.search(tool["target"]) else ""
-    if tool["target"] == "temper_automation" and isinstance(subject, str) and subject:
-        # `Validate preview refused · reason not reported`: the step the call asked for (qya39 09B).
-        refused_verb = subject[:1].upper() + subject[1:]
-    preview = tuple(plain_refusal(line, refused_verb) if isinstance(line, str) else line for line in preview)
+    preview = output_lines(tool)
     preview_prefix = fit_cells("  │ ", width)
     preview_room = width - width_cells(preview_prefix)
     # A failed tool's output is the diagnosis: it is expanded by default.

@@ -401,6 +401,79 @@ async fn completed_empty_keeps_unknown_effect_without_replaying_it() -> Result<(
 }
 
 #[test]
+fn completed_empty_local_stop_is_bound_to_the_request_and_engine() -> Result<()> {
+    let key = "a".repeat(64);
+    let expected = ExpectedStep {
+        provider: crate::roles::DispatchProvider::OnDevice,
+        model: "Inkling-2-Mini-UD-Q4_K_M".to_owned(),
+        request_idempotency_key: key.clone(),
+        ..expect(0)
+    };
+    let mut fields: serde_json::Value = serde_json::from_str(&wire(0, "", ""))?;
+    fields["provider"] = json!("on-device");
+    fields["model"] = json!(expected.model);
+    fields["request_idempotency_key"] = json!(key);
+    fields["turn"] = json!(format!("on_device_{key}"));
+    fields["shoal_receipt_id"] = json!(null);
+    fields["accounting"] = json!({
+        "usage_record": {"status":"unreported","reason":"on_device"},
+        "funding_source": {"status":"reported","value":"local"}
+    });
+    fields["usage"] = json!({"input_tokens":24799,"output_tokens":1,"total_tokens":24800});
+    let mut receipt: StepReceipt = serde_json::from_value(fields)?;
+    ensure!(admit_step(receipt.clone(), &expected).is_err());
+    receipt.disposition = Some(StepDisposition::CompletedEmpty);
+    ensure!(admit_step(receipt.clone(), &expected).is_ok());
+    for (pointer, value) in [
+        ("/turn", json!(format!("on_device_{}", "b".repeat(64)))),
+        ("/usage", json!(null)),
+        ("/usage/total_tokens", json!(24801)),
+        (
+            "/usage",
+            json!({"input_tokens":20,"output_tokens":2,"total_tokens":22}),
+        ),
+        (
+            "/usage",
+            json!({"input_tokens":0,"output_tokens":1,"total_tokens":1}),
+        ),
+        (
+            "/accounting/usage_record/reason",
+            json!("not_reported_by_shoal"),
+        ),
+        ("/accounting/funding_source/value", json!("hosted")),
+        ("/shoal_receipt_id", json!("rcpt_1")),
+        ("/checkpoint", json!("summary")),
+        ("/fixture", json!(true)),
+    ] {
+        let mut wrong = serde_json::to_value(&receipt)?;
+        let slot = wrong
+            .pointer_mut(pointer)
+            .ok_or_else(|| anyhow::anyhow!("missing {pointer}"))?;
+        *slot = value;
+        ensure!(
+            admit_step(serde_json::from_value(wrong)?, &expected).is_err(),
+            "{pointer}"
+        );
+    }
+    let other = StepReceipt {
+        model: "unknown".to_owned(),
+        ..receipt.clone()
+    };
+    ensure!(!other.confirmed_unanswered());
+    let limit = StepReceipt {
+        disposition: Some(StepDisposition::OutputLimit),
+        ..receipt.clone()
+    };
+    ensure!(!limit.confirmed_unanswered());
+    let side = ExpectedStep {
+        allow_completed_empty: false,
+        ..expected
+    };
+    ensure!(admit_step(receipt, &side).is_err());
+    Ok(())
+}
+
+#[test]
 fn completed_empty_disposition_is_pinned_to_confirmed_inkling_core() -> Result<()> {
     let mut receipt: StepReceipt = serde_json::from_str(&wire(0, "", ""))?;
     receipt.disposition = Some(StepDisposition::CompletedEmpty);

@@ -39,6 +39,7 @@ TRANSCRIPT_ENVIRONMENT: Mapping[str, str] = {
 _MAX_DIAGNOSTICS = LIMITS.notebook_paper_log_max_diagnostics
 _MAX_MESSAGE = LIMITS.notebook_paper_log_max_message
 _MAX_MAP = LIMITS.notebook_paper_log_max_map
+_MAX_MAP_LINE = LIMITS.notebook_paper_log_map_line_bytes_max
 _MAP_INPUT = re.compile(rb"^Input:\d+:(.+)$")
 _LOCATED = re.compile(r"^(?:\./)?([^\s:][^:]*\.(?:tex|sty|cls|bib)):(\d{1,8}):\s*(.*)")
 _REPORTED = re.compile(r"\.(?:tex|sty|cls|bib):\d+:|^!|Warning:|Error")
@@ -137,9 +138,12 @@ def recorded_source(sync: Path, stage: Path, path: str) -> str | None:
     wanted = unicodedata.normalize("NFC", path)
     read, folder = 0, sync.parent
     with gzip.open(sync, "rb") as stream:
-        for raw in stream:
+        while True:
+            raw = stream.readline(min(_MAX_MAP_LINE, _MAX_MAP - read) + 1)
+            if not raw:
+                break
             read += len(raw)
-            if read > _MAX_MAP:
+            if read > _MAX_MAP or len(raw) > _MAX_MAP_LINE:
                 raise PaperError("SyncTeX map limit")
             if (entry := _MAP_INPUT.match(raw)) is None:
                 continue

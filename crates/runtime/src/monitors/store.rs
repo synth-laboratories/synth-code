@@ -6,7 +6,7 @@
 pub(crate) use super::control::MonitorControlPhase;
 pub(crate) use super::control::{Incarnation, incarnation, reinstate, retire_for_panel};
 pub(crate) use super::control::{
-    MonitorControlIdentity, control_identity, remove_controlled, set_paused,
+    MonitorControlIdentity, control_identity, remove_controlled, set_paused, standing,
 };
 use super::evaluate::{MonitorState, OccurrenceSummary};
 use super::model::{
@@ -22,6 +22,7 @@ use std::path::PathBuf;
 
 /// Migration step `monitors_v1`, `probe_pins_v1` approval-digest pins (SYN-6465), and
 /// `monitor_occurrences_v1` retained delivery/evidence-revision projection (v0.0.4 7.13).
+/// `monitor_purposes_v1` holds the words of [`super::purpose`].
 /// `monitor_control_v1` keeps owner lifecycle state distinct from the evaluation baseline.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS monitors_v1(
@@ -39,6 +40,9 @@ INSERT INTO monitor_control_v1(run,id,born_after_seq)
 CREATE TABLE IF NOT EXISTS probe_pins_v1(
     run TEXT NOT NULL, id TEXT NOT NULL, command_sha256 TEXT NOT NULL,
     script_path TEXT, script_sha256 TEXT, PRIMARY KEY(run,id));
+CREATE TABLE IF NOT EXISTS monitor_purposes_v1(
+    run TEXT NOT NULL, id TEXT NOT NULL, spec_sha256 TEXT NOT NULL, purpose TEXT NOT NULL,
+    PRIMARY KEY(run,id,spec_sha256));
 CREATE TABLE IF NOT EXISTS monitor_occurrences_v1(
     run TEXT NOT NULL,
     occurrence_id TEXT NOT NULL,
@@ -435,8 +439,8 @@ fn save_probe_pin(tx: &Transaction, run: &str, id: &str, pin: &ProbeApprovalPin)
 }
 
 /// The ids of `run`'s monitors in the order of [`list`], readable or not.
-pub(crate) fn ids(tx: &Transaction, run: &str) -> Result<Vec<String>> {
-    Ok(tx
+pub(crate) fn ids(db: &Connection, run: &str) -> Result<Vec<String>> {
+    Ok(db
         .prepare("SELECT id FROM monitors_v1 WHERE run=?1 ORDER BY owner_role,id")?
         .query_map([run], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
@@ -472,6 +476,7 @@ pub(crate) fn save_state(tx: &Transaction, run: &str, id: &str, state: &MonitorS
 pub(crate) fn remove(tx: &Transaction, run: &str, id: &str) -> Result<()> {
     tx.execute("DELETE FROM monitor_control_v1 WHERE run=?1 AND id=?2", params![run, id])?;
     tx.execute("DELETE FROM probe_pins_v1 WHERE run=?1 AND id=?2", params![run, id])?;
+    super::purpose::forget(tx, run, id)?;
     tx.execute("DELETE FROM monitors_v1 WHERE run=?1 AND id=?2", params![run, id])?;
     Ok(())
 }
@@ -486,6 +491,11 @@ pub(crate) fn clear_run_end(tx: &Transaction, run: &str) -> Result<usize> {
     tx.execute(
         "DELETE FROM probe_pins_v1 WHERE run=?1
          AND id IN (SELECT id FROM monitors_v1 WHERE run=?1 AND retention='run_scoped')",
+        [run],
+    )?;
+    tx.execute(
+        "DELETE FROM monitor_purposes_v1 WHERE run=?1
+         AND id NOT IN (SELECT id FROM monitors_v1 WHERE run=?1 AND retention<>'run_scoped')",
         [run],
     )?;
     Ok(tx.execute("DELETE FROM monitors_v1 WHERE run=?1 AND retention='run_scoped'", [run])?)

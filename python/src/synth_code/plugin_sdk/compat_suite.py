@@ -6,6 +6,8 @@ its tests in a child process.
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import json
 import os
 import shutil
@@ -59,6 +61,10 @@ def author_inputs(plugin_dir: Path) -> dict[str, JsonObject]:
 
 
 def _synthesize_sample_value(schema: Mapping[str, Any]) -> Any:
+    # Preserve relationships such as matched, unique seeds across two trial arms.
+    examples = schema.get("examples")
+    if isinstance(examples, list) and examples:
+        return copy.deepcopy(examples[0])
     raw_type = schema.get("type")
     kind = raw_type[0] if isinstance(raw_type, list) and raw_type else raw_type
     if kind == "object":
@@ -101,30 +107,33 @@ def run_behavioral_checks(
     try:
         given = author_inputs(plugin_dir) if sample_inputs is None else sample_inputs
         receipt = host.load(plugin_dir, approved_grants=manifest.grants.capabilities)
-        for tool in manifest.tools:
-            if tool.approval is not ApprovalTier.READ:
-                continue
-            written = given.get(tool.id)
-            sample = (
-                _synthesize_sample_value(manifest.schemas[tool.input_schema_ref]) if written is None else dict(written)
-            )
-            try:
-                host.invoke_tool(manifest.id, tool.id, sample, approved_tiers=frozenset({ApprovalTier.READ}))
-            except Exception as exc:
-                broke_contract = isinstance(exc, SdkValidationError) and exc.code is not SdkErrorCode.INPUT_INVALID
-                if written is not None or broke_contract:
-                    raise
-                # A value made up from the schema proves nothing about a tool that needs a real one.
-                checks.append(
-                    CompatibilityCheckResult(
-                        check_id="behavior.tool_input_missing",
-                        category="behavior",
-                        passed=False,
-                        severity="error",
-                        diagnostic=f"{tool.id} was not tried: no written input, and a made-up one gave {exc}",
-                        remediation=f"Write an input for it in {INPUTS_DIR}/{tool.id}.json.",
-                    )
+        with contextlib.chdir(plugin_dir):
+            for tool in manifest.tools:
+                if tool.approval is not ApprovalTier.READ:
+                    continue
+                written = given.get(tool.id)
+                sample = (
+                    _synthesize_sample_value(manifest.schemas[tool.input_schema_ref])
+                    if written is None
+                    else dict(written)
                 )
+                try:
+                    host.invoke_tool(manifest.id, tool.id, sample, approved_tiers=frozenset({ApprovalTier.READ}))
+                except Exception as exc:
+                    broke_contract = isinstance(exc, SdkValidationError) and exc.code is not SdkErrorCode.INPUT_INVALID
+                    if written is not None or broke_contract:
+                        raise
+                    # A value made up from the schema proves nothing about a tool that needs a real one.
+                    checks.append(
+                        CompatibilityCheckResult(
+                            check_id="behavior.tool_input_missing",
+                            category="behavior",
+                            passed=False,
+                            severity="error",
+                            diagnostic=f"{tool.id} was not tried: no written input, and a made-up one gave {exc}",
+                            remediation=f"Write an input for it in {INPUTS_DIR}/{tool.id}.json.",
+                        )
+                    )
         checks.append(
             CompatibilityCheckResult(
                 check_id="behavior.activation",
@@ -233,9 +242,16 @@ def run_behavioral_checks(
         rhost.load(plugin_dir, approved_grants=manifest.grants.capabilities)
         try:
             trig = manifest.triggers[0]
-            ev_payload: JsonObject = {f: "replay-key-1" for f in trig.dedupe_key_fields}
-            if manifest.tools:
-                ev_payload.update(_synthesize_sample_value(manifest.schemas[manifest.tools[0].input_schema_ref]))
+            # A trigger can require typed fields absent from the tool input schema.
+            event_path = plugin_dir / INPUTS_DIR / "events" / f"{trig.id}.json"
+            if event_path.is_file():
+                ev_payload = json.loads(event_path.read_text(encoding="utf-8"))
+                if not isinstance(ev_payload, dict):
+                    raise ValueError(f"Expected an event object in {event_path.name}")
+            else:
+                ev_payload = {f: "replay-key-1" for f in trig.dedupe_key_fields}
+                if manifest.tools:
+                    ev_payload.update(_synthesize_sample_value(manifest.schemas[manifest.tools[0].input_schema_ref]))
             first = rhost.dispatch_event(trig.event_type, ev_payload, dedupe_key="compat-replay-1")
             second = rhost.dispatch_event(trig.event_type, ev_payload, dedupe_key="compat-replay-1")
             replay_ok = len(first) == 1 and len(second) == 1 and second[0].status == "deduplicated"
@@ -383,6 +399,14 @@ def run_behavioral_checks(
         )
 
 
+_PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
+
+
+def _own_pytest_config(plugin_dir: Path) -> str:
+    """The plugin's own pytest file or an empty one. Without a name pytest reads the folders above."""
+    return next((str(plugin_dir / name) for name in _PYTEST_CONFIGS if (plugin_dir / name).is_file()), os.devnull)
+
+
 def run_plugin_pytest(
     plugin_dir: Path, checks: list[CompatibilityCheckResult]
 ) -> None:
@@ -422,6 +446,10 @@ def run_plugin_pytest(
             "pytest",
             "--rootdir",
             str(plugin_dir),
+            "--confcutdir",
+            str(plugin_dir),
+            "-c",
+            _own_pytest_config(plugin_dir),
             "-o",
             "addopts=",
             str(tests_dir),

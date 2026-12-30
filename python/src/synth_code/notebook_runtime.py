@@ -32,7 +32,7 @@ __all__ = (
     "LeanResolution", "ModelResolution", "PythonRuntime", "ResolvedToolchains",
     "RuntimeConfigError", "RuntimeRefusal", "RuntimeSource", "StoragePaths",
     "TexResolution", "ToolchainConfig", "configure_toolchain", "default_library_dir",
-    "default_owner_dir", "ensure_private_dir", "load_toolchain_config",
+    "default_owner_dir", "ensure_private_dir", "host_home", "load_toolchain_config",
     "resolve_lean", "resolve_library_dir", "resolve_local_runtime", "resolve_model", "resolve_owner_dir",
     "resolve_python", "resolve_storage_paths", "resolve_tex", "resolve_toolchains",
     "save_toolchain_config", "validate_lean_path", "validate_model_path", "validate_tex_paths",
@@ -218,7 +218,9 @@ def _active_env(env: Mapping[str, str] | None) -> Mapping[str, str]:
     return os.environ if env is None else env
 
 
-def _host_home(env: Mapping[str, str], home: Path | None) -> Path:
+def host_home(env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
+    """The person's home folder. The app's own processes have another HOME."""
+    env = _active_env(env)
     if home is not None:
         return home.resolve()
     for key in ("SYNTH_NOTEBOOK_HOST_HOME", "HOME"):
@@ -234,11 +236,11 @@ def _host_search_path(env: Mapping[str, str]) -> str:
 
 
 def default_owner_dir(*, home: Path | None = None, env: Mapping[str, str] | None = None) -> Path:
-    return _host_home(_active_env(env), home) / "Library/Application Support" / APP_SUPPORT_DIR_NAME / "notebook-profile"
+    return host_home(env, home) / "Library/Application Support" / APP_SUPPORT_DIR_NAME / "notebook-profile"
 
 
 def default_library_dir(*, home: Path | None = None, env: Mapping[str, str] | None = None) -> Path:
-    return _host_home(_active_env(env), home) / "Library/Application Support" / APP_SUPPORT_DIR_NAME / "notebooks"
+    return host_home(env, home) / "Library/Application Support" / APP_SUPPORT_DIR_NAME / "notebooks"
 
 
 def _reject_bad_raw_path(raw: str) -> Path:
@@ -364,7 +366,7 @@ def _bundled_python_candidates(*, bundle_root: Path | None, env: Mapping[str, st
         cli_dir = inferred / "Contents/Resources/cli"
         candidates.extend((cli_dir / rel, inferred, False) for rel in ("venv/bin/python3", "venv/bin/python", "bin/python3", "bin/python", "python3", "python") if os.path.lexists(cli_dir / rel))
     xdg = env.get("XDG_DATA_HOME")
-    bundled_root = Path(xdg) / "synth-code/bundled" if xdg and xdg.startswith("/") and "\x00" not in xdg else _host_home(env, home) / ".local/share/synth-code/bundled"
+    bundled_root = Path(xdg) / "synth-code/bundled" if xdg and xdg.startswith("/") and "\x00" not in xdg else host_home(env, home) / ".local/share/synth-code/bundled"
     for vdir in _sorted_real_subdirs(bundled_root, key=lambda e: _semver_key(e.name)):
         has_cfg = (vdir / "venv/pyvenv.cfg").is_file()
         candidates.extend((vdir / rel, None if has_cfg else vdir, has_cfg) for rel in ("venv/bin/python3", "venv/bin/python") if os.path.lexists(vdir / rel))
@@ -426,9 +428,9 @@ def resolve_python(*, env: Mapping[str, str] | None = None, bundle_root: Path | 
     raise RuntimeConfigError(RuntimeRefusal.PYTHON_UNAVAILABLE, "Python >= 3.11 not found")
 
 
-def _validate_runtime_fields(model_provider: str | None, model_runtime: str | None, model_url: str | None, model_name: str | None) -> tuple[str | None, str | None, str | None, str | None]:
+def _validate_runtime_fields(model_provider: str | None, model_runtime: str | None, model_url: str | None, model_name: str | None, *, owner: Path | None = None) -> tuple[str | None, str | None, str | None, str | None]:
     try:
-        return model_providers.validate_provider_fields(model_provider, model_runtime, model_url, model_name)
+        return model_providers.validate_provider_fields(model_provider, model_runtime, model_url, model_name, owner=owner)
     except local_runtime.LocalRuntimeError as exc:
         code = RuntimeRefusal.NON_LOOPBACK_REFUSED if exc.code == local_runtime.LocalRuntimeErrorCode.NON_LOOPBACK_REFUSED else RuntimeRefusal.INVALID_CONFIG
         raise RuntimeConfigError(code, exc.detail) from exc
@@ -457,7 +459,7 @@ def load_toolchain_config(owner: Path) -> ToolchainConfig:
     if not isinstance(data, dict) or set(data) - allowed or data.get("schema") != TOOLCHAINS_SCHEMA:
         raise RuntimeConfigError(RuntimeRefusal.INVALID_CONFIG, "invalid toolchains.json schema")
     values = {k: (str(_reject_bad_raw_path(data[k])) if data.get(k) is not None else None) for k in ("lean_bin", "tex_root", "tex_bin", "model_path", "lean_project", "python_env")}
-    p_kind, rt_kind, rt_url, rt_name = _validate_runtime_fields(data.get("model_provider"), data.get("model_runtime"), data.get("model_url"), data.get("model_name"))
+    p_kind, rt_kind, rt_url, rt_name = _validate_runtime_fields(data.get("model_provider"), data.get("model_runtime"), data.get("model_url"), data.get("model_name"), owner=owner)
     return ToolchainConfig(**values, model_runtime=rt_kind, model_url=rt_url, model_name=rt_name, model_provider=p_kind)
 
 
@@ -502,7 +504,7 @@ def save_toolchain_config(owner: Path, config: ToolchainConfig, *, forbidden_roo
     if model_path is not None:
         model_path = str(validate_model_path(_reject_bad_raw_path(model_path), forbidden_roots=forbidden)[0])
     python_env = None if config.python_env is None else _validated_python_env(config.python_env, forbidden)
-    p_kind, rt_kind, rt_url, rt_name = _validate_runtime_fields(config.model_provider, config.model_runtime, config.model_url, config.model_name)
+    p_kind, rt_kind, rt_url, rt_name = _validate_runtime_fields(config.model_provider, config.model_runtime, config.model_url, config.model_name, owner=owner)
     return _write_toolchain_config_atomic(owner, replace(
         config, python_env=python_env, lean_bin=lean_bin, lean_project=lean_project, tex_root=tex_root, tex_bin=tex_bin, model_path=model_path,
         model_runtime=rt_kind, model_url=rt_url, model_name=rt_name, model_provider=p_kind))
@@ -617,7 +619,7 @@ def resolve_lean(
 ) -> LeanResolution:
     """Resolve Lean: env -> Lean project's elan toolchain -> owner config -> elan -> Homebrew -> PATH."""
     active, forbidden, cfg = _prep_resolution(owner, env, forbidden_roots, ignore_config)
-    elan_home = _host_home(active, home) / ".elan"
+    elan_home = host_home(active, home) / ".elan"
     def _check(raw: str, source: RuntimeSource, pinned: bool) -> LeanResolution:
         try:
             resolved = validate_lean_path(lean_toolchain.installed_lean(_reject_bad_raw_path(raw), elan_home), forbidden_roots=forbidden)
@@ -700,7 +702,7 @@ def resolve_model(*, owner: Path | None = None, env: Mapping[str, str] | None = 
     if not ignore_config and cfg.model_path is not None and cfg.model_provider not in ("codex", "inkling") and "SYNTH_NOTEBOOK_PROVIDER" not in active:
         return _check(cfg.model_path, RuntimeSource.OWNER_CONFIG, False)
     try:
-        catalog = model_providers.describe_catalog(owner_config=ToolchainConfig() if ignore_config else cfg, env=active, home=home)
+        catalog = model_providers.describe_catalog(owner=owner, owner_config=ToolchainConfig() if ignore_config else cfg, env=active, home=home)
     except model_providers.ModelProviderError as exc:
         return ModelResolution("Invalid path", False, RuntimeSource.ENV if "SYNTH_NOTEBOOK_PROVIDER" in active else RuntimeSource.OWNER_CONFIG, None, None, None, cfg.model_path, "SYNTH_NOTEBOOK_PROVIDER" in active, RuntimeRefusal.INVALID_MODEL, str(exc.code))
     src_map = {"env": RuntimeSource.ENV, "owner_config": RuntimeSource.OWNER_CONFIG, "auto": RuntimeSource.DETECTED}
@@ -749,14 +751,14 @@ def configure_toolchain(owner: Path, *, tool: str, mode: str, path: str | None =
             chosen = runtime_kind if runtime_kind is not None else (path or "")
             if not isinstance(chosen, str) or not chosen:
                 raise RuntimeConfigError(RuntimeRefusal.INVALID_CONFIG, "provider is required")
-            p_k, rt_k, rt_u, rt_n = _validate_runtime_fields(chosen, None, url, model_name)
+            p_k, rt_k, rt_u, rt_n = _validate_runtime_fields(chosen, None, url, model_name, owner=owner)
             updated = replace(cur, model_path=None, model_provider=p_k, model_runtime=rt_k, model_url=rt_u, model_name=rt_n)
         elif tool == "local_runtime":
             chosen = runtime_kind if runtime_kind is not None else (path or "")
             if not isinstance(chosen, str) or not chosen:
                 raise RuntimeConfigError(RuntimeRefusal.INVALID_CONFIG, "runtime kind is required")
             prov = None if chosen.strip().lower() == "bundled" else "local_loopback"
-            p_k, rt_k, rt_u, rt_n = _validate_runtime_fields(prov, chosen, url, model_name)
+            p_k, rt_k, rt_u, rt_n = _validate_runtime_fields(prov, chosen, url, model_name, owner=owner)
             updated = replace(cur, model_provider=p_k, model_runtime=rt_k, model_url=rt_u, model_name=rt_n)
         elif not isinstance(path, str) or not path:
             raise RuntimeConfigError(RuntimeRefusal.INVALID_PATH, "path is required")
@@ -779,9 +781,9 @@ def configure_toolchain(owner: Path, *, tool: str, mode: str, path: str | None =
         elif tool == "tex" and (found_t := resolve_tex(owner=owner, env=clean_env, home=home, forbidden_roots=forbidden, ignore_config=True)).tex_root is not None and found_t.tex_bin is not None:
             updated, detected = replace(cur, tex_root=str(found_t.tex_root), tex_bin=str(found_t.tex_bin)), True
         elif tool == "model_provider":
-            cat = model_providers.describe_catalog(owner_config=ToolchainConfig(), env=clean_env, home=home)
+            cat = model_providers.describe_catalog(owner=owner, owner_config=ToolchainConfig(), env=clean_env, home=home)
             if cat["available"]:
-                p_k, rt_k, rt_u, rt_n = _validate_runtime_fields(str(cat["selected_provider"]), None, cat.get("base_url"), str(cat["selected_model"]))
+                p_k, rt_k, rt_u, rt_n = _validate_runtime_fields(str(cat["selected_provider"]), None, cat.get("base_url"), str(cat["selected_model"]), owner=owner)
                 updated, detected = replace(cur, model_path=None, model_provider=p_k, model_runtime=rt_k, model_url=rt_u, model_name=rt_n), True
         elif tool in {"local_runtime", "lean_project", "python_env"}:
             raise RuntimeConfigError(RuntimeRefusal.INVALID_CONFIG, f"{tool} requires explicit set or clear")

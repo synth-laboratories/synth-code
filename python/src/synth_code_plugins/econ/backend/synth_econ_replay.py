@@ -92,6 +92,8 @@ class LeanCode(StrEnum):
 
     UNCONFIRMED = "unconfirmed"
     KERNEL_GAVE_UP = "kernel_gave_up"
+    # Lean accepted the proof and an independent kernel did not, so neither verdict stands.
+    SECOND_KERNEL_REFUSED = "second_kernel_refused"
     TARGET_MISSING = "target_missing"
     NO_DIAGNOSTIC = "lean_ended_without_diagnostic"
     LEAN_KILLED = "lean_killed"

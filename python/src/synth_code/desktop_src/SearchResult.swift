@@ -12,6 +12,21 @@ enum PanelKind: String {
     case .script: "Script panel"
     }
   }
+
+  /// What the panel itself says it is about, as the bridge's snapshot has it.
+  func subject(_ view: Object) -> String? {
+    switch self {
+    case .comparison: nil
+    case .question: (view["question"] as? Object)?["prompt"] as? String
+    case .excerpt: (view["excerpt"] as? Object)?["query"] as? String
+    case .script: ((view["requested"] as? Object)?["labels"] as? [String])?.first
+    }
+  }
+
+  /// What its pill shows until the runtime answers.
+  func pillFace(_ view: Object) -> PillFace {
+    PillFace(name: subject(view) ?? heading, state: self == .question ? .needsYou : .waiting)
+  }
 }
 
 /// One Local Index result as the bridge drew it: its lines, what each of them is, where the searched words

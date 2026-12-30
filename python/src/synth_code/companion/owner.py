@@ -10,7 +10,6 @@ from . import (
     codex_turn_view,
     codex_turns,
     decision_outcomes,
-    display,
     evidence,
     foreground,
     harbor_pair,
@@ -73,6 +72,7 @@ def snapshot(session: Session, owner, *, surface=None):
     return result | {"epoch": head.epoch, "session": head.scope, "revision": head.revision,
                      "observation_gate": gate,
                      "selection": _selection(session, head, data), "views": reports,
+                     "search": panels.search_panel(head, data),
                      **{k: manager[k] for k in ("questions", "waiting", "deferred", "blocked_tasks", "continuing_tasks")},
                      "submissions": foreground.recent(session), "preferences": preferences.current(session, head, data)}
 
@@ -124,7 +124,14 @@ def _act(session, owner, action, args):
     if action == "decide":
         return evidence.decision(session, **args)
     if action == "panels":
+        from . import display
+
         return display.control(session, panels.Command.model_validate(args))
+    if action == "pill":
+        from ..surface_runtime import keep_pill
+
+        keep_pill(client, args)
+        return {"kept": "hide" not in args}
     if action == "present":
         return panels.present(session, **args)
     if action == "detach":

@@ -16,6 +16,7 @@
 //! Entries past `limits.rust_memory_read_bytes_max` are dropped, not journaled, and the result
 //! says `truncated`.
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -25,6 +26,7 @@ use sha2::{Digest, Sha256};
 
 use super::{LaneTool, once};
 use crate::journal::append_explicit;
+use crate::memory_origin;
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 use crate::tool_registry::{StepContext, ToolCall, ToolDispatch, ToolRefusalCode, complete, refused};
 use crate::project_file::{self, ProjectFileRefusal};
@@ -88,8 +90,20 @@ struct EntryRow {
 #[serde(tag = "source", rename_all = "snake_case")]
 enum Output {
     Index { revision: Option<String>, text: Option<String> },
-    Pressure { revision: Option<String>, entries: Vec<EntryRow>, truncated: bool },
-    Tanha { revision: Option<String>, entries: Vec<EntryRow>, truncated: bool },
+    Pressure {
+        revision: Option<String>,
+        entries: Vec<EntryRow>,
+        truncated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from_stricter_projects_not_shown: Option<NonZeroUsize>,
+    },
+    Tanha {
+        revision: Option<String>,
+        entries: Vec<EntryRow>,
+        truncated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from_stricter_projects_not_shown: Option<NonZeroUsize>,
+    },
 }
 
 /// Payload of a tool read; the session-start index fact plus the calling role.
@@ -287,16 +301,27 @@ fn report_refused(tx: &Transaction, reader: &Reader<'_>, name: &Path, refusal: P
     project_file_notice::record(tx, reader, &name.display().to_string(), refusal)
 }
 
+/// The entries of one store that this project's turns may show.
+struct Entries {
+    rows: Vec<EntryRow>,
+    truncated: bool,
+    /// Entries left out because they come from a project that does not allow it here.
+    withheld: usize,
+}
+
 fn read_entries(
     tx: &Transaction,
+    run: &str,
     reader: Option<&Reader<'_>>,
     root: &Path,
     store: &'static str,
     kind: Option<&str>,
     commit: &str,
-) -> Result<(Vec<EntryRow>, bool)> {
+) -> Result<Entries> {
     let mut parsed = Vec::new();
-    let workspace = bound_workspace(tx)?.unwrap_or_default();
+    let bound = bound_workspace(tx)?;
+    let origin = memory_origin::Reader::new(root, bound.as_deref(), crate::route_access::of_run(tx, run)?);
+    let workspace = bound.unwrap_or_default();
     for (relative, (scope, path)) in resolved_files(tx, root, store)? {
         let bytes = if scope == CHECKED_IN {
             match checked_in_bytes(Path::new(&workspace), &path) {
@@ -327,9 +352,11 @@ fn read_entries(
     let superseded_by = |entry: &Front| {
         parsed.iter().find(|(_, _, _, _, other)| {
             (store != "tanha" || other.kind == entry.kind) && other.supersedes.as_deref() == Some(&entry.id)
-        }).map(|(_, _, _, _, other)| other.id.clone())
+        }).map(|(_, scope, _, bytes, other)| {
+            if may_show(&origin, scope, bytes) { other.id.clone() } else { memory_origin::WITHHELD.to_owned() }
+        })
     };
-    let (mut rows, mut used, mut truncated) = (Vec::new(), 0usize, false);
+    let (mut rows, mut used, mut truncated, mut withheld) = (Vec::new(), 0usize, false, 0usize);
     for (relative, scope, path, bytes, front) in &parsed {
         if kind.is_some_and(|kind| kind != front.kind) {
             continue;
@@ -338,12 +365,20 @@ fn read_entries(
         if store == "tanha" && successor.is_some() {
             continue;
         }
+        if !may_show(&origin, scope, bytes) {
+            origin.withhold(&format!("{store}/{}", relative.with_extension("").display()), bytes);
+            withheld += 1;
+            continue;
+        }
         let size = front.body.len() + front.title.len();
         if rows.len() == ROWS || used + size > BYTES {
             truncated = true;
             continue;
         }
         used += size;
+        if *scope == SCOPE {
+            origin.show(bytes);
+        }
         let folder = relative.parent().and_then(Path::file_name);
         let key = match folder {
             Some(folder) => format!("{store}/{}/{}", folder.to_string_lossy(), front.id),
@@ -372,7 +407,16 @@ fn read_entries(
             body: front.body.clone(),
         });
     }
-    Ok((rows, truncated))
+    if let Some(reader) = reader {
+        origin.report(tx, run, Some(reader.turn))?;
+    }
+    crate::read_projects::note(tx, run, origin.projects())?;
+    Ok(Entries { rows, truncated, withheld })
+}
+
+/// Only an entry of the shared scope can come from another project.
+fn may_show(origin: &memory_origin::Reader, scope: &str, bytes: &[u8]) -> bool {
+    scope != SCOPE || origin.may_read(bytes)
 }
 
 /// Resolve approved standards afresh inside the grade reservation transaction. Replay of
@@ -404,8 +448,8 @@ pub(crate) fn standard_snapshot_current(tx: &Transaction, run: &str, digest: &st
         return Ok(false);
     }
     let Some(root) = memory_index::memory_root() else { return Ok(false) };
-    let (entries, truncated) = read_entries(tx, None, &root, "tanha", Some("standard"), "")?;
-    Ok(!truncated && standards_digest(&entries)? == digest)
+    let found = read_entries(tx, run, None, &root, "tanha", Some("standard"), "")?;
+    Ok(!found.truncated && standards_digest(&found.rows)? == digest)
 }
 
 pub(crate) fn standard_dependency_current(
@@ -415,7 +459,7 @@ pub(crate) fn standard_dependency_current(
         return Ok(false);
     }
     let Some(root) = memory_index::memory_root() else { return Ok(false) };
-    let (entries, _) = read_entries(tx, None, &root, "tanha", Some("standard"), "")?;
+    let entries = read_entries(tx, run, None, &root, "tanha", Some("standard"), "")?.rows;
     let mut matches = entries.iter().filter(|entry| entry.scope == scope && entry.key.rsplit('/').next() == Some(id));
     Ok(matches.next().is_some_and(|entry| entry.sha256 == digest) && matches.next().is_none())
 }
@@ -429,7 +473,7 @@ pub(crate) fn grade_standards(tx: &Transaction, run: &str, turn: &str, actor: &s
     let Some(root) = memory_index::memory_root() else { return Ok(None) };
     let revision = memory_index::head_commit(&root)?;
     let reader = Reader { run, turn, actor };
-    let (entries, truncated) = read_entries(tx, Some(&reader), &root, "tanha", Some("standard"),
+    let Entries { rows: entries, truncated, withheld } = read_entries(tx, run, Some(&reader), &root, "tanha", Some("standard"),
                                             revision.as_deref().unwrap_or_default())?;
     let empty = entries.is_empty() && !truncated;
     if super::side_tools(tx, run, actor)?.iter().any(|name| name == "finish_review") {
@@ -442,7 +486,7 @@ pub(crate) fn grade_standards(tx: &Transaction, run: &str, turn: &str, actor: &s
             turn: Some(turn), kind_version: 1,
         })?;
     }
-    let snapshot = serde_json::to_string(&Output::Tanha { revision, entries, truncated })?;
+    let snapshot = serde_json::to_string(&Output::Tanha { revision, entries, truncated, from_stricter_projects_not_shown: NonZeroUsize::new(withheld) })?;
     Ok(Some(ReviewStandards { snapshot, empty }))
 }
 
@@ -465,8 +509,8 @@ fn memory_read(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) ->
         let Some(root) = memory_index::memory_root() else {
             return complete(&match args.source {
                 Source::Index => Output::Index { revision: None, text: None },
-                Source::Pressure => Output::Pressure { revision: None, entries: Vec::new(), truncated: false },
-                Source::Tanha => Output::Tanha { revision: None, entries: Vec::new(), truncated: false },
+                Source::Pressure => Output::Pressure { revision: None, entries: Vec::new(), truncated: false, from_stricter_projects_not_shown: None },
+                Source::Tanha => Output::Tanha { revision: None, entries: Vec::new(), truncated: false, from_stricter_projects_not_shown: None },
             });
         };
         let revision = memory_index::head_commit(&root)?;
@@ -480,19 +524,26 @@ fn memory_read(tx: &Transaction, step: &StepContext<'_>, call: &ToolCall<'_>) ->
                     // The index is bounded at write (`memory_index_bytes_max`), well under BYTES.
                     Ok(bytes) if memory_index::legacy_shared_index(&bytes) => Output::Index { revision, text: None },
                     Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        let text = String::from_utf8_lossy(&bytes);
+                        let origin = memory_origin::Reader::new(
+                            &root, bound_workspace(tx)?.as_deref(), crate::route_access::of_run(tx, step.run)?);
+                        let text = origin.index(&root, &text);
+                        origin.report(tx, step.run, Some(step.turn))?;
+                        crate::read_projects::note(tx, step.run, origin.projects())?;
                         journal(tx, &reader, &Read { scope: SCOPE, store: "memory", id: "MEMORY".into(), path, bytes }, &commit)?;
                         Output::Index { revision, text: Some(text) }
                     }
                 }
             }
             Source::Pressure => {
-                let (entries, truncated) = read_entries(tx, Some(&reader), &root, "pressure", args.kind.as_deref(), &commit)?;
-                Output::Pressure { revision, entries, truncated }
+                let Entries { rows: entries, truncated, withheld } =
+                    read_entries(tx, step.run, Some(&reader), &root, "pressure", args.kind.as_deref(), &commit)?;
+                Output::Pressure { revision, entries, truncated, from_stricter_projects_not_shown: NonZeroUsize::new(withheld) }
             }
             Source::Tanha => {
-                let (entries, truncated) = read_entries(tx, Some(&reader), &root, "tanha", args.kind.as_deref(), &commit)?;
-                Output::Tanha { revision, entries, truncated }
+                let Entries { rows: entries, truncated, withheld } =
+                    read_entries(tx, step.run, Some(&reader), &root, "tanha", args.kind.as_deref(), &commit)?;
+                Output::Tanha { revision, entries, truncated, from_stricter_projects_not_shown: NonZeroUsize::new(withheld) }
             }
         };
         complete(&output)

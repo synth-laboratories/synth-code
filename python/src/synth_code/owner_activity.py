@@ -8,9 +8,6 @@ from dataclasses import dataclass, replace
 
 from .cells import sanitize_text
 from .job_tray import JobRow, job_title, readable_operation
-from .memory_labels import MEMORY_CHANGE_KINDS, memory_change_text
-from .project_file import ProjectFileRefusal
-from .redact import redact
 
 _MONITOR = {
     ("bind", "active"): "Linked to stream",
@@ -56,6 +53,8 @@ def _operation(value: object) -> str:
         return ""
     if _DAG_OPERATION.fullmatch(value) or _JOB_ID.fullmatch(value):
         return value
+    from .redact import redact
+
     return sanitize_text(redact(value)[0]).strip()
 
 
@@ -103,12 +102,15 @@ _STOP_REFUSED = {"already_finished": "already finished", "replaced": "was replac
 
 
 def _project_file_refused(event: Mapping, data: Mapping, sequence: int) -> OwnerActivity | None:
+    from .project_file import ProjectFileRefusal
+
     file, code = data.get("file"), data.get("code")
     if not isinstance(file, str) or code not in set(ProjectFileRefusal):
         return None
     detail = _details(event, File=file, Reason=code)
     name = sanitize_text(file).strip()
-    return OwnerActivity("Project file", f"{name} not read · {ProjectFileRefusal(code).words}", sequence, detail)
+    heading = "Shared memory" if code == ProjectFileRefusal.ORIGIN_UNREADABLE else "Project file"
+    return OwnerActivity(heading, f"{name} not read · {ProjectFileRefusal(code).words}", sequence, detail)
 
 
 class OwnerActivityProjection:
@@ -141,15 +143,18 @@ class OwnerActivityProjection:
 
     def observe(self, event: Mapping, source_job: JobRow | None = None) -> OwnerActivity | None:
         kind, data, sequence = event["kind"], event["payload"], event["seq"]
-        if kind in MEMORY_CHANGE_KINDS:
-            # A `/memory` change is history: one lasting row per fact, the same in every client
-            # and on reattach. The revision and ids stay in the details.
-            text = memory_change_text(kind, data) if isinstance(data, Mapping) else None
-            if text is None:
-                return None
-            detail = _details(event, Revision=data.get("revision"), Project=data.get("project_id"),
-                              Entry=data.get("entry_id"))
-            return OwnerActivity("Memory", text, sequence, detail)
+        if isinstance(kind, str) and kind.startswith("memory."):
+            from .memory_labels import MEMORY_CHANGE_KINDS, memory_change_text
+
+            if kind in MEMORY_CHANGE_KINDS:
+                # A `/memory` change is history: one lasting row per fact, the same in every client
+                # and on reattach. The revision and ids stay in the details.
+                text = memory_change_text(kind, data) if isinstance(data, Mapping) else None
+                if text is None:
+                    return None
+                detail = _details(event, Revision=data.get("revision"), Project=data.get("project_id"),
+                                  Entry=data.get("entry_id"))
+                return OwnerActivity("Memory", text, sequence, detail)
         if kind == "project_file.refused":
             return _project_file_refused(event, data, sequence)
         if kind == "monitor.control":

@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import hmac
-import shutil
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from synth_code.plugin_runtime.permissions import PermissionEnforcer, RuntimeGrant
+from synth_code.plugin_runtime.permissions import PermissionEnforcer, RuntimeGrant, build_consent_preview
 from synth_code.plugin_sdk import (
-    LocalPluginHost,
     SdkValidationError,
     assert_no_private_sdk_imports,
     compute_plugin_tree_digest,
@@ -20,13 +18,13 @@ from synth_code.plugin_sdk import (
 
 from ._lifecycle_support import (
     ManagedPlugin,
-    UndoEntry,
     apply_staged_edits,
     build_active_plugin_state,
-    capture_bytes,
     cleanup_staged_tree,
-    materialize_bytes,
-    register_revision_grant,
+    materialize_review,
+    prepare_revision_grant,
+    replace_tree,
+    select_undo_entry,
 )
 from .author import (
     generate_plugin_proposal,
@@ -50,6 +48,9 @@ from .models import (
 )
 from .sandbox_test import run_isolated_sandbox_tests
 
+if TYPE_CHECKING:
+    from synth_code.plugin_runtime.confined import ConfinedPluginHost
+
 __all__ = ("ConversationalPluginLifecycle",)
 
 
@@ -62,7 +63,7 @@ class ConversationalPluginLifecycle:
         *,
         session_id: str = "conversational-authoring",
         role: str = "owner",
-        host: LocalPluginHost | None = None,
+        host: ConfinedPluginHost | None = None,
         enforcer: PermissionEnforcer | None = None,
         staging_root: Path | None = None,
     ) -> None:
@@ -70,13 +71,12 @@ class ConversationalPluginLifecycle:
         self.project_root.mkdir(parents=True, exist_ok=True)
         self.session_id = session_id
         self.role = role
-        self._host = host if host is not None else LocalPluginHost()
+        from synth_code.plugin_runtime.confined import ConfinedPluginHost
+
+        self._host = host if host is not None else ConfinedPluginHost()
         self._enforcer = enforcer if enforcer is not None else PermissionEnforcer()
-        self._staging_root = (
-            staging_root.resolve()
-            if staging_root is not None
-            else self.project_root / ".synth" / ".staging" / "plugins"
-        )
+        default = self.project_root / ".synth" / ".staging" / "plugins"
+        self._staging_root = staging_root.resolve() if staging_root is not None else default
         self._proposals: dict[str, ProposalRecord] = {}
         self._staged_grants: dict[str, RuntimeGrant] = {}
         self._managed: dict[str, ManagedPlugin] = {}
@@ -84,7 +84,7 @@ class ConversationalPluginLifecycle:
         self._audit: list[LifecycleAuditEntry] = []
 
     @property
-    def host(self) -> LocalPluginHost:
+    def host(self) -> ConfinedPluginHost:
         return self._host
 
     @property
@@ -430,8 +430,7 @@ class ConversationalPluginLifecycle:
 
         managed = self._managed.get(proposal.plugin_id)
         prior_grant = managed.grant if (managed is not None and not managed.revoked) else None
-        grant, consent_digest = register_revision_grant(
-            self._enforcer,
+        grant, preview = prepare_revision_grant(
             project_root=self.project_root,
             role=self.role,
             session_id=self.session_id,
@@ -440,14 +439,13 @@ class ConversationalPluginLifecycle:
             approved_by=approved_by,
             client=client,
             prior_grant=prior_grant,
-            re_reviewed=bool(prior_grant is not None),
         )
         self._staged_grants[proposal_id] = grant
         receipt = ApprovalReceipt(
             proposal_id=proposal_id,
             plugin_id=packet.plugin_id,
             revision_digest=packet.revision_digest,
-            consent_digest=consent_digest,
+            consent_digest=preview.preview_digest,
             grant_id=grant.grant_id,
             approved_by_client=client,
             approved_by=approved_by,
@@ -504,53 +502,36 @@ class ConversationalPluginLifecycle:
             )
         assert_no_private_sdk_imports(packet.staged_dir, plugin_id=packet.plugin_id)
 
-        grant = self._staged_grants.pop(proposal_id)
-        staged_bytes = capture_bytes(packet.staged_dir)
+        grant = self._staged_grants.get(proposal_id)
+        if grant is None:
+            raise AuthoringError(
+                AuthoringErrorCode.INVALID_STATE_TRANSITION,
+                proposal.plugin_id,
+                f"staged grant missing for proposal {proposal_id!r}",
+            )
         target_dir = packet.target_dir
         existing = self._managed.get(packet.plugin_id)
-
-        if existing is not None:
-            undo_stack = [
-                *existing.undo_stack,
-                UndoEntry(
-                    existed=True,
-                    version=existing.version,
-                    revision_digest=existing.revision_digest,
-                    file_backup=capture_bytes(existing.target_dir),
-                    approved_grants=existing.approved_grants,
-                    manifest=existing.manifest,
-                    grant_id=existing.grant.grant_id,
-                    enabled=existing.enabled,
-                ),
-            ]
-            was_loaded = existing.enabled and not existing.revoked
-            prior_grant_id = existing.grant.grant_id
-        else:
-            undo_stack = [
-                UndoEntry(False, None, None, {}, frozenset(), None, None, False)
-            ]
-            was_loaded = False
-            prior_grant_id = None
-
-        materialize_bytes(target_dir, staged_bytes)
+        was_loaded = existing is not None and existing.enabled and not existing.revoked
+        prior_grant = existing.grant if existing is not None and not existing.revoked else None
         try:
-            if was_loaded:
-                load_receipt = self._host.reload(
-                    packet.plugin_id, approved_grants=approval.approved_capabilities
-                )
-            else:
-                self._host.unload(packet.plugin_id)
-                load_receipt = self._host.load(
-                    target_dir, approved_grants=approval.approved_capabilities
+            with materialize_review(packet, existing) as undo_stack:
+                preview = build_consent_preview(grant.binding, grant.scope, previous=prior_grant)
+                activated_manifest = load_plugin_manifest(target_dir)
+                mount = self._host.reload if was_loaded else self._host.load
+                load_receipt = mount(
+                    packet.plugin_id if was_loaded else target_dir,
+                    approved_grants=approval.approved_capabilities, expected_digest=approval.revision_digest,
+                    before_publish=lambda: self._enforcer.register_grant(
+                        grant, preview=preview, re_reviewed=prior_grant is not None,
+                    ),
                 )
         except SdkValidationError as exc:
             raise AuthoringError(
                 AuthoringErrorCode.VALIDATION_FAILED, packet.plugin_id, f"host activation failed: {exc}"
             ) from exc
 
+        self._staged_grants.pop(proposal_id, None)
         self._enforcer.set_active_package_revision(packet.plugin_id, approval.revision_digest)
-        if prior_grant_id is not None and prior_grant_id != grant.grant_id:
-            self._enforcer.revoke_grant(prior_grant_id, reason="superseded_by_revision_update")
         self._revoked_digests.discard(approval.revision_digest)
 
         self._managed[packet.plugin_id] = ManagedPlugin(
@@ -560,7 +541,7 @@ class ConversationalPluginLifecycle:
             enabled=True,
             revoked=False,
             target_dir=target_dir,
-            manifest=load_plugin_manifest(target_dir),
+            manifest=activated_manifest,
             approved_grants=approval.approved_capabilities,
             grant=grant,
             generation=load_receipt.generation,
@@ -648,7 +629,9 @@ class ConversationalPluginLifecycle:
                 expected=managed.revision_digest,
                 actual=disk_digest,
             )
-        load_receipt = self._host.load(managed.target_dir, approved_grants=managed.approved_grants)
+        load_receipt = self._host.load(
+            managed.target_dir, approved_grants=managed.approved_grants, expected_digest=managed.revision_digest
+        )
         managed.enabled = True
         managed.generation = load_receipt.generation
         self._record_audit(
@@ -672,11 +655,26 @@ class ConversationalPluginLifecycle:
         managed = self._require_managed(plugin_id)
         disposed = self._host.unload(plugin_id)
         self._enforcer.revoke_grant(managed.grant.grant_id, reason=reason)
+        # An approval issued before withdrawal must not reactivate the package.
+        for proposal_id, grant in tuple(self._staged_grants.items()):
+            if grant.binding.package_id == plugin_id:
+                self._enforcer.revoke_grant(grant.grant_id, reason=reason)
+                del self._staged_grants[proposal_id]
+                self._proposals[proposal_id] = replace(
+                    self._proposals[proposal_id], status=ProposalStatus.STAGED, approval_receipt=None,
+                )
         self._revoked_digests.add(managed.revision_digest)
         managed.enabled = False
         managed.revoked = True
+        removed = False
         if remove_files and managed.target_dir.exists():
-            shutil.rmtree(managed.target_dir)
+            try:
+                with replace_tree(managed.target_dir, None, managed.revision_digest):
+                    removed = True
+            except AuthoringError as exc:
+                if exc.code not in (AuthoringErrorCode.DIGEST_MISMATCH, AuthoringErrorCode.VALIDATION_FAILED):
+                    raise
+                reason = f"{reason} (files retained after local changes)"
         receipt = RevocationReceipt(
             plugin_id=plugin_id,
             revoked_digest=managed.revision_digest,
@@ -684,7 +682,7 @@ class ConversationalPluginLifecycle:
             disposed_hooks=disposed,
             revoked_by_client=client,
             reason=reason,
-            files_removed=remove_files,
+            files_removed=removed,
         )
         self._record_audit(
             "revoke",
@@ -698,31 +696,19 @@ class ConversationalPluginLifecycle:
     def undo(self, plugin_id: str, *, client: ClientOrigin) -> UndoReceipt:
         """Restore the prior non-revoked revision & hooks, or cleanly remove an initial install."""
         managed = self._require_managed(plugin_id)
-        if not managed.undo_stack:
+        if managed.revoked or managed.revision_digest in self._revoked_digests:
             raise AuthoringError(
-                AuthoringErrorCode.UNDO_UNAVAILABLE, plugin_id, "no previous revision available to undo"
+                AuthoringErrorCode.REVOKED,
+                plugin_id,
+                "revoked plugin cannot be undone or resurrected without fresh review and approval",
             )
         from_digest = managed.revision_digest
-        target_entry: UndoEntry | None = None
-        while managed.undo_stack:
-            candidate = managed.undo_stack.pop()
-            if candidate.existed and candidate.revision_digest in self._revoked_digests:
-                continue
-            target_entry = candidate
-            break
-        if target_entry is None:
-            raise AuthoringError(
-                AuthoringErrorCode.UNDO_UNAVAILABLE,
-                plugin_id,
-                "no non-revoked previous revision available to undo",
-            )
-
-        self._host.unload(plugin_id)
-        self._enforcer.revoke_grant(managed.grant.grant_id, reason="undone_to_prior_revision")
+        index, target_entry = select_undo_entry(managed, self._revoked_digests)
 
         if not target_entry.existed:
-            if managed.target_dir.exists():
-                shutil.rmtree(managed.target_dir)
+            with replace_tree(managed.target_dir, None, from_digest):
+                self._host.unload(plugin_id)
+                self._enforcer.revoke_grant(managed.grant.grant_id, reason="undone_to_prior_revision")
             del self._managed[plugin_id]
             self._record_audit(
                 "undo",
@@ -742,30 +728,24 @@ class ConversationalPluginLifecycle:
             )
 
         assert target_entry.revision_digest is not None and target_entry.manifest is not None
-        materialize_bytes(managed.target_dir, target_entry.file_backup)
-        restored_digest = compute_plugin_tree_digest(managed.target_dir)
-        if not hmac.compare_digest(restored_digest, target_entry.revision_digest):
-            raise AuthoringError(
-                AuthoringErrorCode.DIGEST_MISMATCH,
-                plugin_id,
-                "restored undo snapshot digest mismatch",
-                expected=target_entry.revision_digest,
-                actual=restored_digest,
+        restored_digest = target_entry.revision_digest
+        with replace_tree(managed.target_dir, target_entry.file_backup, from_digest):
+            if compute_plugin_tree_digest(managed.target_dir) != restored_digest:
+                raise AuthoringError(AuthoringErrorCode.DIGEST_MISMATCH, plugin_id, "restored undo snapshot changed")
+            restored_grant, preview = prepare_revision_grant(
+                project_root=self.project_root, role=self.role, session_id=self.session_id,
+                manifest=target_entry.manifest, revision_digest=restored_digest, approved_by="undo",
+                client=client, prior_grant=managed.grant,
             )
-
-        load_receipt = self._host.load(managed.target_dir, approved_grants=target_entry.approved_grants)
-        restored_grant, _ = register_revision_grant(
-            self._enforcer,
-            project_root=self.project_root,
-            role=self.role,
-            session_id=self.session_id,
-            manifest=target_entry.manifest,
-            revision_digest=restored_digest,
-            approved_by="undo",
-            client=client,
-            prior_grant=None,
-            re_reviewed=True,
-        )
+            mount = self._host.reload if managed.enabled else self._host.load
+            load_receipt = mount(
+                plugin_id if managed.enabled else managed.target_dir,
+                approved_grants=target_entry.approved_grants, expected_digest=restored_digest,
+                before_publish=lambda: self._enforcer.register_grant(
+                    restored_grant, preview=preview, re_reviewed=True,
+                ),
+            )
+        del managed.undo_stack[index:]
         self._enforcer.set_active_package_revision(plugin_id, restored_digest)
 
         managed.version = load_receipt.version

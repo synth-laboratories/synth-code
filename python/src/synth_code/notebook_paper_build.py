@@ -229,7 +229,7 @@ def _tools(engine: str = "pdflatex") -> tuple[Path, dict[str, Path]]:
 def _latexmk_args(engine: str, job: str, root: str) -> list[str]:
     if engine not in ALLOWED_ENGINES:
         raise PaperError(f"unsupported TeX engine: {engine!r}")
-    common = f"{engine} -no-shell-escape -interaction=nonstopmode -file-line-error -halt-on-error %O %S"
+    common = f"{engine} -no-shell-escape -interaction=nonstopmode -file-line-error -halt-on-error -synctex=1 %O %S"
     if engine == "pdflatex":
         return ["-norc", "-pdf", "-bibtex", "-synctex=1", "-jobname=" + job, "-pdflatex=" + common, root]
     if engine == "xelatex":
@@ -582,6 +582,7 @@ def build(project: NotebookProject, state: Path, params: dict) -> dict:
             state="cancelled" if str(exc) == "cancelled" else "failed", diagnostics=[str(exc)]
         )
     finally:
+        raw_log: str | None = None
         if (run / "diagnostics.log").is_file():
             receipt["log"] = str(run / "diagnostics.log")
             # latexmk reports first-pass reference warnings even when a later
@@ -595,11 +596,14 @@ def build(project: NotebookProject, state: Path, params: dict) -> dict:
                 else run / "diagnostics.log"
             )
             with report.open("rb") as stream:
-                raw = stream.read(_LIMIT).decode("utf-8", errors="replace")
-            transcript = read_transcript(raw, selected["inputs"], selected["root"])
+                raw_log = stream.read(_LIMIT).decode("utf-8", errors="replace")
+            transcript = read_transcript(raw_log, selected["inputs"], selected["root"])
             receipt["diagnostics"].extend(transcript.diagnostics)
             receipt["locations"].extend(item.to_dict() for item in transcript.findings)
         _private_json(run / "receipt.json", receipt)
+        from .notebook_paper_prism import record_build_outcome
+
+        record_build_outcome(project, state, receipt, log_text=raw_log)
     return _status(project, receipt)
 
 

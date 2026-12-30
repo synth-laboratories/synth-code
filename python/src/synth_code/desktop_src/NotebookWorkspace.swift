@@ -13,6 +13,10 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
   let notebook = NSView()
   let notebookContent = NSView()
   let besideView = NotebookBesideStack()
+  /// The days before today, under today.
+  let daysView = NotebookBesideStack(isWhole: true)
+  var earlier = NotebookEarlierDays()
+  var writers = NotebookAuthorsView()
   /// The main page, for a page that is open beside it.
   weak var host: NotebookWorkspace?
   let inspectorHost = NSView()
@@ -20,16 +24,20 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
   let sidebarResizeHandle = NotebookResizeHandle(label: "Resize sidebar")
   let projectTree = NotebookProjectTree()
   let account = NotebookAccountPlace()
+  let chrome = NotebookChrome()
+  let deskStatus = NSTextField(labelWithString: "")
   lazy var treeButton = NSButton(
     image: NSImage(
       systemSymbolName: "sidebar.left",
       accessibilityDescription: "Toggle project sidebar") ?? NSImage(),
     target: self,
     action: #selector(toggleTree))
+  let newThreadButton = NSButton()
   var treeEnabled = false
   var treeOverlayRequested = false
   var needsSplitApply = true
   var onModeChanged: ((NotebookMode) -> Void)?
+  var onAgentsChosen: (() -> Void)?
   /// The text had the keyboard when Agents covered it.
   private var editorAwaitsKeyboard = false
   var onInspectorHidden: (() -> Void)?
@@ -45,8 +53,7 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     return button
   }()
   lazy var captureButton = NSButton(title: "Capture", target: self, action: #selector(quickCapture))
-  lazy var inspectorButton = NotebookToggleButton(
-    title: "Inspector", target: self, action: #selector(toggleInspector))
+  lazy var inspectorButton = NotebookToggleButton(title: "Inspector", target: self, action: #selector(toggleInspector))
   lazy var openButton = NotebookPlainButton(title: "Open", target: self, action: #selector(openProject))
   lazy var createButton = NotebookPlainButton(title: "New", target: self, action: #selector(createProject))
   lazy var pagesButton = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -73,6 +80,7 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
   let editor = NotebookBlockTextView()
   let editorScroll = NSScrollView()
   lazy var todayButton = NotebookPlainButton(title: "Today", target: self, action: #selector(today))
+  lazy var claimsButton = NotebookPlainButton(title: "", target: self, action: #selector(showClaims))
   lazy var appendButton = NotebookPlainButton(title: "Block", target: self, action: #selector(appendAction))
   lazy var saveButton = NotebookPlainButton(title: "Save", target: self, action: #selector(save))
   lazy var promoteButton = NotebookPlainButton(title: "Question", target: self, action: #selector(promote))
@@ -81,11 +89,12 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
   private(set) var mode: NotebookMode = .agents
   private(set) var project: String?
   var state = NotebookViewState()
-  var response: NotebookResponse? { didSet { indexBlocks(); tellOthers() } }
+  var response: NotebookResponse? { didSet { indexBlocks(); tellOthers(); syncReferencedHighlightsAfterResponse(); askAuthors() } }
   var tasks: [String: NotebookTask] = [:]
   var visibleBlocks: [NotebookBlock] = []
   var blockDepth: [String: Int] = [:]
   var branchIDs = Set<String>()
+  var descendantCounts: [String: Int] = [:]
   var selectedBlockIDs = Set<String>()
   var onOpenThread: ((String, String) -> Void)?
   var onInlineTaskAction: ((String, NotebookTask) -> Void)?
@@ -114,6 +123,7 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
   let railDivider = NSView()
   let railTitle = NSTextField(labelWithString: "Pages")
   let contextLine = NSTextField(labelWithString: "")
+  let zoomPath = NotebookZoomPath()
   let tools = NSView()
   var matches: [NotebookMatch]?
   /// What the results are of: the words searched for, or the kind of links.
@@ -147,6 +157,14 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
   var onAddToChat: ((NotebookQuote) -> Void)? {
     didSet { family.forEach { $0.nameAsk() } }
   }
+  /// Direct callback for referencing a selected text span as a chip in the chat composer.
+  var onQuoteTextRegion: ((NotebookTextRegion) -> Void)?
+  /// Text regions currently attached to the chat composer; kept highlighted persistently.
+  var referencedTextRegions: [NotebookTextRegion] = []
+  var pendingRevealTextRegion: NotebookTextRegion?
+  var hasAppliedEditorRegionHighlights = false
+  /// The pasteboard type of words from the conversation, where there is one beside the notebook.
+  var answerType: NSPasteboard.PasteboardType?
 
   var onProjectReady: ((String, String) -> Void)?
 
@@ -186,33 +204,12 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     remember()
   }
 
-  func bindTree(_ recent: [NotebookRecentProject]) {
+  func bindTree(_ recent: [NotebookRecentProject], bound: Bool = true) {
     treeEnabled = true
-    projectTree.bind(recent, folds: state.foldedGroups ?? [])
+    projectTree.bind(recent, folds: state.foldedGroups ?? [], bound: bound)
     projectTree.mode = mode
     treeOverlayRequested = false
     needsLayout = true
-  }
-
-  func focusTree() {
-    guard treeEnabled, !editor.hasMarkedText() else { return }
-    if projectTree.isHidden { toggleTree() }
-    layoutSubtreeIfNeeded()
-    projectTree.focusCurrent()
-  }
-
-  @objc func toggleTree() {
-    guard treeEnabled else { return }
-    if projectTree.isHidden {
-      state.sidebarHidden = false
-      treeOverlayRequested = true
-    } else {
-      state.sidebarHidden = !projectTree.isOverlay
-      treeOverlayRequested = false
-    }
-    needsLayout = true
-    syncLayoutCollapsePreferences()
-    remember()
   }
 
   func navigate(pageID: String, blockID: String? = nil) {
@@ -251,8 +248,9 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
   var pendingQuickCapture = false
   var pendingQuestionDetails = false
   var slashAnchor: NSRange?
+  let images = NotebookPageImages()
 
-  var onRequest: ((NotebookRequest, @escaping (Result<NotebookResponse, Error>) -> Void) -> Void)? {
+  var onRequest: ((NotebookRequest, @escaping @MainActor @Sendable (Result<NotebookResponse, Error>) -> Void) -> Void)? {
     didSet { loadIfNeeded() }
   }
 
@@ -260,7 +258,9 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     self.agents = agents
     self.defaults = defaults
     super.init(frame: .zero)
+    chrome.attach(self)
     modes.selectedSegment = 0
+    modes.selectedSegmentBezelColor = NSColor(srgbRed: 0.04, green: 0.39, blue: 0.33, alpha: 1)
     modes.target = self
     modes.action = #selector(modeControlChanged)
     modes.setAccessibilityLabel("Workspace mode")
@@ -287,11 +287,15 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
       self?.setSidebarWidth(x)
     }
     sidebarResizeHandle.onDoubleClick = { [weak self] in self?.resetSidebarWidth() }
-    treeButton.isBordered = false
-    treeButton.contentTintColor = NotebookWorkspace.quiet
-    treeButton.setAccessibilityLabel("Toggle project sidebar")
-    treeButton.isHidden = true
-    addSubview(treeButton)
+    addSubview(chrome)
+    chrome.isHidden = true
+    deskStatus.isHidden = true
+    deskStatus.font = .systemFont(ofSize: 11)
+    deskStatus.lineBreakMode = .byTruncatingTail
+    deskStatus.textColor = Self.quiet
+    deskStatus.setAccessibilityIdentifier("workspace.status")
+    addSubview(deskStatus)
+    prepareNavigationButtons()
     projectTree.onFolds = { [weak self] keys in self?.state.foldedGroups = keys; self?.remember() }
     projectTree.onEscape = { [weak self] in
       self?.treeOverlayRequested = false
@@ -319,11 +323,18 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     pagesButton.setAccessibilityLabel("Notebook pages")
     backButton.setAccessibilityLabel("Previous notebook page")
     forwardButton.setAccessibilityLabel("Next notebook page")
-    for button in [
+    [
       openButton, createButton, inspectorButton, inboxButton, captureButton, newPageButton,
       backButton, forwardButton, moreButton, askButton,
-    ] {
-      button.bezelStyle = .rounded
+    ].forEach { $0.bezelStyle = .rounded }
+    // Two quiet words beside the views. A ground shows under the pointer and while the inspector is open.
+    for (button, symbol) in [(captureButton, "tray.and.arrow.down"), (inspectorButton, "info.circle")] {
+      button.bezelStyle = .accessoryBar
+      button.showsBorderOnlyWhileMouseInside = true
+      button.font = .systemFont(ofSize: 13)
+      button.contentTintColor = Self.text  // This style dims the label color of the system as if the button were off.
+      button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: button.title)
+      button.toolTip = button.title
     }
     appendButton.setAccessibilityLabel("New notebook block")
     discardButton.setAccessibilityLabel("Discard notebook draft")
@@ -351,10 +362,10 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     table.usesAlternatingRowBackgroundColors = false
     table.selectionHighlightStyle = .none
     table.allowsMultipleSelection = true
-    table.registerForDraggedTypes([Self.blockDragType])
+    registerDrops()
     table.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
     table.onMenu = { [weak self] row in self?.lineMenu(row: row) }
-    editor.onMenu = { [weak self] menu in self?.chatMenu(over: menu) ?? menu }
+    editor.onMenu = { [weak self] menu in self?.editorContextMenu(over: menu) ?? menu }
     table.onKeyDown = { [weak self] event in self?.handleOutlineTableKey(event) ?? false }
     table.style = .plain
     table.backgroundColor = .clear
@@ -396,11 +407,11 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
       width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
     editor.delegate = self
     editor.onLeave = { [weak self] in self?.editorLostKeyboard() }
-    editor.onPaste = { [weak self] pasteboard in
-      self?.handleEditorPaste(pasteboard) ?? false
-    }
-    editor.onHeldKey = { [weak self] event in self?.takesKey(event) ?? false }
+    editor.onPaste = { [weak self] pasteboard in self?.handleEditorPaste(pasteboard) ?? false }
+    followCopies()
+    followInput()
     table.onPress = { [weak self] point in self?.holdPress(point) ?? false }
+    images.onLoaded = { [weak self] in self?.redrawRows() }
     editor.setAccessibilityLabel("Notebook block text")
     editorScroll.documentView = editor
     editorScroll.hasVerticalScroller = true
@@ -425,10 +436,10 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
       name: NSView.boundsDidChangeNotification,
       object: editorScroll.contentView)
     for view in [
-      rail, railDivider, railTitle, contextLine, tools, heading, projectTitle, status, search,
+      rail, railDivider, railTitle, contextLine, zoomPath, tools, heading, projectTitle, status, search,
       pageScroll, tableScroll, todayButton, appendButton, saveButton, promoteButton, discardButton,
       openButton, createButton, pagesButton, newPageButton, backButton, forwardButton,
-      moreButton, askButton,
+      moreButton, askButton, claimsButton,
     ] as [NSView] {
       notebookContent.addSubview(view)
     }
@@ -467,7 +478,7 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     putWaitingAside()
     saveDraft()
     remember()
-    besideView.keep([], leaves: true)
+    for stack in stacks { stack.keep([], leaves: true) }
     saving = NotebookSaving(pace: saving.pace)
     generation = UUID()
     requestToken = nil
@@ -493,6 +504,7 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     pendingQuickCapture = false
     pendingToday = false
     slashAnchor = nil
+    images.forget()
     updating = true
     state = NotebookViewState()
     unread = false
@@ -520,8 +532,10 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     table.reloadData()
     restoreSelection()
     updating = false
+    // Going to Split closes the inspector where there is little room. The person had opened it again.
+    let inspected = state.inspectorVisible ?? false
     setMode(state.mode)
-    setInspectorVisible(state.inspectorVisible ?? false)
+    setInspectorVisible(inspected)
     refreshControls()
     notifySelection()
   }
@@ -566,7 +580,7 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
   }
 
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    if let answer = besideView.answer(event) { return answer }
+    if let answer = besideView.answer(event) ?? daysView.answer(event) { return answer }
     if treeEnabled, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
       event.charactersIgnoringModifiers == "0"
     {
@@ -655,12 +669,6 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
       restoreRevision(undo: false)
       return true
     }
-    if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
-      event.charactersIgnoringModifiers?.lowercased() == "k"
-    {
-      onResearchAction?("palette", currentSelection)
-      return onResearchAction != nil
-    }
     if mode != .agents, onAddToChat != nil,
       event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
       event.charactersIgnoringModifiers?.lowercased() == "l"
@@ -670,9 +678,9 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     }
     if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command, .option] {
       switch (event.charactersIgnoringModifiers, event.keyCode) {
-      case ("1", _), (_, 18): setMode(.agents); return true
-      case ("2", _), (_, 19): setMode(.notebook); return true
-      case ("3", _), (_, 20): setMode(.split); return true
+      case ("1", _), (_, 18): choose(.agents); return true
+      case ("2", _), (_, 19): choose(.notebook); return true
+      case ("3", _), (_, 20): choose(.split); return true
       default: break
       }
     }
@@ -732,6 +740,7 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
   func remember() {
     guard let project, !updating else { return }
     state.draft = editor.string
+    settleCopies()
     state.selectionLocation = editor.selectedRange().location
     state.selectionLength = editor.selectedRange().length
     state.editorOffset = Double(editorScroll.contentView.bounds.minY)
@@ -740,7 +749,9 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
       if closingTab == nil { snapshotTab() }
     }
     do {
-      let data = try JSONEncoder().encode(state)
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys]
+      let data = try encoder.encode(state)
       defaults.set(data, forKey: stateKey(project))
     } catch {
       status.stringValue = "Notebook view state unavailable"
@@ -756,22 +767,12 @@ final class NotebookWorkspace: NSView, NSTableViewDataSource, NSTableViewDelegat
     }
   }
 
-  func restoreSelection() {
-    let count = (editor.string as NSString).length
-    let location = min(count, max(0, state.selectionLocation))
-    editor.setSelectedRange(
-      NSRange(
-        location: location,
-        length: min(count - location, max(0, state.selectionLength))))
-    editorScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, state.editorOffset)))
-  }
-
-  @objc private func scrollChanged() { remember() }
+  @objc private func scrollChanged() { remember(); showEarlierDays() }
 
   func loadIfNeeded(rereads: Bool = false) {
     guard needsLoad || rereads, mode != .agents, onRequest != nil, !busy else { return }
     needsLoad = false
-    request(state.pageID == nil ? "today" : "page", pageID: state.pageID)
+    reload()
   }
 
   @objc private func find() {

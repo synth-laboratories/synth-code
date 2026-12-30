@@ -120,7 +120,9 @@ fn owner_pause_cancels_only_queued_monitor_wakes_and_lets_admitted_work_finish()
             monitor_fact_seq: None, revision_fact_seq: None, evidence_revision: None,
             supersedes_wake_seq: None, evidence_ref: None, edit_cause_seq: None, disposition_resolved: None,
         };
-        fire_monitor_with_input(&tx, RUN, &monitor.owner_role, &monitor.id, payload, 20)?.1.context("queued wake")
+        fire_monitor_with_input(&tx, RUN, &monitor.owner_role, &monitor.id, payload, 20)?
+            .and_then(|(_, input_id)| input_id)
+            .context("queued wake")
     };
     assert_eq!(store::create(&tx, RUN, &monitor)?, Ok(()));
     let expected = store::control_identity(&tx, RUN, &monitor.id)?.context("linked monitor")?;

@@ -3,7 +3,6 @@
 use super::*;
 use crate::monitors::model::{ObservationRefused, ProbeObservationError, SourceStatus};
 use crate::monitors::store::{Approval, ProbeApprovalPin};
-use std::fs::Permissions;
 use std::os::unix::fs::symlink;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -324,6 +323,32 @@ fn secret_env_vars_are_stripped_inside_probe_process() {
     assert_eq!(sh_reading.observation.counts.get("sh_clean"), Some(&1));
 }
 
+/// Like a command: a connected pair, no named socket, also in the project that the probe reads.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_probe_makes_no_unix_socket() {
+    let tw = TempWorkspace::new("sockets");
+    let _open = std::os::unix::net::UnixListener::bind(tw.workspace.join("s.sock")).unwrap();
+    tw.write(
+        "sockets.py",
+        r#"import json, os, socket
+def works(act):
+    try: act()
+    except OSError: return 0
+    return 1
+def reach(): socket.socket(socket.AF_UNIX).connect("s.sock")
+seen = int(os.path.exists("s.sock"))
+print(json.dumps({"counts": {"seen": seen, "reached": works(reach), "pair": works(socket.socketpair)}}))
+"#,
+    );
+    let cmd = "python3 sockets.py";
+    let pin = approved_pin(cmd, &tw.workspace);
+    let auth = ProbeAuth { approval: Approval::Approved, pin: Some(&pin) };
+    let counts = run_probe(cmd, auth, &ProbeRunnerConfig::new(tw.workspace.clone()), 7).unwrap().observation.counts;
+    let count = |name: &str| counts.get(name).copied();
+    assert_eq!((count("seen"), count("reached"), count("pair")), (Some(1), Some(0), Some(1)));
+}
+
 #[test]
 fn sandbox_denies_workspace_write_tmpdir_write_outside_read_and_network() {
     let tw = TempWorkspace::new("sandbox-ro");
@@ -380,20 +405,21 @@ printf '%s' '{{"status":"running","fields":{{"queue":7}}}}'
 #[test]
 fn direct_executable_workspace_script_runs_sandboxed_and_pins_digest() {
     let tw = TempWorkspace::new("direct-exec");
-    let script = tw.write(
-        "probes/check.sh",
-        "#!/bin/sh\nprintf '{\"status\":\"finished\",\"fields\":{\"ok\":1}}'\n",
-    );
-    fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(tw.workspace.join("probes")).unwrap();
+    let text = "#!/bin/sh\nprintf '{\"status\":\"finished\",\"fields\":{\"ok\":1}}'\n";
+    crate::test_program::write_program(&tw.workspace.join("probes/check.sh"), text).unwrap();
     let cmd = "./probes/check.sh";
     let pin = approved_pin(cmd, &tw.workspace);
+    let mut cfg = ProbeRunnerConfig::new(tw.workspace.clone());
+    // The time limit has its own test; a busy computer starts the sandbox slowly.
+    cfg.timeout = Duration::from_secs(60);
     let reading = run_probe(
         cmd,
         ProbeAuth {
             approval: Approval::Approved,
             pin: Some(&pin),
         },
-        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        &cfg,
         50,
     )
     .unwrap();
@@ -410,7 +436,7 @@ fn direct_executable_workspace_script_runs_sandboxed_and_pins_digest() {
             approval: Approval::Approved,
             pin: Some(&pin),
         },
-        &ProbeRunnerConfig::new(tw.workspace.clone()),
+        &cfg,
         60,
     );
     assert!(matches!(

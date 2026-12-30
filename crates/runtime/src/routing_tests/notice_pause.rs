@@ -48,7 +48,8 @@ fn job_fails(db: &mut Connection) -> Result<String> {
 fn signal(db: &mut Connection, words: &str) -> Result<String> {
     let tx = db.transaction()?;
     let cause: i64 = tx.query_row("SELECT max(seq) FROM events WHERE run=?", [RUN], |row| row.get(0))?;
-    let fired = crate::wakes::fire_automation(&tx, RUN, "core", "signal:test", cause, 1, json!({"message":words}))?;
+    let fired = crate::wakes::fire_automation(&tx, RUN, "core", "signal:test", cause, 1, json!({"message":words}))?
+        .context("automation wake unexpectedly skipped")?;
     tx.commit()?;
     Ok(format!("{}{}", crate::wakes::WOKEN_INPUT_PREFIX, fired.seq))
 }

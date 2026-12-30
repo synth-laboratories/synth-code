@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -14,12 +12,14 @@ from threading import Event
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from . import edition, native, runtimes
+from . import edition
 from .client import Client, Rejected
+from .labels import refusal_words
 from .limits import LIMITS
-from .side_panel import ADVISOR_AGENT, profile_side_agents
+from .runtime_refusal import RuntimeUnreachable
 
 if TYPE_CHECKING:
+    from . import runtimes
     from .advisor_sandbox import Launch
 
 
@@ -29,7 +29,9 @@ def state_key(workspace: Path) -> str:
 
 
 def state_for(workspace):
-    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "synth-code" / state_key(workspace)
+    raw_state_home = (os.environ.get("XDG_STATE_HOME") or "").strip()
+    base = Path(raw_state_home).expanduser() if raw_state_home else Path.home() / ".local/state"
+    return base / "synth-code" / state_key(workspace)
 
 
 def daemon_command():
@@ -38,6 +40,8 @@ def daemon_command():
 
 def expected_runtime_sha256(state: Path) -> str:
     """Identity of the runtime ``daemon_command`` launches; a launcher replaces both together."""
+    from . import native
+
     return native.installed_runtime().sha256
 
 
@@ -66,6 +70,16 @@ def check_runtime_identity(state: Path, status: dict, expected: str) -> None:
     actual = status.get("runtimeSha256")
     if actual != expected:
         raise RuntimeIdentityMismatch(state, expected, actual)
+
+
+class RuntimeHeld(Rejected):
+    """The runtime of another version serves this state, and it may not be stopped now."""
+
+    def __init__(self, held: runtimes.HeldBy, state: Path):
+        super().__init__(held.value, refusal={
+            "code": held.value, "stage": "attach", "retryable": True, "ids": {"state": str(state)},
+            "detail": refusal_words(held.value), "hint": "synth-code runtimes",
+        })
 
 
 # The folder in a state directory whose runtime may only start closed off (`advisor_sandbox`).
@@ -116,6 +130,8 @@ def connect_runtime(client, target, sandbox: Launch | None = None):
         check_runtime_identity(client.state, status, expected_runtime)
 
     def spawn():
+        import subprocess
+
         from .rex_protocol import scrub_osc7577_env
 
         _admit_spawn(client.state, sandbox)
@@ -131,6 +147,8 @@ def connect_runtime(client, target, sandbox: Launch | None = None):
             )
 
     def start():
+        from . import runtimes
+
         _await_daemon(spawn, describe, client.state)
         runtimes.record_served_folder(client.state, target)
 
@@ -141,9 +159,24 @@ def connect_runtime(client, target, sandbox: Launch | None = None):
     except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
         # A reset means the runtime exited idle (SYN-6658) as this client connected.
         start()
+    except RuntimeIdentityMismatch as other:
+        # The version before an update stays for a while after its last client. With nothing to hold it, it gives way.
+        if sandbox is not None:
+            raise
+        from . import runtimes
+
+        client.drop_connection()
+        held = runtimes.stop_other_version(client.state)
+        if held is runtimes.HeldBy.CLIENT:
+            raise
+        if held is not None:
+            raise RuntimeHeld(held, client.state) from other
+        start()
     except Rejected as failed:
         if (failed.fault or {}).get("code") != "command_failed":
             raise
+        from . import runtimes
+
         if not runtimes.stop_if_folder_replaced(client.state, target):
             raise
         client.drop_connection()
@@ -156,10 +189,28 @@ def connect(client, target, profile, *, require_capability=None):
         raise ValueError("incompatible_runtime")
     client.send("start")
     if client.send("snapshot")["profile"] is None:
-        configure_new_run(client, profile)
+        core = None
+        if require_capability is None and getattr(client, "run", "").startswith("code-"):
+            core = _desktop_core_choice(client, target, profile)
+        configure_new_run(client, profile, initial_core=core)
 
 
-def configure_new_run(client, profile):
+def _desktop_core_choice(client: Client, workspace: Path, profile: dict) -> dict[str, str] | None:
+    """Return the same saved choice as the draft picker, scoped to the desktop's own journal."""
+    from .companion.recorded_threads import CONVERSATION_RUN
+    from .companion.session_save_state import desktop_chatgpt_target
+
+    if not CONVERSATION_RUN.fullmatch(client.run) or client.state != state_for(workspace):
+        return None
+    provider = profile["core"]
+    saved = desktop_chatgpt_target(workspace, provider)
+    if saved is None:
+        return None
+    model, effort = saved
+    return {"provider": provider, "model": model, "effort": effort}
+
+
+def configure_new_run(client, profile, *, initial_core: dict[str, str] | None = None):
     """Commit the starter profile and its saved model overrides together."""
     from .side_agents_preference import saved_side_models_for
 
@@ -168,9 +219,12 @@ def configure_new_run(client, profile):
         for binding in saved_side_models_for(client.state)
         if binding.provider == profile.get("side")
     ]
+    initial = {}
     if bindings:
-        return client.send("configure", profile=profile, initial_side_models=bindings)
-    return client.send("configure", profile=profile)
+        initial["initial_side_models"] = bindings
+    if initial_core:
+        initial["initial_core_model"] = initial_core
+    return client.send("configure", profile=profile, **initial)
 
 
 DAEMON_STARTUP_TIMEOUT_SECONDS = LIMITS.daemon_startup_timeout_seconds
@@ -179,6 +233,8 @@ DAEMON_CONNECT_RETRY_SECONDS = LIMITS.daemon_connect_retry_seconds
 
 def _writer_held(state):
     """Report whether a live daemon holds this state's writer lock."""
+    import fcntl
+
     try:
         descriptor = os.open(state / "writer.lock", os.O_RDONLY)
     except FileNotFoundError:
@@ -226,6 +282,8 @@ def _await_daemon(spawn, describe, state):
                 break
             interval = min(DAEMON_CONNECT_RETRY_SECONDS, remaining)
             if proc.poll() is None:
+                import subprocess
+
                 try:
                     proc.wait(timeout=interval)
                 except subprocess.TimeoutExpired:
@@ -264,6 +322,7 @@ def starter():
 
 USER_MESSAGE_BYTES_MAX = LIMITS.user_message_bytes_max
 INPUT_COMPLETION_TIMEOUT_SECONDS = LIMITS.input_completion_timeout_seconds
+RUNTIME_ABSENCE_SECONDS = LIMITS.runtime_absence_seconds
 
 
 def validate_message(text):
@@ -278,11 +337,16 @@ def validate_message(text):
 def message(
     client: Client, role: str, text: str, identity: str | None = None, *, cause: int | None = None
 ) -> dict:
+    from .side_panel import ADVISOR_AGENT, profile_side_agents
+
     role = {"agent": "core", "side-agent": "side"}.get(role, role)
     if role in ("side", ADVISOR_AGENT) and not edition.feature_available(edition.Feature.MULTI_AGENT):
         raise edition.EditionUnavailable(edition.Feature.MULTI_AGENT)
     identity = identity or uuid4().hex
     validate_message(text)
+    from .core_accounts import require_account
+
+    require_account()
     if role == ADVISOR_AGENT:
         # The advisor a profile configures takes input as `side`; one that is only an agent keeps its name.
         role = profile_side_agents(client.send("owner_view").get("profile") or {}).get(role, role)
@@ -293,7 +357,26 @@ def message(
     return _await_input_result(client, identity, receipt["seq"])
 
 
-def _await_input_result(client: Client, identity: str, after: int) -> dict:
+def _runtime_gone(client: Client, identity: str, seconds: float, error: RuntimeUnreachable) -> Rejected:
+    """The refusal for a request whose runtime ended before its turn did."""
+    return Rejected(
+        f"No runtime for input {identity}",
+        refusal={
+            "code": error.code.value,
+            "stage": "turn",
+            "retryable": False,
+            "in_doubt": True,
+            "ids": {"run": client.run, "input": identity},
+            "detail": f"The runtime ended before the turn did, and none started again within {seconds:g} seconds. "
+                      "The model may have received the request.",
+            "hint": f"{error.hint}, then read how the turn ended with `synth-code trace`",
+        },
+    )
+
+
+def _await_input_result(
+    client: Client, identity: str, after: int, *, absence_seconds: float = RUNTIME_ABSENCE_SECONDS,
+) -> dict:
     receipt = _input_receipt(client, identity)
     if receipt["result"] is not None:
         return receipt["result"]
@@ -302,6 +385,7 @@ def _await_input_result(client: Client, identity: str, after: int) -> dict:
     turns = {identity, receipt["input"].get("turn")}
     ready = Event()
     deadline = time.monotonic() + INPUT_COMPLETION_TIMEOUT_SECONDS
+    absent_since: float | None = None
     # A side-agent command can share the terminal's Client, which already
     # owns its subscription. A separate socket keeps both subscriptions live.
     with (
@@ -313,6 +397,14 @@ def _await_input_result(client: Client, identity: str, after: int) -> dict:
             for frame in changes.drain():
                 if frame["type"] == "refused":
                     raise frame["error"]
+                if frame["type"] == "disconnected":
+                    # The subscription tries again by itself, at least every client_reconnect_backoff_max_seconds.
+                    if isinstance(error := frame["error"], RuntimeUnreachable):
+                        absent_since = time.monotonic() if absent_since is None else absent_since
+                        if time.monotonic() - absent_since >= absence_seconds:
+                            raise _runtime_gone(client, identity, absence_seconds, error) from error
+                    continue
+                absent_since = None
                 if frame["type"] != "event":
                     continue
                 event = frame["event"]
@@ -467,7 +559,7 @@ def project_step_hooks(
     recall_max_tokens: int | None = None,
 ):
     """Create fresh per-session runtime hooks bound to one project's preferences and recall."""
-    from .provider_runtime_hooks import ProjectContextConfig, ProviderStepRuntimeHooks
+    from .provider_runtime_hooks import ProjectContextConfig, ProviderStepRuntimeHooks, session_events
 
     max_bytes = LIMITS.memory_index_bytes_max if recall_max_bytes is None else recall_max_bytes
     max_tokens = max_bytes // 4 if recall_max_tokens is None else recall_max_tokens
@@ -484,7 +576,7 @@ def project_step_hooks(
         recall_max_bytes=max_bytes,
         recall_max_tokens=max_tokens,
     )
-    return ProviderStepRuntimeHooks(project_context=config)
+    return ProviderStepRuntimeHooks(project_context=config, next_turn=session_events(config))
 
 
 def revoke_project_recall(

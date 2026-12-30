@@ -159,6 +159,9 @@ class ComposerDelivery:
             raise ValueError(f"Pending input count {len(saved)} exceeds {MAX_PENDING}")
         entries = [AuthoredInput(**entry) for entry in saved]
         self.waiting = deque(entry for entry in entries if not entry.failed)
+        # Saved inputs can include an outstanding send. The snapshot cannot
+        # distinguish that case from a prompt that never left the terminal.
+        self._unconfirmed = {entry.identity for entry in self.waiting}
         self.failed: list[AuthoredInput] = [entry for entry in entries if entry.failed]
         self.submit = submit
         self.active: Future | None = None
@@ -186,6 +189,8 @@ class ComposerDelivery:
         freshly typed prompt; the authored target is stale by the time the owner retries.
         """
         entry = self._take_failed(identity)
+        if entry.failure_reason is FailureReason.RETRIES_EXHAUSTED:
+            self._unconfirmed.add(identity)
         self.waiting.append(AuthoredInput(entry.text, entry.identity, expected_turn))
 
     def discard_failed(self, identity: str) -> AuthoredInput:
@@ -197,9 +202,11 @@ class ComposerDelivery:
         return self.active is not None and bool(self.waiting) and self.waiting[0].identity == identity
 
     def withdraw_waiting(self, identity: str) -> AuthoredInput:
-        """Drop a waiting input that is not in flight; the daemon never saw it."""
+        """Remove only a locally authored prompt known never to have been sent."""
+        if identity in self._unconfirmed or self.in_flight(identity):
+            raise UnknownWaitingInput(identity)
         for index, entry in enumerate(self.waiting):
-            if entry.identity == identity and not self.in_flight(identity):
+            if entry.identity == identity and not entry.retry_count:
                 del self.waiting[index]
                 if index == 0:
                     self.retry_at = None
@@ -260,6 +267,8 @@ class ComposerDelivery:
             self.active = self.submit(
                 submit_core_turn, client, entry.text, entry.identity, entry.expected_turn
             )
+            # The active submit, then the receipt or retry count, takes over.
+            self._unconfirmed.discard(entry.identity)
         return changed, restored, refusal_status or self.status()
 
     def reconcile_admissions(self, timeline) -> bool:

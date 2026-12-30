@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -10,7 +11,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 
 from . import research_lifeline
 from .process_group import signal_group
@@ -40,18 +41,25 @@ class Finished:
     stdout: str
 
 
-def run_call(command: Sequence[str], environ: Mapping[str, str], seconds: float) -> Finished:
-    """Run a quick command to its end."""
+def run_call(command: Sequence[str], payload: str, environ: Mapping[str, str], seconds: float) -> Finished:
+    """Run a quick command to its end, with `payload` on its standard input."""
     process = subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environ, start_new_session=True, text=True,
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environ,
+        start_new_session=True, encoding="utf-8",
     )
     try:
-        stdout, _ = process.communicate(timeout=seconds)
+        stdout, _ = process.communicate(payload, timeout=seconds)
     except subprocess.TimeoutExpired as error:
         signal_group(process.pid, signal.SIGKILL)
         process.communicate()
         raise CallTimedOut from error
     return Finished(process.returncode, stdout)
+
+
+def _feed(pipe: int, payload: str) -> None:
+    """Write `payload` and close the pipe. A command that ends first leaves the rest unread."""
+    with contextlib.suppress(BrokenPipeError), open(pipe, "wb") as writer:
+        writer.write(payload.encode())
 
 
 class StoppableCall:
@@ -74,25 +82,32 @@ class StoppableCall:
             os.close(self._lifeline)
             self._lifeline, self._deadline = None, time.monotonic() + RESEARCH_STOP_SECONDS
 
-    def _start(self, command: Sequence[str], environ: Mapping[str, str], seconds: float) -> subprocess.Popen[str]:
+    def _start(self, command: Sequence[str], payload: str, environ: Mapping[str, str], seconds: float) -> subprocess.Popen[str]:
         with self._lock:
             if self._stopped:
                 raise CallStopped
             held, self._lifeline = os.pipe()
+            unread, unsent = os.pipe()
             self._deadline = time.monotonic() + seconds
             try:
-                return subprocess.Popen(
-                    [sys.executable, "-I", "-B", str(Path(research_lifeline.__file__)), *command],
-                    stdin=held, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environ, start_new_session=True, text=True,
+                process = subprocess.Popen(
+                    [sys.executable, "-I", "-B", str(Path(research_lifeline.__file__)), str(held), *command],
+                    stdin=unread, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environ, pass_fds=(held,),
+                    start_new_session=True, encoding="utf-8",
                 )
             except OSError:
                 self._let_go()
+                os.close(unsent)
                 raise
             finally:
                 os.close(held)
+                os.close(unread)
+        # A payload can be larger than a pipe holds, and the time limit must run while it is read.
+        Thread(target=_feed, args=(unsent, payload), daemon=True).start()
+        return process
 
-    def run(self, command: Sequence[str], environ: Mapping[str, str], seconds: float) -> Finished:
-        process = self._start(command, environ, seconds)
+    def run(self, command: Sequence[str], payload: str, environ: Mapping[str, str], seconds: float) -> Finished:
+        process = self._start(command, payload, environ, seconds)
         timed_out = False
         while True:
             try:

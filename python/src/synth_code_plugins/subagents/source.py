@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
-
-from synth_code_plugins._sdk.push import native_changes
+from datetime import UTC, datetime
 
 _KINDS = frozenset(
     {
@@ -21,6 +19,7 @@ _KINDS = frozenset(
 )
 _NODES_MAX = 24
 _PROVENANCE_CHARS = 96
+_MAX_EXTRACT_DEPTH = 8
 _CLOSED_STATUSES = frozenset(
     {
         "completed",
@@ -67,7 +66,7 @@ def format_next_scheduled(value: object) -> str:
     if isinstance(value, str):
         return _clean_text(value)
     if type(value) is int and 0 < value < 253402300800000:
-        return datetime.fromtimestamp(value / 1000).strftime("%H:%M:%S")
+        return datetime.fromtimestamp(value / 1000, tz=UTC).astimezone().strftime("%H:%M:%S")
     return ""
 
 
@@ -90,7 +89,7 @@ def delegation_capacity(
             "label": "Capacity full" if refused else "",
         }
     limit_n = max(0, int(limit))
-    at_limit = refused or (limit_n == 0 and open_n > 0) or (limit_n > 0 and open_n >= limit_n)
+    at_limit = refused or limit_n == 0 or open_n >= limit_n
     near_limit = limit_n > 0 and not at_limit and (limit_n >= 2 and open_n >= limit_n - 1)
     if at_limit:
         state = "full"
@@ -112,7 +111,9 @@ def delegation_capacity(
     }
 
 
-def _extract_wake_reason(row: dict) -> str:
+def _extract_wake_reason(row: dict, *, _depth: int = 0) -> str:
+    if _depth >= _MAX_EXTRACT_DEPTH or not isinstance(row, dict):
+        return ""
     raw = row.get("wake_reason")
     if isinstance(raw, dict):
         raw = raw.get("reason") or raw.get("label") or raw.get("kind")
@@ -121,18 +122,20 @@ def _extract_wake_reason(row: dict) -> str:
         return text
     lifecycle = row.get("lifecycle")
     if isinstance(lifecycle, dict):
-        return _extract_wake_reason(lifecycle)
+        return _extract_wake_reason(lifecycle, _depth=_depth + 1)
     return ""
 
 
-def _extract_monitor_scope(row: dict) -> str:
+def _extract_monitor_scope(row: dict, *, _depth: int = 0) -> str:
+    if _depth >= _MAX_EXTRACT_DEPTH or not isinstance(row, dict):
+        return ""
     for key in ("monitor_scope", "monitors"):
         scope = normalize_monitor_scope(row.get(key))
         if scope:
             return scope
     lifecycle = row.get("lifecycle")
     if isinstance(lifecycle, dict):
-        scope = _extract_monitor_scope(lifecycle)
+        scope = _extract_monitor_scope(lifecycle, _depth=_depth + 1)
         if scope:
             return scope
         for entry in lifecycle.get("policy") or ():
@@ -141,19 +144,21 @@ def _extract_monitor_scope(row: dict) -> str:
     return ""
 
 
-def _extract_next_scheduled(row: dict) -> str:
+def _extract_next_scheduled(row: dict, *, _depth: int = 0) -> str:
+    if _depth >= _MAX_EXTRACT_DEPTH or not isinstance(row, dict):
+        return ""
     for key in ("next_scheduled", "due_ms"):
         formatted = format_next_scheduled(row.get(key))
         if formatted:
             return formatted
     lifecycle = row.get("lifecycle")
     if isinstance(lifecycle, dict):
-        return _extract_next_scheduled(lifecycle)
+        return _extract_next_scheduled(lifecycle, _depth=_depth + 1)
     return ""
 
 
-def _extract_limit(mapping: dict | None) -> int | None:
-    if not isinstance(mapping, dict):
+def _extract_limit(mapping: dict | None, *, _depth: int = 0) -> int | None:
+    if _depth >= _MAX_EXTRACT_DEPTH or not isinstance(mapping, dict):
         return None
     for key in ("agent_assignment_limit", "delegation_limit", "concurrent", "limit"):
         value = _int_or_none(mapping.get(key))
@@ -162,14 +167,14 @@ def _extract_limit(mapping: dict | None) -> int | None:
     for nested_key in ("delegation_capacity", "delegation", "limits"):
         nested = mapping.get(nested_key)
         if isinstance(nested, dict):
-            found = _extract_limit(nested)
+            found = _extract_limit(nested, _depth=_depth + 1)
             if found is not None:
                 return found
     return None
 
 
-def _extract_open(mapping: dict | None) -> int | None:
-    if not isinstance(mapping, dict):
+def _extract_open(mapping: dict | None, *, _depth: int = 0) -> int | None:
+    if _depth >= _MAX_EXTRACT_DEPTH or not isinstance(mapping, dict):
         return None
     for key in ("delegation_open", "open"):
         value = _int_or_none(mapping.get(key))
@@ -177,7 +182,7 @@ def _extract_open(mapping: dict | None) -> int | None:
             return value
     nested = mapping.get("delegation_capacity")
     if isinstance(nested, dict):
-        return _extract_open(nested)
+        return _extract_open(nested, _depth=_depth + 1)
     return None
 
 
@@ -203,7 +208,7 @@ def side_provenance_row(
     cap = delegation_capacity(open_count, limit, refused=refused)
     return {
         "id": str(row.get("id") or row.get("role") or row.get("node") or ""),
-        "status": str(row.get("status") or row.get("state") or "ready"),
+        "status": str(row.get("status") or row.get("state") or "unknown"),
         "wake_reason": _extract_wake_reason(row),
         "monitor_scope": _extract_monitor_scope(row),
         "next_scheduled": _extract_next_scheduled(row),
@@ -298,6 +303,8 @@ def snapshot_nodes(snapshot: dict) -> dict:
 def follow(source, endpoint):
     if endpoint is not None:
         raise ValueError("Subagents use the active gateway")
+    from synth_code_plugins._sdk.push import native_changes
+
     native_changes(source, snapshot_nodes, _KINDS, operation="nodes.active")
 
 
@@ -323,7 +330,7 @@ def subagent_snapshot(active_nodes: dict) -> dict:
             summary["delegation_warning"] = cap["state"]
     for node in nodes:
         selected.append(node)
-        if len(json.dumps(summary | {"truncated": True}, ensure_ascii=False)) > 460:
+        if len(json.dumps(summary | {"truncated": True}, ensure_ascii=False).encode("utf-8")) > 460:
             selected.pop()
             summary["truncated"] = True
             break
@@ -339,7 +346,7 @@ def subagent_snapshot(active_nodes: dict) -> dict:
                 continue
             compact_sides.append(compact)
             candidate = summary | {"side_agents": compact_sides}
-            if len(json.dumps(candidate | {"truncated": True}, ensure_ascii=False)) > 460:
+            if len(json.dumps(candidate | {"truncated": True}, ensure_ascii=False).encode("utf-8")) > 460:
                 compact_sides.pop()
                 summary["truncated"] = True
                 break

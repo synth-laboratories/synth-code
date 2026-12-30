@@ -13,7 +13,6 @@ from threading import Event, Thread
 
 from .client import Client
 from .limits import LIMITS
-from .trajectory_export import JournalProjector, sync_parent
 
 __all__ = ["journal_producer_path", "journal_projection"]
 
@@ -37,6 +36,8 @@ def _hold_claim(lock: int, stop: Event) -> bool:
 
 
 def _project(client, destination: Path, stop: Event) -> None:
+    from .trajectory_export import JournalProjector, sync_parent
+
     # Rebuild the committed prefix before replacing any preceding incarnation.
     # The temporary file lives on the same filesystem and stays locked until exit.
     with (

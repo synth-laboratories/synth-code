@@ -1,6 +1,6 @@
 # Synth Code
 
-**Build** `0.0.7`
+**Build** `0.0.9`
 
 Synth Code is a terminal coding agent for researchers backed by a Rust/Temper runtime that owns turns, tool calls, approvals, monitors, and the durable journal. Core and side agents (**Manager**, **Advisor**, and **Visualizer**) wait for your approval before making writes or paid launches.
 
@@ -16,7 +16,7 @@ Synth Code is a terminal coding agent for researchers backed by a Rust/Temper ru
 
 ## Install
 
-Synth Code needs Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Wheels are published for Apple Silicon (arm64) on macOS 15 or later and for Linux x86_64 with glibc 2.39 or later (Ubuntu 24.04 or later).
+Synth Code needs Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Wheels are published for Apple Silicon (arm64) on macOS 15 or later and for Linux x86_64 with glibc 2.34 or later (Ubuntu 22.04, Debian 12 or later).
 
 ```sh
 uv tool install synth-code

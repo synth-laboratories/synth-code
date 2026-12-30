@@ -89,6 +89,10 @@ struct AutomationDetailModel: Decodable, Equatable, Sendable {
   let machine: AutomationMachine?
   let history: [AutomationHistoryEntry]
   let controls: [AutomationControl]
+  /// Absent from a bridge that knows no cards.
+  let card: AutomationCardFace?
+  /// Absent for one that has ended, and from a bridge that knows no groups above the message box.
+  let standing: StandingLine?
 
   func control(for action: AutomationControlAction) -> AutomationControl? {
     controls.first { $0.action == action }
@@ -134,7 +138,8 @@ struct AutomationDrawerProjection: Decodable, Equatable, Sendable {
             guard step.state == .running else { return step }
             return AutomationStep(name: step.name, state: .waiting, badge: word, command: step.command, detail: step.detail)
           },
-          machine: item.machine, history: item.history, controls: item.controls)
+          machine: item.machine, history: item.history, controls: item.controls,
+          card: item.card?.lastReported(word, running: item.row.state == .running), standing: item.standing)
       })
   }
 
@@ -150,6 +155,9 @@ struct AutomationDrawerProjection: Decodable, Equatable, Sendable {
 }
 
 extension AutomationDrawerRow {
+  /// Over and nothing went wrong, so it can stand folded. What failed stays in sight.
+  var ended: Bool { state == .done || state == .cancelled }
+
   /// The state in the colors and marks every list shares, in the bridge's own word.
   var shown: AgentState {
     switch state {
@@ -203,6 +211,26 @@ final class AutomationDrawerView: NSView {
     }
   }
   var onSelect: ((String) -> Void)?
+  /// The ended ones are shown too. The window then gives the list another height.
+  private(set) var showsEnded = false
+  var onFold: (() -> Void)?
+  private(set) var foldRow: WorkspaceRow?
+
+  /// The rows in sight, and how many are folded away.
+  private var listed: (rows: [AutomationDrawerRow], ended: Int) {
+    let all = projection?.rows ?? []
+    let ended = all.filter(\.ended)
+    // One row is no longer than the line that would stand for it.
+    guard ended.count > 1 else { return (all, 0) }
+    return (all.filter { !$0.ended } + (showsEnded ? ended : []), ended.count)
+  }
+
+  func fold(_ hidden: Bool) {
+    showsEnded = !hidden
+    builtWidth = 0
+    rebuildIfNeeded()
+    onFold?()
+  }
 
   var focusTarget: NSView { canvas }
 
@@ -227,7 +255,8 @@ final class AutomationDrawerView: NSView {
   }
 
   func preferredHeight(maxHeight: CGFloat) -> CGFloat {
-    let count = projection?.rows.count ?? 0
+    let (rows, ended) = listed
+    let count = rows.count + (ended > 0 ? 1 : 0)
     guard count > 0 else { return 0 }
     return min(CGFloat(count) * 32 + 4, maxHeight)
   }
@@ -252,9 +281,31 @@ final class AutomationDrawerView: NSView {
     canvas.subviews.forEach { $0.removeFromSuperview() }
     rowOrder.removeAll()
     rowBounds.removeAll()
-    let rows = projection?.rows ?? []
+    let (rows, ended) = listed
+    foldRow = nil
     var y: CGFloat = 0
+    /// The line that folds the ended ones stands above them.
+    func addFold() {
+      let words = "\(ended) ended"
+      let view = WorkspaceRow(words, icon: "", selected: false, detail: words) { [weak self] in
+        guard let self else { return }
+        fold(showsEnded)
+      }
+      view.styleActivity()
+      view.setAccessibilityExpanded(showsEnded)
+      let mark = NSImageView(frame: NSRect(x: width - 26, y: 8, width: 16, height: 16))
+      mark.image = NSImage(systemSymbolName: showsEnded ? "chevron.down" : "chevron.right", accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
+      mark.contentTintColor = WorkspaceType.muted
+      mark.setAccessibilityElement(false)
+      view.addSubview(mark)
+      view.frame = NSRect(x: 0, y: y, width: width, height: 32)
+      canvas.addSubview(view)
+      foldRow = view
+      y += 32
+    }
     for row in rows {
+      if ended > 0, row.ended, foldRow == nil { addFold() }
       let id = row.id
       rowOrder.append(id)
       let view = WorkspaceRow(row.title, icon: "", selected: id == selectedID || id == highlightedID,
@@ -273,6 +324,7 @@ final class AutomationDrawerView: NSView {
       rowBounds.append(view.frame)
       y += 32
     }
+    if ended > 0, foldRow == nil { addFold() }
     canvas.frame = NSRect(x: 0, y: 0, width: width, height: max(y, 1))
     canvas.needsDisplay = true
     scroll.contentView.scroll(to: NSPoint(x: 0, y: min(priorY, max(0, y - scroll.contentSize.height))))
@@ -398,6 +450,14 @@ final class AutomationDetailView: NSView {
       addLine(title, size: 13, weight: .semibold, trailing: trailing)
     }
 
+    func addGraph() {
+      guard let nodes = detail.card?.graph, !nodes.isEmpty else { return }
+      let graph = AutomationGraphView(nodes, width: span)
+      graph.setFrameOrigin(NSPoint(x: inset, y: y + 2))
+      content.addSubview(graph)
+      y = graph.frame.maxY + 8
+    }
+
     /// What it is, then what it says, in the columns of every other detail.
     func addFact(_ name: String, _ value: String) {
       let key = label(name, secondary: true)
@@ -459,6 +519,7 @@ final class AutomationDetailView: NSView {
 
     if !detail.steps.isEmpty {
       addSection("Steps")
+      addGraph()
       for (index, step) in detail.steps.enumerated() {
         if index > 0 { y += 6 }
         addLine(step.name, trailing: step.badge, state: step.shown)
@@ -470,6 +531,7 @@ final class AutomationDetailView: NSView {
 
     if let machine = detail.machine {
       addSection("States", trailing: "\(machine.used) moves")
+      addGraph()
       if machine.limitReached {
         addLine("Limit reached", color: StateTone.err.color, weight: .medium)
       }

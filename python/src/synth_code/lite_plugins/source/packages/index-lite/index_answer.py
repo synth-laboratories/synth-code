@@ -10,9 +10,10 @@ from functools import partial
 from typing import Any
 
 from core import Workspace, check, identifier
+from index_labels import describe
 from index_limits import CLOSEST_MAX, LOOKS_MAX
 from index_reader import RULES, Reading, ReplyError, Step, read
-from index_search import Found, select
+from index_search import Found, Look, select
 from index_store import Kind, Refusal, prepare, read_original, reconcile
 from index_text import terms
 import model_step
@@ -55,7 +56,8 @@ def set_reader(w: Workspace, a: dict[str, Any]) -> dict[str, str] | None:
     if a == {"off": True}:
         w.db.execute("DELETE FROM index_reader")
     elif a:
-        check(set(a) <= {"provider", "model", "effort"}, Refusal.INVALID_READER)
+        named = {"provider", "model"}
+        check(named <= set(a) <= named | {"effort"}, Refusal.INVALID_READER)
         reader = Reader(a["provider"], a["model"], a.get("effort", "low"))
         w.db.execute("DELETE FROM index_reader")
         w.db.execute(
@@ -90,10 +92,10 @@ def cite(w: Workspace, found: Found, start: int, end: int) -> dict[str, Any]:
         "length": len(text),
         "line": found.line + found.passage.text.count("\n", 0, start),
         "quote": text,
-    }
+    } | describe(w, found.ref, offset, offset + len(text))
 
 
-def closest(passages: Sequence[Found]) -> list[dict[str, Any]]:
+def closest(w: Workspace, passages: Sequence[Found]) -> list[dict[str, Any]]:
     """The first documents read, so a person can check a null answer."""
     first = {found.ref: found for found in reversed(passages)}
     ordered = sorted(first.values(), key=passages.index)[:CLOSEST_MAX]
@@ -105,22 +107,25 @@ def closest(passages: Sequence[Found]) -> list[dict[str, Any]]:
             "line": found.line,
             "heading": found.passage.heading,
         }
+        | describe(w, found.ref, found.offset, found.offset + len(found.passage.text))
         for found in ordered
     ]
 
 
 def result(
-    w: Workspace, looks: Sequence[Sequence[Found]], readings: Sequence[Reading]
+    w: Workspace, looks: Sequence[Look], readings: Sequence[Reading], unread: int
 ) -> dict[str, Any]:
     last = readings[-1]
-    evidence = [cite(w, looks[-1][quote.passage], quote.start, quote.end) for quote in last.quotes]
+    read_last = looks[-1].passages
+    evidence = [cite(w, read_last[quote.passage], quote.start, quote.end) for quote in last.quotes]
     return {
         "outcome": Outcome.NO_ANSWER if last.answer is None else Outcome.ANSWERED,
         "answer": last.answer,
         "evidence": evidence,
         "asks": last.asks,
-        "closest": closest(looks[0]) if last.answer is None else [],
-        "passages_read": sum(map(len, looks)),
+        "closest": closest(w, looks[0].passages) if last.answer is None else [],
+        "passages_read": sum(len(look.passages) for look in looks),
+        "passages_unread": unread,
         "also_looked_for": readings[0].look_for if len(readings) > 1 else (),
         "usage": [counts for reading in readings for counts in reading.usage],
     }
@@ -133,13 +138,17 @@ NOTHING_READ = {
     "asks": None,
     "closest": [],
     "passages_read": 0,
+    "passages_unread": 0,
     "also_looked_for": [],
     "usage": [],
 }
 
 
 def answer(w: Workspace, question: str, words: list[str], kind: Kind | None) -> dict[str, Any]:
-    """Read the likeliest passages, look once more with other words, then cite.
+    """Read the likeliest passages, look once more at others, then cite.
+
+    A search can match more passages than two looks read. `passages_unread` counts
+    them, because a null answer says nothing about those.
 
     No transaction is open while the model reads. The index can change between
     looks, so every citation is checked against the current source at the end.
@@ -150,25 +159,26 @@ def answer(w: Workspace, question: str, words: list[str], kind: Kind | None) -> 
         if reader is None:
             raise ValueError(Refusal.NO_READER)
         reconcile(w)
-        passages = select(w, words, kind)
+        look = select(w, words, kind)
         generation = w.generation("index")
-    looks: list[list[Found]] = []
+    looks: list[Look] = []
     readings: list[Reading] = []
-    while passages:
-        looks.append(passages)
+    while look.passages:
+        looks.append(look)
         try:
-            reading = read(question, [found.passage for found in passages], reader.step())
+            reading = read(question, [found.passage for found in look.passages], reader.step())
         except ReplyError as error:
             raise ValueError(Refusal.UNVERIFIED_ANSWER) from error
         readings.append(reading)
         others = terms(" ".join(reading.look_for))
-        if not others or len(looks) == LOOKS_MAX:
+        more = others or look.unread
+        if reading.answer is not None or not more or len(looks) == LOOKS_MAX:
             break
+        already = [found for look in looks for found in look.passages]
         with transaction(w):
-            already = {found.id for look in looks for found in look}
-            passages = select(w, [*words, *others], kind, already=already)
+            look = select(w, words, kind, others=others, already=already)
     if not readings:
         return NOTHING_READ
     with transaction(w):
         check(w.generation("index") == generation, "plugin_disabled")
-        return result(w, looks, readings)
+        return result(w, looks, readings, look.unread)

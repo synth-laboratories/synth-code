@@ -1,0 +1,91 @@
+# Curated catalog entry: Synth Cloud Remote MCP (ADR-001 §4, §8.4).
+# Policy table is host-authoritative; server annotations are advisory only.
+id = "synth-cloud"
+title = "Synth Cloud"
+url = "https://mcp.usesynth.ai/mcp"
+transport = "streamable_http"
+auth = "oauth"
+scopes = "offline_access user:org:read synth:read synth:action index:read"
+instructions = "server"
+always_show = [
+    "discover_research_capabilities",
+    "chq_search",
+    "swarms_runs_list",
+    "estimate_cost",
+]
+
+[policy]
+# Newly discovered tools require approval until independently vetted for reads.
+read_prefixes = [
+    "discover_",
+    "search_",
+    "inspect_",
+    "retrieve_",
+    "estimate_",
+    "list_",
+    "get_"
+]
+read_names = [
+    "discover_research_capabilities",
+    "estimate_cost"
+]
+write_prefixes = [
+    "account_api_key_",
+    "cancel_",
+    "chq_draft_",
+    "chq_propose_",
+    "chq_report_",
+    "chq_run_",
+    "chq_submit_",
+    "create_",
+    "decide_approve_",
+    "delete_",
+    "opentheory_submit_",
+    "propose_",
+    "record_",
+    "run_",
+    "submit_",
+    "swarms_artifact_create",
+    "swarms_artifactory_",
+    "swarms_run_cancel",
+    "swarms_run_launch",
+    "update_"
+]
+write_names = [
+    "account_get",
+    "chq_draft_answer",
+    "chq_estimate_check_cost",
+    "chq_inspect_claim",
+    "chq_propose_contribution",
+    "chq_report_fault",
+    "chq_run_cloud_swarm",
+    "chq_run_reproduction",
+    "chq_search",
+    "chq_submit_cloud_check",
+    "code_mode_inspect",
+    "decide_approve_spend",
+    "decide_inspect_state",
+    "index_capabilities",
+    "index_contents",
+    "index_prior_work_lookup",
+    "index_search",
+    "index_search_cancel",
+    "index_search_start",
+    "opentheory_inspect_proof",
+    "opentheory_submit_verification",
+    "propose_contribution",
+    "record_decision",
+    "report_feedback",
+    "run_experiment",
+    "swarms_artifact_share_resolve",
+    "swarms_run_cancel",
+    "swarms_run_get",
+    "swarms_run_launch",
+    "swarms_run_objective_answer",
+    "swarms_run_objective_get",
+    "swarms_run_objectives_list",
+    "swarms_run_output_content",
+    "swarms_run_preflight",
+    "swarms_run_wait",
+    "swarms_runs_list"
+]

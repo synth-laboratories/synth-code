@@ -102,8 +102,9 @@ class PanelCard:
 
     def _limits(self) -> str:
         from .command_card import limit_words
+        from .command_network import CommandNetwork
 
-        return limit_words(".", self.timeout_seconds, (), network=self.network is Network.ON)
+        return limit_words(".", self.timeout_seconds, (), network=CommandNetwork(self.network.value))
 
 
 def _argv_json(argv: Iterable[str]) -> dict[str, object]:

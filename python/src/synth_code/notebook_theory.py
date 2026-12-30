@@ -15,7 +15,14 @@ from enum import StrEnum
 from pathlib import Path
 
 from synth_code import notebook_conjecture, notebook_runtime
-from synth_code.notebook_evidence import EvidenceStore
+from synth_code.notebook_chautauqua import (
+    chautauqua_summary,
+    enforce_statement_lock,
+    handle_chautauqua,
+)
+from synth_code.notebook_conjecture import DeclarationRole, witnessed_by
+from synth_code.notebook_evidence import EvidenceRelation, EvidenceStore, claim_digest
+from synth_code.notebook_lean_assumptions import WitnessTarget
 from synth_code.notebook_lean_check import (
     CheckOutcome,
     CheckRequest,
@@ -34,6 +41,7 @@ from synth_code.notebook_lean_project import (
     open_project,
     visible_roots,
 )
+from synth_code.notebook_lean_second import second_identity
 from synth_code.notebook_lean_setting import validate_lean_project
 from synth_code.notebook_lean_toolchain import (
     LeanToolchainError,
@@ -42,19 +50,28 @@ from synth_code.notebook_lean_toolchain import (
 )
 from synth_code.notebook_lean_worker import runtime_digest as _runtime_digest
 from synth_code.notebook_lock import let_go
+from synth_code.notebook_outline import block_metadata
 from synth_code.notebook_project import (
+    Block,
     NotebookProject,
     ProjectSnapshot,
     _read,
     _write,
 )
+from synth_code.notebook_theory_ask import error_rows, question
+from synth_code.notebook_theory_attempts import reasons, save_reason
 from synth_code.notebook_theory_epistemic import (
     STANDARD_AXIOMS,
     AxiomState,
     CompileState,
     CorrespondenceState,
     QuestionScopeState,
+    claim_block,
+    claim_changed,
+    current_judgment,
     epistemic_summary,
+    judgment_of,
+    latest_receipt,
 )
 from synth_code.notebook_theory_nav import handle_nav
 from synth_code.notebook_theory_source import (
@@ -77,6 +94,9 @@ __all__ = [
     "QuestionScopeState",
     "TheoryError",
     "handle",
+    "lean_executable",
+    "selected_lean_project",
+    "stored_check",
 ]
 
 _MAX_RECEIPTS = LIMITS.notebook_theory_max_receipts
@@ -126,7 +146,25 @@ def _owner(project: NotebookProject, owner: Path) -> Path:
     return owner
 
 
-def _tool(owner: Path, selected: str | None) -> tuple[Path, str] | None:
+def _relation(claim: Block | None, target: dict) -> EvidenceRelation:
+    """What a check of TARGET says about CLAIM: a linked counterexample speaks against it."""
+    links = block_metadata(claim).get("declaration_links", []) if claim is not None else []
+    against = (target["file"], target["name"], DeclarationRole.COUNTEREXAMPLE)
+    if any((link["file"], link["name"], link["role"]) == against for link in links):
+        return EvidenceRelation.CONTRARY
+    return EvidenceRelation.SUPPORTING
+
+
+def _witness_of(claim: Block, inputs: LeanInputs, file: str, name: str) -> dict[str, list[dict[str, str]]]:
+    """The theorems that CLAIM links the target to as their witness. Without any the preview stays as it was."""
+    found = witnessed_by(block_metadata(claim).get("declaration_links", []), file, name)
+    for theorem in found:
+        if theorem.file not in inputs.files:
+            raise TheoryError(f"the witness does not import {theorem.file}, which has {theorem.name}")
+    return {"witness_of": [asdict(theorem) for theorem in found]} if found else {}
+
+
+def _binary(owner: Path, selected: str | None) -> Path | None:
     configured = os.environ.get("SYNTH_NOTEBOOK_LEAN")
     if configured is None:
         descriptor = os.open(owner, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -143,11 +181,30 @@ def _tool(owner: Path, selected: str | None) -> tuple[Path, str] | None:
         return None
     if selected is not None and Path(selected).resolve() != binary.resolve():
         raise TheoryError("requested Lean executable differs from trusted configuration")
-    binary = binary.resolve(strict=True)
-    return binary, _runtime_digest(binary)
+    return binary.resolve(strict=True)
 
 
-def _lean_project(project: NotebookProject, owner: Path) -> LeanProject | None:
+def _tool(owner: Path, selected: str | None) -> tuple[Path, str] | None:
+    binary = _binary(owner, selected)
+    return None if binary is None else (binary, _runtime_digest(binary))
+
+
+def _require_apart(project: NotebookProject, owner: Path, executable: Path) -> None:
+    """Lean reads its whole installation, so nothing private may be in it."""
+    runtime = executable.parent.parent
+    if runtime.is_relative_to(project.root) or project.root.is_relative_to(runtime) or owner.is_relative_to(runtime):
+        raise TheoryError("Lean runtime overlaps private state")
+
+
+def lean_executable(project: NotebookProject, owner: Path) -> Path | None:
+    """The Lean the owner selected. It is not hashed, so a check, which keeps a receipt, does not use this."""
+    binary = _binary(owner, None)
+    if binary is not None:
+        _require_apart(project, owner, binary)
+    return binary
+
+
+def selected_lean_project(project: NotebookProject, owner: Path) -> LeanProject | None:
     configured = notebook_runtime.load_toolchain_config(owner).lean_project
     if configured is None:
         return None
@@ -229,13 +286,11 @@ def _preview(
 ) -> tuple[dict, LeanInputs, Path | None]:
     snapshot = project.read()
     block = _require(params, "block_id")
-    claim = next(
-        (item.text for page in snapshot.pages for item in page.blocks if item.id == block), None
-    )
+    claim = claim_block(snapshot, block)
     if claim is None:
         raise TheoryError("unknown claim block")
     file, name = _require(params, "file"), _require(params, "name")
-    lean_project = _lean_project(project, owner)
+    lean_project = selected_lean_project(project, owner)
     inputs = _inputs(project, params, lean_project)
     declaration = locate(file, inputs.files[file], name)
     if declaration.kind not in {"theorem", "lemma"}:
@@ -255,35 +310,33 @@ def _preview(
     tool = _tool(owner, params.get("lean_path"))
     executable, tool_digest = tool if tool else (None, None)
     if executable is not None:
-        runtime = executable.parent.parent
-        if (
-            runtime.is_relative_to(project.root)
-            or project.root.is_relative_to(runtime)
-            or owner.is_relative_to(runtime)
-        ):
-            raise TheoryError("Lean runtime overlaps private state")
+        _require_apart(project, owner, executable)
     compiled = compiled_identity(lean_project) if lean_project else None
     toolchain = (
         _toolchain(executable, lean_project, compiled)
         if executable and lean_project and compiled
         else None
     )
+    second = second_identity(executable) if executable is not None else None
     preview = {
         "action_id": params.get("action_id"),
         "project_id": snapshot.project_id,
         "project_revision": snapshot.revision,
         "block_id": block,
-        "claim": claim,
+        "claim": claim.text,
+        "claim_digest": claim_digest(claim),
         "target": {**asdict(declaration), "dependencies": list(declaration.dependencies)},
         "source_digests": {path: _digest(data) for path, data in inputs.files.items()},
         "dependencies": list(inputs.order[:-1]),
         "module_root": inputs.module_root,
         "tool": str(executable) if executable else None,
         "tool_digest": tool_digest,
+        "second_kernel": second.to_record() if second is not None else None,
         "toolchain": toolchain,
         "lean_project": _project_identity(lean_project, compiled, inputs)
         if lean_project and compiled
         else None,
+        **_witness_of(claim, inputs, file, name),
         "timeout_seconds": timeout,
         "allowed_axioms": sorted(set(allowed)),
         "options": ["--root=staging", "-t 0", "-j 1", "explicit-sources", "sandbox-exec"],
@@ -326,6 +379,7 @@ def _execute(preview: dict, inputs: LeanInputs, executable: Path | None, owner: 
             cancel=_stop_path(owner, preview["project_id"], preview["approval_digest"]),
             timeout_seconds=preview["timeout_seconds"],
             allowed_axioms=frozenset(preview["allowed_axioms"]),
+            witness_of=tuple(WitnessTarget(**item) for item in preview.get("witness_of", ())),
         )
     ).to_record()
 
@@ -415,6 +469,11 @@ def _load(owner: Path, receipt_id: str, project_id: str) -> dict:
     return record
 
 
+def stored_check(project: NotebookProject, owner: Path, receipt_id: str) -> dict:
+    """The check as it was stored, with the sources it read. Refused for another project's receipt."""
+    return _load(_owner(project, owner), receipt_id, project.read().project_id)
+
+
 def _summary(record: dict) -> dict:
     return {key: value for key, value in record.items() if key != "source_snapshots"}
 
@@ -430,10 +489,16 @@ def _enrich(
     epistemic, source_state, sources_changed = epistemic_summary(
         project, snapshot, record, source_cache=source_cache
     )
-    item["project_changed"] = record["preview"]["project_revision"] != snapshot.revision
+    preview = record["preview"]
+    item["project_changed"] = preview["project_revision"] != snapshot.revision
+    item["claim_changed"] = claim_changed(snapshot, preview)
+    claim = claim_block(snapshot, preview["block_id"])
+    item["evidence_relation"] = _relation(claim, preview["target"])
+    item["evidence_review"] = current_judgment(snapshot, record)
     item["sources_changed"] = sources_changed
     item["source_state"] = source_state
     item["epistemic_summary"] = epistemic
+    item.update(error_rows(record))
     return item
 
 
@@ -450,21 +515,6 @@ def _project_receipts(owner: Path, project_id: str) -> list[dict]:
     return records
 
 
-def _latest_receipt(
-    records: list[dict], *, file: str, name: str, block_id: str | None = None
-) -> dict | None:
-    matching = [
-        record
-        for record in records
-        if record["preview"]["target"]["file"] == file
-        and record["preview"]["target"]["name"] == name
-        and (block_id is None or record["preview"]["block_id"] == block_id)
-    ]
-    if not matching:
-        return None
-    return max(matching, key=lambda item: str(item.get("created_at") or ""))
-
-
 def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> dict:
     """Local trusted owner interface. Imported text has no authority to invoke it."""
     owner = _owner(project, owner)
@@ -472,6 +522,19 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
         snapshot = project.read()
         receipts = _project_receipts(owner, snapshot.project_id)
         return handle_nav(project, owner, receipts, action, params)
+    if action in {
+        "chautauqua_summary",
+        "lock_statement",
+        "unlock_statement",
+        "record_adversarial",
+        "doppio_status",
+        "doppio_configure",
+        "doppio_check",
+        "doppio_receipts",
+    }:
+        snapshot = project.read()
+        receipts = _project_receipts(owner, snapshot.project_id)
+        return handle_chautauqua(project, owner, receipts, action, params)
     if action == "cancel":
         return _cancel(project, owner, params)
     if action == "save_notes":
@@ -483,7 +546,7 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
         cache: dict[str, str | None] = {}
         enriched_links = []
         for link in result["links"]:
-            latest = _latest_receipt(
+            latest = latest_receipt(
                 records, file=link["file"], name=link["name"], block_id=result["block_id"]
             )
             epistemic, _, _ = epistemic_summary(
@@ -509,6 +572,9 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
         file = _require(params, "file")
         sources = read_sources(project.root, file, [])
         return {"declarations": [asdict(item) for item in declarations(file, sources[file])]}
+    if action == "question":
+        record = stored_check(project, owner, _require(params, "receipt_id")) if "receipt_id" in params else None
+        return question(project, record, params)
     if action == "local_modules":
         found = local_modules(project.root, _require(params, "file"))
         return {**asdict(found), "dependencies": list(found.dependencies)}
@@ -519,12 +585,15 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
         snapshot = project.read()
         block_id = params.get("block_id") if isinstance(params.get("block_id"), str) else None
         records = _project_receipts(owner, snapshot.project_id)
-        latest = _latest_receipt(records, file=file, name=name, block_id=block_id)
+        latest = latest_receipt(records, file=file, name=name, block_id=block_id)
         epistemic, _, _ = epistemic_summary(
             project, snapshot, latest, block_id=block_id, file=file, name=name
         )
         decl["receipt_id"] = latest["receipt_id"] if latest else None
         decl["epistemic_summary"] = epistemic
+        decl["chautauqua"] = chautauqua_summary(
+            project, owner, snapshot, records, file=file, name=name, block_id=block_id
+        )
         return decl
     if action in {"preview", "check"}:
         preview, inputs, executable = _preview(project, owner, params)
@@ -532,6 +601,12 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             return preview
         if params.get("approval_digest") != preview["approval_digest"]:
             raise TheoryError("stale or missing explicit approval")
+        enforce_statement_lock(
+            project,
+            owner,
+            file=preview["target"]["file"],
+            name=preview["target"]["name"],
+        )
         receipt_id = preview["approval_digest"]
         snapshot = project.read()
         if (owner / f"theory-{receipt_id}.json").exists():
@@ -560,6 +635,10 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
         ):
             result["status"] = "unconfirmed"
             result["diagnostics"] += "\nLean runtime identity changed during check"
+        judged = result.get("second_kernel")
+        if judged is not None and judged["identity"] != preview["second_kernel"]:
+            result["status"] = "unconfirmed"
+            result["diagnostics"] += "\nSecond kernel is not the approved one"
         lean_project = preview["lean_project"]
         if lean_project is not None and not stop.exists() and (change := _project_change(lean_project)):
             result["status"] = "unconfirmed"
@@ -578,6 +657,12 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
                 for record in _project_receipts(owner, snapshot.project_id)
             ]
         }
+    if action == "reasons":
+        kept = _project_receipts(owner, snapshot.project_id)
+        return {"reasons": reasons(owner, (record["receipt_id"] for record in kept))}
+    if action == "save_reason":
+        receipt = _load(owner, _require(params, "receipt_id"), snapshot.project_id)
+        return save_reason(owner, receipt["receipt_id"], params.get("reason"))
     if action in {"get", "review", "reopen", "pin"}:
         identifier = _require(params, "receipt_id")
         record = _load(owner, identifier, snapshot.project_id)
@@ -594,17 +679,36 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
                 raise TheoryError("only a checked target may be pinned as formal evidence")
             selected = record["preview"]
             target = selected["target"]
-            if selected["project_revision"] != snapshot.revision:
-                raise TheoryError("claim revision changed since the check")
+            if claim_changed(snapshot, selected):
+                raise TheoryError("claim changed since the check")
             sources = read_sources(project.root, target["file"], selected["dependencies"])
             if any(
                 _digest(data) != selected["source_digests"][path] for path, data in sources.items()
             ):
                 raise TheoryError("source changed since the check")
+            epistemic, _, _ = epistemic_summary(project, snapshot, record)
+            axioms_info = epistemic["axioms"]
+            reported_axioms = record.get("axioms")
+            if (
+                axioms_info["state"] != AxiomState.CLEAN.value
+                or not isinstance(reported_axioms, list)
+                or not all(isinstance(item, str) for item in reported_axioms)
+                or bool(set(reported_axioms) - _AXIOMS)
+            ):
+                raise TheoryError(
+                    f"only a clean-axiom check may be pinned as formal evidence "
+                    f"(axioms state: {axioms_info['state']})"
+                )
+            enforce_statement_lock(
+                project,
+                owner,
+                file=target["file"],
+                name=target["name"],
+            )
             pins = EvidenceStore(project)
             author = _require(params, "author")
-            review = record.get("review")
-            judgment = _json(review).decode() if review else "Correspondence review pending"
+            judgment = current_judgment(snapshot, record) or "Correspondence review pending"
+            relation = _relation(claim_block(snapshot, selected["block_id"]), target)
             method = f"{record['compiler_version']}, receipt {identifier}"
             previous = next(
                 (
@@ -620,7 +724,11 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             )
             if previous and previous.withdrawn:
                 raise TheoryError("prior evidence withdrawn")
-            if previous and previous.review == judgment and previous.author == author:
+            if previous and (previous.review, previous.author, previous.relation) == (
+                judgment,
+                author,
+                relation,
+            ):
                 return asdict(previous)
             evidence = pins.promote(
                 selected["block_id"],
@@ -633,13 +741,14 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
                 expected_revision=previous.revision if previous else None,
                 outcome="Checked selected declaration; parent question independent",
                 inputs=selected["dependencies"],
+                relation=relation,
                 run_id=identifier,
                 review=judgment,
                 expected_inputs=tuple(
                     (path, selected["source_digests"][path]) for path in selected["dependencies"]
                 ),
                 expected_source_digest=target["source_digest"],
-                expected_project_revision=selected["project_revision"],
+                expected_project_revision=snapshot.revision,
             )
             if any(digest != selected["source_digests"][path] for path, digest in evidence.inputs):
                 pins.withdraw(evidence.evidence_id, evidence.revision)
@@ -649,13 +758,17 @@ def handle(project: NotebookProject, owner: Path, action: str, params: dict) -> 
             if record["status"] != "checked":
                 raise TheoryError("check target before correspondence review")
             correspondence = _require(params, "correspondence")
-            if correspondence not in {"agrees", "disagrees", "uncertain"}:
+            if judgment_of(correspondence) is None:
                 raise TheoryError("unknown correspondence judgment")
+            claim = claim_block(snapshot, record["preview"]["block_id"])
+            if claim is None:
+                raise TheoryError("unknown claim block")
             record["review"] = {
                 "author": _require(params, "author"),
                 "correspondence": correspondence,
                 "rationale": _require(params, "rationale"),
                 "reviewed_at": datetime.now(UTC).isoformat(),
+                "claim_digest": claim_digest(claim),
             }
             record.setdefault("review_history", []).append(record["review"])
             _store(owner, identifier, record)

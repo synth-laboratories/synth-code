@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS history_latest(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS history_agent_handoff ON events(run,seq DESC)
     WHERE kind='agent.message';
+CREATE INDEX IF NOT EXISTS history_run_plan ON events(run,seq DESC)
+    WHERE kind IN ('goal.changed','plan.updated');
 CREATE INDEX IF NOT EXISTS history_monitor_panel ON events(run,seq DESC)
     WHERE kind='agent.panel_requested' AND json_extract(payload,'$.panel')='monitor';
 CREATE INDEX IF NOT EXISTS history_fact_turn ON fact_metadata(run,turn,seq) WHERE turn IS NOT NULL;
@@ -238,6 +240,8 @@ fn display_kind(kind: &str) -> bool {
             | "input.not_delivered"
             | "input.quarantined"
             | "message.completed"
+            // The quiet row where a long turn's context was summarised, on a reopened session too.
+            | crate::checkpoint_text::CHECKPOINT_WRITTEN
             | "tool.started"
             | "tool.finished"
             | "reasoning.summary"
@@ -247,6 +251,10 @@ fn display_kind(kind: &str) -> bool {
             | "turn.finished"
             | "turn.started"
             | "turn.cancel_requested"
+            | "goal.changed"
+            | "plan.updated"
+            | "research.comparison"
+            | "research.comparison.rejected"
             | "agent.ui.changed"
             | "approval.requested"
             | "approval.resolved"
@@ -262,8 +270,18 @@ fn display_kind(kind: &str) -> bool {
             | crate::worker_stall::STALLED
             // The figures a review states, and the recommendation it queued, stay on a reopened session.
             | crate::review_handoff::FINISHED
+            | crate::extra_folder::GRANTED
+            | crate::extra_folder::REMOVED
+            | crate::session_label::RAISED
+            | crate::agent_box::session::STARTED
+            | crate::agent_box::session::COPIED_BACK
+            | crate::agent_box::agent_run::STARTED
+            | crate::agent_box::agent_run::FINISHED
+            | crate::agent_box::agent_run::COPIED_BACK
             | "run.started"
             | "run.finished"
+            | crate::turn_conversation::forked::CARRIED
+            | crate::turn_conversation::forked::FORKED
             | "user.message"
             | "user.steer"
             | "core.profile.active"
@@ -312,10 +330,14 @@ fn display_kind(kind: &str) -> bool {
             | "wake.superseded"
             | "agent.notice"
             | crate::wakes::policy::AGENT_WAKES_ARMED
+            // An automation or check stands in the conversation where it was made, on a reopened session too.
+            | "automation.changed"
+            | crate::monitors::facts::MONITOR_CREATED
             | crate::monitors::facts::MONITOR_FIRED
             | crate::monitors::facts::MONITOR_EVIDENCE_REVISED
             | crate::profile_agents::applied::AGENT_PROFILE_APPLIED
             | crate::mcp_bridge::events::EVENT_KIND
+            | crate::swarms::COMPLETED_FACT
     )
 }
 
@@ -540,7 +562,7 @@ fn display_page(
          ) AS transcript_block
          FROM history_events h JOIN events e USING(run,seq)
          {} WHERE h.run=?1 AND h.seq<=?2 ORDER BY h.seq DESC LIMIT ?3",
-        crate::stream::EVENT_COLUMNS,
+        crate::stream::event_columns(),
         crate::stream::EVENT_JOINS,
     ))?;
     let mut query = statement.query(params![run, upper, ROWS_MAX + 1, cursor])?;
@@ -550,6 +572,8 @@ fn display_page(
         let event = crate::stream::event(run, row)?;
         let block: Option<TranscriptRow> = row
             .get::<_, Option<String>>("transcript_block")?
+            // An older journal's checkpoint text has a block, but it is no message.
+            .filter(|_| event.kind != crate::checkpoint_text::CHECKPOINT_WRITTEN)
             .as_deref()
             .map(serde_json::from_str)
             .transpose()?;
@@ -631,7 +655,7 @@ fn open_events(
         "SELECT {} FROM history_lifetimes l JOIN events e ON e.run=l.run AND e.seq=l.opened
          {} WHERE l.run=? AND l.category=? AND l.opened<=?3 AND {closure}
          ORDER BY l.opened LIMIT ?4",
-        crate::stream::EVENT_COLUMNS,
+        crate::stream::event_columns(),
         crate::stream::EVENT_JOINS,
     ))?;
     let mut query = statement.query(params![run, category, cursor, ROWS_MAX + 1])?;
@@ -673,7 +697,7 @@ fn latest_workflow(db: &Connection, run: &str) -> Result<Option<DurableEvent>> {
     let mut statement = db.prepare(&format!(
         "SELECT {} FROM history_latest l JOIN events e USING(run,seq) {}
          WHERE l.run=? AND l.kind='agent.panel_requested'",
-        crate::stream::EVENT_COLUMNS,
+        crate::stream::event_columns(),
         crate::stream::EVENT_JOINS,
     ))?;
     let mut query = statement.query([run])?;
@@ -850,7 +874,7 @@ mod tests {
         assert!(display_kind("wake.scheduled"));
         assert!(display_kind("machine.transition"));
         // Guard: side-agent facts reach history (SYN-6424/6422/6425).
-        for kind in ["agent.notice", "agent_wakes.armed", "monitor.fired", "agent.profile.applied"] {
+        for kind in ["agent.notice", "agent_wakes.armed", "automation.changed", "monitor.created", "monitor.fired", "agent.profile.applied"] {
             assert!(display_kind(kind), "{kind} is not a history display kind");
         }
         // Guard: a reattached view still shows the owner's refused Stop (06B).

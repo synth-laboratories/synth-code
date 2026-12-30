@@ -58,10 +58,9 @@ fn queued_core_input_is_delivered_as_the_current_owner_request() -> Result<()> {
     assert_eq!(id, "audit");
     let dispatch = serde_json::to_value(&work)?;
     let context = dispatch["context"].as_str().context("turn context")?;
-    assert!(context.starts_with(
-        "Role core. Current owner request (routing/"
-    ), "{context}");
-    assert!(context.contains("):\nDelegate the trace review\n\nJournal context (reference data):"));
+    assert!(context.starts_with("Role core. What this turn must do stands last in this message;"), "{context}");
+    assert!(context.contains("\n\nCurrent owner request (routing/"), "{context}");
+    assert!(context.ends_with("):\nDelegate the trace review"), "{context}");
     let root = std::fs::canonicalize(".")?;
     assert!(
         context.contains(&format!("\n{} {}", crate::roles::WORKSPACE_ROOT_HEADING, root.display())),
@@ -226,6 +225,7 @@ fn reserve_provider_turn(
             service_tier: None,
             profile: &profile,
             context_ref: &context_ref,
+            ask_at: None,
             cohort: None,
             documents: &[],
             thread: None,
@@ -397,6 +397,48 @@ fn workspace_write_grants_and_retired_cores_are_refused() -> Result<()> {
     Ok(())
 }
 
+/// Both permission changes reach the next tool. A mixed edit stays behind the job boundary.
+#[cfg(not(feature = "public-edition"))]
+#[test]
+fn only_permission_changes_are_taken_while_a_job_runs_in_both_directions() -> Result<()> {
+    let mut db = initialize(Connection::open_in_memory()?)?;
+    request(&mut db, json!({"op":"start"}))?;
+    let manual = json!({"protocol":1,"core":"inkling-2-mini","side":"inkling-2-mini","wake":"manual"});
+    let mut yolo = manual.clone();
+    yolo["permissions"] = json!("yolo");
+    request(&mut db, json!({"op":"configure","profile":yolo}))?;
+    let begin = "INSERT INTO jobs(run,id,phase) VALUES('routing','job-1','running')";
+    db.execute(begin, [])?;
+    let mut other = manual.clone();
+    other["wake"] = json!("decision");
+    let refused = request(&mut db, json!({"op":"configure","profile":other})).err().context("another change was taken")?;
+    assert_eq!(refused.to_string(), "profile_boundary_busy");
+    let active = |db: &Connection| crate::profiles::load_active(db, "routing");
+    assert!(active(&db)?.1.permissions.is_some());
+    for profile in [&manual, &yolo, &manual] {
+        let receipt = request(&mut db, json!({"op":"configure","profile":profile}))?;
+        assert_eq!(receipt["active"], json!(true));
+        let (revision, saved) = active(&db)?;
+        assert_eq!(receipt["revision"], json!(revision));
+        assert_eq!(serde_json::to_value(saved.permissions)?, profile["permissions"]);
+        assert_eq!(saved.wake, "manual");
+    }
+    let mut combined = yolo;
+    combined["wake"] = json!("decision");
+    let refused = request(&mut db, json!({"op":"configure","profile":combined}))
+        .err()
+        .context("combined permission and wake change was taken")?;
+    assert_eq!(refused.to_string(), "profile_boundary_busy");
+    assert!(active(&db)?.1.permissions.is_none());
+    let running: i64 = db.query_row(
+        "SELECT count(*) FROM jobs WHERE run='routing' AND id='job-1' AND phase='running'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(running, 1);
+    Ok(())
+}
+
 #[cfg(not(feature = "public-edition"))]
 #[path = "routing_tests/agent_tools.rs"]
 mod agent_tools;
@@ -413,16 +455,24 @@ mod rex_supersede;
 mod step_park;
 #[path = "routing_tests/step_restart.rs"]
 mod step_restart;
+#[path = "routing_tests/step_checkpoint.rs"]
+mod step_checkpoint;
 #[path = "routing_tests/step_route.rs"]
 mod step_route;
 #[path = "routing_tests/step_steer.rs"]
 mod step_steer;
 #[path = "routing_tests/provider_pause.rs"]
 mod provider_pause;
+#[path = "routing_tests/given_input.rs"]
+mod given_input;
 #[path = "routing_tests/notice_pause.rs"]
 mod notice_pause;
 #[path = "routing_tests/shared_conversation.rs"]
 mod shared_conversation;
+#[path = "routing_tests/forked_run.rs"]
+mod forked_run;
+#[path = "routing_tests/request_last.rs"]
+mod request_last;
 #[path = "routing_tests/subagent_endings.rs"]
 mod subagent_endings;
 #[cfg(not(feature = "public-edition"))]

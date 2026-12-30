@@ -57,6 +57,10 @@ pub(crate) struct Capability {
 }
 
 impl ProviderRoutes {
+    pub(crate) fn id(&'static self) -> &'static str {
+        &self.id
+    }
+
     pub(crate) fn default_model(&'static self) -> &'static str {
         &self.default_model
     }
@@ -86,12 +90,16 @@ static ROUTES: LazyLock<Vec<ProviderRoutes>> = LazyLock::new(|| {
         panic!("invalid embedded model routes");
     };
     assert_eq!(document.schema, SCHEMA);
+    let mut providers = std::collections::BTreeSet::new();
     for provider in &document.providers {
+        assert!(providers.insert(provider.id.clone()), "duplicate provider route");
+        let mut models = std::collections::BTreeSet::new();
         assert!(provider.models.iter().any(|model| model.id == provider.default_model));
         if let Efforts::Supported { levels, default } = &provider.efforts {
             assert!(levels.contains(default));
         }
         for model in &provider.models {
+            assert!(models.insert(model.id.as_str()), "duplicate model route");
             assert!(model.capabilities().iter().all(|capability| !capability.evidence.is_empty()));
         }
     }
@@ -112,9 +120,21 @@ pub(crate) fn model(provider_id: &str, model_id: &str) -> Option<&'static ModelR
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// One more provider is one more entry here and one more name in the two provider lists.
+    #[test]
+    fn every_provider_can_be_chosen_and_dispatched() {
+        for (id, _) in providers() {
+            let chosen: crate::models::Provider = serde_json::from_value(serde_json::json!(id)).unwrap();
+            assert_eq!(chosen.id(), id);
+            let dispatched = crate::roles::DispatchProvider::from_assignment(id).unwrap();
+            assert!(dispatched.is_stepped() && dispatched.id() == id);
+        }
+    }
 
     /// The descriptive inventory (limits, modalities) may not name a model the route list lacks.
     #[test]

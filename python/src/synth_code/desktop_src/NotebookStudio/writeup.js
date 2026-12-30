@@ -29,7 +29,7 @@ Studio.register("writeup", async function render(ui) {
 
   // A long name breaks after a dot, a slash or an underscore and nowhere else.
   const name = text => h("code", {}, text.split(/(?<=[._/])/).flatMap(part => [part, h("wbr")]));
-  const inline = text => text.split(/`([^`\n]+)`/).map((part, index) => index % 2 ? name(part) : part);
+  const inline = text => text.split(/`([^`\n]+)`/).map((part, index) => index % 2 ? name(part) : NotebookMath.inline(h, part));
   const rich = text => h("p", {class: "math-prose"}, inline(text));
   function difference(runs) {
     return h("p", {class: "math-prose", "aria-label": "Difference"}, runs.flatMap(([how, text]) => [
@@ -122,12 +122,12 @@ Studio.register("writeup", async function render(ui) {
   if (!state.page) {
     if (found.questions.length > 1) {
       if (!found.questions.some(item => item.id === state.question)) state.question = found.questions[0].id;
-      root.append(field("Question", select(found.questions.map(item => [item.id, item.title]), state.question,
+      root.append(field("Question", select(found.questions.map(item => [item.id, NotebookMath.line(item.title)]), state.question,
         id => { state.question = id; refresh(); })));
     }
     const params = found.questions.length > 1 ? {question_id: state.question} : {};
     const draft = await call("writeup/preview", params);
-    const body = column(h("h2", {}, draft.title), reviewed(draft.review));
+    const body = column(h("h2", {}, NotebookMath.brief(h, draft.title)), reviewed(draft.review));
     const tables = withTables(body, draft.tables, draft.sentences.map(item => item.section));
     let section = null;
     for (const [index, sentence] of draft.sentences.entries()) {

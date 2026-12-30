@@ -44,6 +44,15 @@ struct BlockState: Equatable, Sendable, Decodable {
     recordedAt = date
   }
 
+  /// The state of a pill that nothing else was said about.
+  var pill: PillState {
+    switch standing {
+    case .live: .running
+    case .finished: .done
+    case .stale, .unavailable: .stale
+    }
+  }
+
   /// What may still be said while the runtime that decides the standing is out of reach.
   var lastReported: BlockState { standing == .live ? BlockState(standing: .stale, recordedAt: recordedAt) : self }
 

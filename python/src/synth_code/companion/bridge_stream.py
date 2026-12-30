@@ -40,6 +40,8 @@ __all__ = [
     "BRIDGE_VERSION",
     "DEFAULT_CONTROL_QUEUE_MAX",
     "DEFAULT_DURABLE_QUEUE_MAX",
+    "DEFAULT_LIVE_BYTES_MAX",
+    "DEFAULT_LIVE_CHUNK_MAX_BYTES",
     "DEFAULT_LIVE_QUEUE_MAX",
     "DEFAULT_PRIORITY_QUEUE_MAX",
     "MAX_FRAME_BYTES",
@@ -70,13 +72,21 @@ DEFAULT_PRIORITY_QUEUE_MAX = 64
 DEFAULT_CONTROL_QUEUE_MAX = 256
 DEFAULT_DURABLE_QUEUE_MAX = 256
 DEFAULT_LIVE_QUEUE_MAX = 64
+DEFAULT_LIVE_CHUNK_MAX_BYTES = 65536
+DEFAULT_LIVE_BYTES_MAX = 524288
 
+# Canonical priority-lane methods shared with `macos/SideAngel/BridgeStream.swift`.
 PRIORITY_METHODS = frozenset({
     "bridge.hello",
     "bridge.resync_ack",
     "desktop-cancel",
-    "desktop-agent-stop", "desktop-job-stop",
+    "desktop-queue-steer",
+    "desktop-queue-withdraw",
+    "desktop-slash",
+    "desktop-agent-stop",
+    "desktop-job-stop",
     "desktop-decision",
+    "desktop-decision-all",
     "desktop-automation",
     "automation-action",
     "decide",
@@ -185,6 +195,19 @@ class CursorTracker:
         return not self._needs_resync
 
 
+def _trim_utf8_tail(text: str, max_bytes: int) -> str:
+    """Return the longest valid UTF-8 suffix of TEXT fitting within MAX_BYTES."""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    start = len(raw) - max_bytes
+    while start < len(raw) and (raw[start] & 0xC0) == 0x80:
+        start += 1
+    return raw[start:].decode("utf-8")
+
+
 @dataclass(frozen=True, slots=True)
 class LiveChunk:
     """Disposable live output delta keyed by `(turn, message)` for coalescing."""
@@ -196,10 +219,25 @@ class LiveChunk:
     text: str
     coalesced: bool = False
 
-    def coalesce(self, newer: LiveChunk) -> LiveChunk:
-        """Merge a newer chunk for the same `(turn, message)` so the next frame repairs content."""
+    def bounded(self, max_bytes: int = DEFAULT_LIVE_CHUNK_MAX_BYTES) -> LiveChunk:
+        """Cap this disposable chunk's UTF-8 payload to MAX_BYTES, preserving the latest tail."""
+        if len(self.text.encode("utf-8")) <= max_bytes:
+            return self
+        tail = _trim_utf8_tail(self.text, max_bytes)
+        dropped_chars = len(self.text) - len(tail)
+        return LiveChunk(
+            attachment=self.attachment,
+            turn=self.turn,
+            message=self.message,
+            offset=self.offset + dropped_chars,
+            text=tail,
+            coalesced=True,
+        )
+
+    def coalesce(self, newer: LiveChunk, *, max_bytes: int = DEFAULT_LIVE_CHUNK_MAX_BYTES) -> LiveChunk:
+        """Merge a newer chunk for the same `(turn, message)` within a strict byte budget."""
         if newer.offset == self.offset + len(self.text):
-            return LiveChunk(
+            merged = LiveChunk(
                 attachment=newer.attachment,
                 turn=newer.turn,
                 message=newer.message,
@@ -207,6 +245,7 @@ class LiveChunk:
                 text=self.text + newer.text,
                 coalesced=True,
             )
+            return merged.bounded(max_bytes)
         # Overlapping, reset, or out-of-band offset: newer chunk repairs from its own offset.
         return LiveChunk(
             attachment=newer.attachment,
@@ -215,7 +254,7 @@ class LiveChunk:
             offset=newer.offset,
             text=newer.text,
             coalesced=True,
-        )
+        ).bounded(max_bytes)
 
     def to_frame(self) -> dict[str, Any]:
         frame: dict[str, Any] = {
@@ -250,6 +289,12 @@ def is_handshake_request(message: Mapping[str, Any]) -> bool:
     )
 
 
+def _same_attachment(actual: str, expected: str) -> bool:
+    # Only ASCII strings are accepted by compare_digest. JSON can carry arbitrary
+    # Unicode, including lone surrogate escapes, even for an invalid attachment.
+    return secrets.compare_digest(actual.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass"))
+
+
 def parse_push_request(message: Mapping[str, Any], *, expected_attachment: str | None) -> ParsedRequest:
     """Strictly validate one `push.v1` request envelope."""
     if not isinstance(message, Mapping) or set(message) != {"v", "id", "method", "attachment", "params"}:
@@ -269,7 +314,7 @@ def parse_push_request(message: Mapping[str, Any], *, expected_attachment: str |
     params = message["params"]
     if not isinstance(params, dict):
         raise BridgeProtocolError("invalid_params", "params must be a JSON object")
-    if expected_attachment is not None and method != "bridge.hello" and attachment != expected_attachment:
+    if expected_attachment is not None and method != "bridge.hello" and not _same_attachment(attachment, expected_attachment):
         raise BridgeProtocolError("attachment_mismatch", "request attachment does not match active session")
     return ParsedRequest(id=req_id, method=method, attachment=attachment, params=params)
 
@@ -329,12 +374,16 @@ class BoundedOutboundQueue:
         control_max: int = DEFAULT_CONTROL_QUEUE_MAX,
         durable_max: int = DEFAULT_DURABLE_QUEUE_MAX,
         live_max: int = DEFAULT_LIVE_QUEUE_MAX,
+        live_chunk_max_bytes: int = DEFAULT_LIVE_CHUNK_MAX_BYTES,
+        live_bytes_max: int = DEFAULT_LIVE_BYTES_MAX,
     ) -> None:
         for name, value in (
             ("priority_max", priority_max),
             ("control_max", control_max),
             ("durable_max", durable_max),
             ("live_max", live_max),
+            ("live_chunk_max_bytes", live_chunk_max_bytes),
+            ("live_bytes_max", live_bytes_max),
         ):
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be >= 1")
@@ -343,12 +392,15 @@ class BoundedOutboundQueue:
         self._control_max = control_max
         self._durable_max = durable_max
         self._live_max = live_max
+        self._live_chunk_max_bytes = min(live_chunk_max_bytes, live_bytes_max)
+        self._live_bytes_max = live_bytes_max
 
         self._cond = threading.Condition()
         self._priority_responses: deque[dict[str, Any]] = deque()
         self._normal_responses: deque[dict[str, Any]] = deque()
         self._durable_events: deque[dict[str, Any]] = deque()
         self._live_chunks: OrderedDict[tuple[str, str], LiveChunk] = OrderedDict()
+        self._live_bytes = 0
 
         self._closed = False
         self._resync_required = False
@@ -357,6 +409,12 @@ class BoundedOutboundQueue:
         self.resync_count = 0
         self.live_coalesce_count = 0
         self.live_evicted_count = 0
+        self.live_truncated_count = 0
+
+    @property
+    def live_buffered_bytes(self) -> int:
+        with self._cond:
+            return self._live_bytes
 
     @property
     def resync_required(self) -> bool:
@@ -414,8 +472,7 @@ class BoundedOutboundQueue:
                 changes=changes,
             )
             self._durable_events.append(frame)
-            if through > self._last_durable_cursor:
-                self._last_durable_cursor = through
+            self._last_durable_cursor = max(self._last_durable_cursor, through)
             self._cond.notify_all()
             return True
 
@@ -427,14 +484,36 @@ class BoundedOutboundQueue:
             key = (chunk.turn, chunk.message)
             existing = self._live_chunks.get(key)
             if existing is not None:
-                self._live_chunks[key] = existing.coalesce(chunk)
+                old_bytes = len(existing.text.encode("utf-8"))
+                raw_len = (
+                    len(existing.text.encode("utf-8")) + len(chunk.text.encode("utf-8"))
+                    if chunk.offset == existing.offset + len(existing.text)
+                    else len(chunk.text.encode("utf-8"))
+                )
+                merged = existing.coalesce(chunk, max_bytes=self._live_chunk_max_bytes)
+                new_bytes = len(merged.text.encode("utf-8"))
+                if new_bytes < raw_len:
+                    self.live_truncated_count += 1
+                self._live_chunks[key] = merged
                 self._live_chunks.move_to_end(key)
+                self._live_bytes = max(0, self._live_bytes - old_bytes) + new_bytes
                 self.live_coalesce_count += 1
             else:
+                raw_bytes = len(chunk.text.encode("utf-8"))
+                bounded = chunk.bounded(self._live_chunk_max_bytes)
+                new_bytes = len(bounded.text.encode("utf-8"))
+                if new_bytes < raw_bytes:
+                    self.live_truncated_count += 1
                 if len(self._live_chunks) >= self._live_max:
-                    self._live_chunks.popitem(last=False)
+                    _, evicted = self._live_chunks.popitem(last=False)
+                    self._live_bytes = max(0, self._live_bytes - len(evicted.text.encode("utf-8")))
                     self.live_evicted_count += 1
-                self._live_chunks[key] = chunk
+                self._live_chunks[key] = bounded
+                self._live_bytes += new_bytes
+            while self._live_bytes > self._live_bytes_max and len(self._live_chunks) > 1:
+                _, evicted = self._live_chunks.popitem(last=False)
+                self._live_bytes = max(0, self._live_bytes - len(evicted.text.encode("utf-8")))
+                self.live_evicted_count += 1
             self._cond.notify_all()
             return True
 
@@ -451,6 +530,7 @@ class BoundedOutboundQueue:
         with self._cond:
             self._durable_events.clear()
             self._live_chunks.clear()
+            self._live_bytes = 0
             self._last_durable_cursor = cursor
             self._last_written_cursor = cursor
             self._resync_required = False
@@ -459,6 +539,7 @@ class BoundedOutboundQueue:
     def _trigger_resync_locked(self, reason: str) -> None:
         self._durable_events.clear()
         self._live_chunks.clear()
+        self._live_bytes = 0
         already_latched = self._resync_required
         self._resync_required = True
         self.resync_count += 1
@@ -480,9 +561,8 @@ class BoundedOutboundQueue:
             while not self._has_items_locked():
                 if self._closed:
                     return None
-                if not self._cond.wait(timeout=timeout):
-                    if not self._has_items_locked():
-                        return None
+                if not self._cond.wait(timeout=timeout) and not self._has_items_locked():
+                    return None
             if self._priority_responses:
                 return self._priority_responses.popleft()
             if self._normal_responses:
@@ -494,6 +574,7 @@ class BoundedOutboundQueue:
                     self._last_written_cursor = through
                 return frame
             _, chunk = self._live_chunks.popitem(last=False)
+            self._live_bytes = max(0, self._live_bytes - len(chunk.text.encode("utf-8")))
             return chunk.to_frame()
 
     def _has_items_locked(self) -> bool:
@@ -525,6 +606,8 @@ class PushBridgeServer:
         control_max: int = DEFAULT_CONTROL_QUEUE_MAX,
         durable_max: int = DEFAULT_DURABLE_QUEUE_MAX,
         live_max: int = DEFAULT_LIVE_QUEUE_MAX,
+        live_chunk_max_bytes: int = DEFAULT_LIVE_CHUNK_MAX_BYTES,
+        live_bytes_max: int = DEFAULT_LIVE_BYTES_MAX,
         normal_workers: int = 4,
         priority_workers: int = 2,
         max_in_flight: int = 32,
@@ -538,6 +621,7 @@ class PushBridgeServer:
         self._handler = handler
         self._allowed_methods = allowed_methods | BRIDGE_CONTROL_METHODS
         self._max_in_flight = max_in_flight
+        self._priority_max_in_flight = priority_max
         self._on_subscribe = on_subscribe
         self._on_unsubscribe = on_unsubscribe
         self._on_resync_ack = on_resync_ack
@@ -548,9 +632,12 @@ class PushBridgeServer:
             control_max=control_max,
             durable_max=durable_max,
             live_max=live_max,
+            live_chunk_max_bytes=live_chunk_max_bytes,
+            live_bytes_max=live_bytes_max,
         )
         self._state_lock = threading.Lock()
         self._in_flight = 0
+        self._priority_in_flight = 0
         self._stopped = threading.Event()
         self._normal_pool = ThreadPoolExecutor(max_workers=normal_workers, thread_name_prefix="bridge-normal")
         self._priority_pool = ThreadPoolExecutor(max_workers=priority_workers, thread_name_prefix="bridge-priority")
@@ -558,7 +645,7 @@ class PushBridgeServer:
         self.write_error: BaseException | None = None
 
     def handshake_result(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "bridge_protocol": BRIDGE_PROTOCOL_PUSH_V1,
             "attachment": self.attachment,
             "limits": {
@@ -569,6 +656,9 @@ class PushBridgeServer:
                 "priority_queue_max": self.outbound._priority_max,
             },
         }
+        if "desktop-opening-snapshot" in self._allowed_methods:
+            result["opening_snapshot"] = True
+        return result
 
     def publish_changes(self, *, after: int, through: int, changes: list[dict[str, Any]]) -> bool:
         return self.outbound.enqueue_durable("changes", after=after, through=through, changes=changes)
@@ -596,7 +686,7 @@ class PushBridgeServer:
         if through is None:
             effective_through = effective_after
         else:
-            effective_through = through if through >= effective_after else effective_after
+            effective_through = max(through, effective_after)
         return self.outbound.enqueue_durable(
             "approval.settled",
             after=effective_after,
@@ -635,6 +725,7 @@ class PushBridgeServer:
 
     def serve(self, *, initial_handshake: ParsedRequest | None = None) -> None:
         """Start the single writer thread, emit optional handshake reply, and run the reader loop."""
+        self._handshaked = initial_handshake is not None
         self._writer_thread = threading.Thread(target=self._writer_loop, name="bridge-writer", daemon=True)
         self._writer_thread.start()
         try:
@@ -665,6 +756,12 @@ class PushBridgeServer:
                 if type(raw_id) is int and 0 < raw_id < 2**53:
                     req_id = raw_id
                 request = parse_push_request(decoded, expected_attachment=self.attachment)
+                if request.method == "bridge.hello":
+                    if getattr(self, "_handshaked", False):
+                        if not _same_attachment(request.attachment, self.attachment):
+                            raise BridgeProtocolError("attachment_mismatch", "request attachment does not match active session")
+                    else:
+                        self._handshaked = True
             except (BridgeProtocolError, ValueError, TypeError, KeyError) as error:
                 code = error.code if isinstance(error, BridgeProtocolError) else refusal(error)
                 msg = error.message if isinstance(error, BridgeProtocolError) else refusal_words(code)
@@ -690,7 +787,14 @@ class PushBridgeServer:
                     self._in_flight += 1
             else:
                 with self._state_lock:
+                    if self._priority_in_flight >= self._priority_max_in_flight:
+                        self.outbound.enqueue_response(
+                            encode_error_frame(request.id, "bridge_overloaded", "too many priority requests"),
+                            priority=True,
+                        )
+                        continue
                     self._in_flight += 1
+                    self._priority_in_flight += 1
 
             pool = self._priority_pool if is_priority else self._normal_pool
             pool.submit(self._execute_request, request, is_priority)
@@ -733,6 +837,8 @@ class PushBridgeServer:
         finally:
             with self._state_lock:
                 self._in_flight = max(0, self._in_flight - 1)
+                if is_priority:
+                    self._priority_in_flight = max(0, self._priority_in_flight - 1)
 
         if not self.outbound.enqueue_response(frame, priority=is_priority):
             # Outbound response queue saturated; drop connection fail-closed.
@@ -752,6 +858,10 @@ class PushBridgeServer:
                         encoded = canonical(
                             encode_error_frame(req_id, "app_response_limit", "response exceeds 1 MiB limit")
                         )
+                    elif frame.get("event") == "live":
+                        # Disposable live frames must never discard durable cursor continuity.
+                        self.outbound.live_evicted_count += 1
+                        continue
                     else:
                         self.outbound.trigger_resync("frame_size_limit")
                         continue

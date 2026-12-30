@@ -133,7 +133,8 @@ def _build_opaque_permission_options(preview: ApprovalPreview) -> list[_OpaquePe
     specs = (
         (ApprovalChoice.APPROVE, ApprovalScope.ONCE, "allow_once", "Approve once"),
         (ApprovalChoice.DENY, ApprovalScope.ONCE, "reject_once", "Deny"),
-        (ApprovalChoice.GRANT_TOOL, ApprovalScope.TOOL, "allow_always", button_label(preview.source_tool)),
+        (ApprovalChoice.GRANT_TOOL, ApprovalScope.TOOL, "allow_always",
+         " · ".join(filter(None, (button_label(preview.source_tool), preview.standing_covers)))),
     )
     options: list[_OpaquePermissionOption] = []
     for choice, scope, acp_kind, label in specs:
@@ -212,6 +213,10 @@ class AcpApprovalBridge:
             or not capabilities.structured_approval_preview
         ):
             self._defer(session_id, preview, "acp_host_lacks_preview_or_approval_authority", emit_notification)
+            return
+
+        if preview.persons_own:
+            self._defer(session_id, preview, "approval_person_required", emit_notification)
             return
 
         options = _build_opaque_permission_options(preview)

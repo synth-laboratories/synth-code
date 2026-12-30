@@ -7,6 +7,7 @@ import re
 import shutil
 import uuid
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from synth_code.plugin_sdk import (
@@ -200,9 +201,9 @@ def compute_permission_diff(
             reasons.append(f"compute_mode:{comp_before.value}->{after.compute_mode.value}")
         if (after.max_compute_usd or 0.0) > (usd_before or 0.0):
             reasons.append(f"max_compute_usd:{usd_before or 0.0:.2f}->{after.max_compute_usd or 0.0:.2f}")
-        if seeds_before is not None and after.max_seeds is not None and after.max_seeds > seeds_before:
+        if (after.max_seeds or 0) > (seeds_before or 0):
             reasons.append(f"max_seeds:{seeds_before}->{after.max_seeds}")
-        if steps_before is not None and after.max_steps is not None and after.max_steps > steps_before:
+        if (after.max_steps or 0) > (steps_before or 0):
             reasons.append(f"max_steps:{steps_before}->{after.max_steps}")
 
     return PermissionDiffSummary(
@@ -224,6 +225,40 @@ def compute_permission_diff(
         widens_grants=bool(reasons),
         widening_reasons=tuple(reasons),
     )
+
+
+def message_recipients(manifest: PluginManifest) -> frozenset[str]:
+    """All destinations enabled by this revision's triggers and agents."""
+    recipients: set[str] = set()
+    for trig in manifest.triggers:
+        recipients.update(trig.target_roles)
+    for agent in manifest.agents:
+        recipients.update(agent.message_targets)
+    return frozenset(recipients)
+
+
+def manifest_permission_diff(
+    before: PluginManifest | None,
+    after: PluginManifest,
+    *,
+    before_approved_capabilities: frozenset[Capability] | None,
+) -> PermissionDiffSummary:
+    """Compare the grant and the named resources included in the runtime scope."""
+    change = compute_permission_diff(
+        before.grants if before is not None else None,
+        after.grants,
+        before_approved_capabilities=before_approved_capabilities,
+    )
+    if before is None:
+        return change
+    tools = {tool.id for tool in after.tools} - {tool.id for tool in before.tools}
+    recipients = message_recipients(after) - message_recipients(before)
+    reasons = (
+        *change.widening_reasons,
+        *(f"tool_added:{tool}" for tool in sorted(tools)),
+        *(f"recipient_added:{role}" for role in sorted(recipients)),
+    )
+    return replace(change, widens_grants=bool(reasons), widening_reasons=reasons)
 
 
 def _read_regular_tree(root: Path) -> dict[str, str]:
@@ -321,12 +356,6 @@ def build_review_packet(
     revision_digest = compute_plugin_tree_digest(staged_dir)
 
     view_files = tuple(sorted(rel for rel in after_files if rel.startswith("views/") and rel.endswith(".toml")))
-    recipients: set[str] = set()
-    for trig in manifest.triggers:
-        recipients.update(trig.target_roles)
-    for agent in manifest.agents:
-        recipients.update(agent.message_targets)
-
     settings_defaults = manifest.settings.defaults if manifest.settings is not None else {}
     raw_conf = settings_defaults.get("confidence_level")
     raw_gain = settings_defaults.get("min_survival_gain")
@@ -340,9 +369,9 @@ def build_review_packet(
         confidence_level=float(raw_conf) if isinstance(raw_conf, (int, float)) else None,
         min_survival_gain=float(raw_gain) if isinstance(raw_gain, (int, float)) else None,
     )
-    perm_diff = compute_permission_diff(
-        prior_manifest.grants if prior_manifest is not None else None,
-        manifest.grants,
+    perm_diff = manifest_permission_diff(
+        prior_manifest,
+        manifest,
         before_approved_capabilities=active_approved_capabilities,
     )
 
@@ -372,7 +401,7 @@ def build_review_packet(
         view_ids=tuple(v.id for v in manifest.views),
         triggers=tuple(sorted({t.event_type for t in manifest.triggers})),
         trigger_ids=tuple(t.id for t in manifest.triggers),
-        intended_recipients=tuple(sorted(recipients)),
+        intended_recipients=tuple(sorted(message_recipients(manifest))),
         requested_permissions=perm_diff,
         max_compute_exposure=_format_compute_exposure(manifest),
         max_compute_usd=manifest.grants.max_compute_usd,

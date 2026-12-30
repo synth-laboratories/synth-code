@@ -137,7 +137,7 @@ def summarize_journal_event(event: Mapping[str, Any], *, max_field_chars: int = 
         summary["op"] = _clip(change_obj["op"], max_field_chars)
     if (record := owner_steer_record(event)) is not None:
         summary["operation"] = _clip(record.operation, max_field_chars)
-        summary["steering_status"] = record.status.value
+        summary["steering_status"] = record.status.desktop_value
         summary["delivery"] = "turn_only"
         if kind == "input.steer_step_included":
             for field in ("step", "requested_seq"):
@@ -317,7 +317,7 @@ class DaemonPushPump:
 
     def _daemon_loop(self) -> None:
         assert self._target is not None
-        target, delay = self._target, self._config.initial_backoff_seconds
+        target, delay, connected = self._target, self._config.initial_backoff_seconds, None
         while True:
             with self._cond:
                 while not self._closed and self._subscribed and self._resync_paused:
@@ -335,6 +335,7 @@ class DaemonPushPump:
                         continue
                     self._active_conn = conn
                 self._handshake_and_subscribe(conn, start_cursor)
+                connected = gen
                 while not attempt_stop.is_set() and (frame := conn.next_push(attempt_stop)) is not None:
                     if not self._dispatch_push_frame(frame, gen=gen, run=target.run):
                         break
@@ -344,6 +345,10 @@ class DaemonPushPump:
                 with self._cond:
                     if self._generation == gen and self._subscribed and not self._closed:
                         self.last_error = error
+                absent = isinstance(error, (FileNotFoundError, ConnectionRefusedError))
+                if connected == gen and absent and delay == self._config.max_backoff_seconds:
+                    # Not a restart: the runtime is gone. Without a word the app shows its last turn as running for good.
+                    self._resync_for_gen(gen, "runtime_gone")
             finally:
                 with self._cond:
                     if self._active_gen_locked(gen):
@@ -357,7 +362,9 @@ class DaemonPushPump:
                     delay = self._config.initial_backoff_seconds
                     continue
                 self.reconnect_count += 1
-                self._cond.wait_for(lambda: self._closed or not self._subscribed or self._generation != gen, timeout=delay)
+                self._cond.wait_for(
+                    lambda gen=gen: self._closed or not self._subscribed or self._generation != gen, timeout=delay
+                )
                 delay = min(delay * 2.0, self._config.max_backoff_seconds)
 
     def _handshake_and_subscribe(self, conn: Connection, after: int) -> None:

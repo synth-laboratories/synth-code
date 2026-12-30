@@ -36,6 +36,11 @@ def _subagent_rows(nodes):
                "state": node["state"], "result": node.get("result")}
 
 
+# How long an operation may take before its reply counts as lost. A box is made and read by Docker.
+_TIMEOUTS = {"turn": 910, "execute": 55, "source.health": 55,
+             "box_plan": 60, "box_start": 300, "box_changes": 60, "box_change": 60, "box_check": 60, "box_copy_back": 120, "box_agent": 120}
+
+
 class Rejected(ValueError):
     def __init__(self, message, *, refusal=None, fault=None):
         super().__init__(message)
@@ -89,7 +94,11 @@ class Client:
         self.run = run
         self.version = version
         self._lock = Lock()
+        # An offline conversation needs a runtime that is offline too. Local helpers of the app, Rex and
+        # other agents pass `--offline` for themselves and work beside a normal session.
+        self.must_be_offline = False
         self._transport = None
+        self._event_connection: object | None = None
         self._closed = False
         self._subscription = None
         self.edition = Edition.BETA
@@ -240,6 +249,14 @@ class Client:
         if transport is not None:
             transport.close()
 
+    @property
+    def event_connection(self) -> object | None:
+        """An identity for cached journal pages. A new transport always gets a new identity."""
+        with self._lock:
+            if self._closed or self._transport is None or self._transport.closed:
+                return None
+            return self._event_connection
+
     def page(self, after: int) -> list[Event]:
         events = self.send("events", after=after, limit=LIMITS.client_event_page_rows)["events"]
         if self.viewer is None:
@@ -271,6 +288,16 @@ class Client:
         if self.viewer is not None or "side_angel_v1" not in self.capabilities:
             raise Rejected("side_angel_unavailable")
         return self.send("side_angel", request={"action": action, **fields})
+
+    def send_for_agent(self, op: str, **fields: object) -> dict:
+        """Send a message or a steer for an agent outside the run. The journal then does not take it for the
+        person's own words. A runtime that does not know the field has no rule that asks who wrote one.
+        """
+        self._connection()
+        fields.pop("sender", None)
+        if "input_sender" in self.capabilities:
+            fields["sender"] = "outside_agent"
+        return self.send(op, **fields)
 
     def record_mcp_event(
         self,
@@ -346,6 +373,13 @@ class Client:
                         or "subscribe" not in metadata["capabilities"]
                     ):
                         raise ConnectionError("Local engine does not support v2 subscriptions")
+                    if self.must_be_offline and metadata.get("offline") is not True:
+                        detail = "This runtime has not confirmed offline mode."
+                        raise Rejected(detail, refusal={
+                            "code": "offline_runtime_required",
+                            "detail": detail,
+                            "hint": "Stop the existing runtime and reopen with --offline.",
+                        })
                     self.edition = edition_from_initialize(metadata)
                     self.capabilities = frozenset(metadata["capabilities"])
                     limits = metadata.get("limits")
@@ -356,11 +390,12 @@ class Client:
                     transport.close()
                     raise
                 self._transport = transport
+                self._event_connection = object()
             return self._transport
 
     def send(self, op, **fields):
         # A busy journal can delay a live publisher's health acknowledgement.
-        timeout = {"turn": 910, "execute": 55, "source.health": 55}.get(op, 12)
+        timeout = _TIMEOUTS.get(op, 12)
         connection = self._connection()
         if op == "source.register" and "agent_ui_views" not in self.capabilities:
             fields.pop("views", None)
@@ -422,6 +457,8 @@ class Client:
             "nodes": list(_subagent_rows(snapshot.get("nodes"))),
             "open_tool_clocks": snapshot.get("open_tool_clocks"),
             "model_targets": snapshot.get("model_targets", ()),
+            "extra_folder": snapshot.get("extra_folder"),
+            "agent_box": snapshot.get("agent_box"),
             "workflow_event": snapshot.get("workflow_event"),
             "view_state": snapshot.get("view_state"),
             "agent_ui": snapshot.get("agent_ui"),
@@ -441,7 +478,9 @@ class Client:
             # The upsert carries the canonical display row, including its original anchor.
             block = self._hydrate_block(block, resolved)
             event = {**event, "history_change": {**change, "upsert": block}}
-        if event["kind"] not in {"message.completed", "reasoning.summary"}:
+        if event["kind"] not in {
+            "message.completed", "reasoning.summary", "history.carried", "step.checkpoint_written",
+        }:
             return event
         payload = event["payload"]
         if payload.get("text_ref") is None or isinstance(payload.get("text"), str):
@@ -504,6 +543,7 @@ class Subscription:
         self._condition = Condition()
         self._queue = deque()
         self._stopped = StopSignal()
+        self._initial_history_ready = not with_history
         self._worker = Thread(target=self._follow, daemon=True, name="synth-subscription")
         self._worker.start()
 
@@ -525,6 +565,19 @@ class Subscription:
                 self._client._subscription = None
                 if self._client._transport is not None:
                     self._client._transport.close()
+
+    def wait_initial_history(self, timeout: float = 0.05) -> bool:
+        """Wait briefly for the initial history (or failure) frame to queue."""
+        if timeout < 0:
+            raise ValueError("timeout must be non-negative")
+        with self._condition:
+            if self._initial_history_ready or self._stopped.is_set():
+                return self._initial_history_ready
+            self._condition.wait_for(
+                lambda: self._initial_history_ready or self._stopped.is_set(),
+                timeout=timeout,
+            )
+            return self._initial_history_ready
 
     def drain(self):
         with self._condition:
@@ -553,6 +606,8 @@ class Subscription:
             if self._stopped.is_set():
                 return False
             self._queue.append(frame)
+            if frame.get("type") in {"history", "disconnected", "refused"}:
+                self._initial_history_ready = True
             self._condition.notify_all()
         self._wake()
         return True
@@ -570,8 +625,15 @@ class Subscription:
                     history, state = self._client.history_page()
                     if history["cursor"] < self._cursor:
                         raise ConnectionError(f"Transcript snapshot precedes #{self._cursor}")
-                    if self._source is None and self._client.viewer is None and history.get("before"):
-                        state["earlier"] = _backfill_core(self._client, history, state)
+                    if self._source is None and self._client.viewer is None:
+                        if history.get("before"):
+                            state["earlier"] = _backfill_core(self._client, history, state)
+                        if state.get("sources"):
+                            from .tool_call_paths import grade_history
+
+                            grades = grade_history(self._client, state["sources"], history["cursor"])
+                            if grades is not None:
+                                state["grade_history"] = grades
                     if not self._publish({"type": "history", "history": history, "state": state}):
                         return
                     self._cursor = history["cursor"]

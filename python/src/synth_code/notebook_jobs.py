@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .limits import LIMITS
+from .notebook_lock import let_go
 
 __all__ = ("INDEPENDENT", "active", "record")
 
@@ -44,18 +45,23 @@ def record(owner: Path, project_id: str, action: str):
     folder = _folder(owner)
     payload = {"project_id": project_id, "kind": INDEPENDENT[action], "state": "in_progress"}
     # Publish only after taking the lock and flushing the complete record.
-    with tempfile.NamedTemporaryFile(
-        mode="w", dir=folder, prefix=".starting-", delete=False
-    ) as file:
-        path = Path(file.name)
-        try:
-            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            json.dump(payload, file)
-            file.flush()
-            path = path.rename(folder / ("job-" + path.name.removeprefix(".starting-")))
-            yield
-        finally:
-            path.unlink(missing_ok=True)
+    fd, raw_path = tempfile.mkstemp(dir=folder, prefix=".starting-")
+    path = Path(raw_path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("unsafe_job_storage")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        data = json.dumps(payload).encode("utf-8")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        path = path.rename(folder / ("job-" + path.name.removeprefix(".starting-")))
+        yield
+    finally:
+        path.unlink(missing_ok=True)
+        let_go(fd)
 
 
 def active(owner: Path, project_id: str | None) -> tuple[list[dict], bool]:
@@ -71,9 +77,10 @@ def active(owner: Path, project_id: str | None) -> tuple[list[dict], bool]:
             if not entry.name.startswith("job-"):
                 continue
             try:
-                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                with os.fdopen(os.open(entry.path, flags), "rb") as file:
-                    info = os.fstat(file.fileno())
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+                fd = os.open(entry.path, flags)
+                try:
+                    info = os.fstat(fd)
                     if (
                         not stat.S_ISREG(info.st_mode)
                         or info.st_uid != os.getuid()
@@ -84,9 +91,17 @@ def active(owner: Path, project_id: str | None) -> tuple[list[dict], bool]:
                         incomplete = True
                         continue
                     try:
-                        fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                     except BlockingIOError:
-                        item = json.loads(file.read(2049))
+                        chunks: list[bytes] = []
+                        remaining = 2049
+                        while remaining > 0:
+                            chunk = os.read(fd, remaining)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            remaining -= len(chunk)
+                        item = json.loads(b"".join(chunks))
                         if (
                             not isinstance(item, dict)
                             or set(item) != {"project_id", "kind", "state"}
@@ -100,6 +115,8 @@ def active(owner: Path, project_id: str | None) -> tuple[list[dict], bool]:
                     else:
                         # Only a dead process can leave a published, unlocked marker.
                         Path(entry.path).unlink(missing_ok=True)
+                finally:
+                    let_go(fd)
             except FileNotFoundError:
                 continue
             except (OSError, ValueError, RecursionError):

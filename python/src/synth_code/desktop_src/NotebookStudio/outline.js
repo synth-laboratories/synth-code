@@ -20,6 +20,32 @@ const NotebookOutline = (() => {
     return { byId, hasChildren };
   }
 
+  function hiddenCount(blocks, id, indexMap) {
+    const start = blockIndex(blocks, id, indexMap);
+    return start < 0 ? 0 : Math.max(0, subtreeEnd(blocks, start) - start - 1);
+  }
+
+  function zoomTrail(blocks, zoomId, index) {
+    if (!zoomId || !index?.byId?.has(zoomId)) return [];
+    const trail = [];
+    let pos = index.byId.get(zoomId);
+    let needDepth = Number(blocks[pos].depth || 0);
+    trail.push(blocks[pos]);
+    for (let i = pos - 1; i >= 0 && needDepth > 0; i -= 1) {
+      const d = Number(blocks[i].depth || 0);
+      if (d < needDepth) { trail.push(blocks[i]); needDepth = d; }
+    }
+    return trail.reverse();
+  }
+
+  function zoomedBlocks(blocks, zoomId, indexMap) {
+    if (!zoomId) return { items: blocks, baseDepth: 0 };
+    const start = blockIndex(blocks, zoomId, indexMap);
+    if (start < 0) return { items: blocks, baseDepth: 0 };
+    const end = subtreeEnd(blocks, start);
+    return { items: blocks.slice(start, end), baseDepth: Number(blocks[start].depth || 0) };
+  }
+
   function blockIndex(blocks, id, indexMap) {
     if (indexMap) return indexMap.has(id) ? indexMap.get(id) : -1;
     return blocks.findIndex(item => item.id === id);
@@ -127,8 +153,9 @@ const NotebookOutline = (() => {
 
   function renderBlockFragment(doc, blocks, opts) {
     const {
-      h, activeId, selectedIds, hasChildren, collapsedIds,
-      onCreateRow, renderActive, onToggleCollapse, renderAfterRow, renderText = text => [text], renderKind = () => null,
+      h, activeId, selectedIds, hasChildren, collapsedIds, countHidden, baseDepth = 0,
+      onCreateRow, renderActive, onToggleCollapse, onZoom, renderAfterRow,
+      renderText = text => [text], renderKind = () => null,
     } = opts;
     const win = sliceWindow(blocks, opts.offset || 0, opts.windowSize || DEFAULT_WINDOW_SIZE);
     const fragment = doc.createDocumentFragment();
@@ -137,15 +164,19 @@ const NotebookOutline = (() => {
       const block = win.items[i];
       const isMulti = Boolean(multi && selectedIds.has(block.id));
       const isActive = !multi && block.id === activeId;
-      const item = h("div", {
-        class: "outline-block" + (isMulti ? " multi-selected" : "") + (isActive ? " active" : ""),
+      const isBranch = Boolean(hasChildren && hasChildren.has(block.id));
+      const isCollapsed = Boolean(isBranch && collapsedIds && collapsedIds.has(block.id));
+      const relDepth = Math.min(Math.max(0, Number(block.depth || 0) - baseDepth), 8);
+      const props = {
+        class: "outline-block" + (isMulti ? " multi-selected" : "") + (isActive ? " active" : "") + (isCollapsed ? " is-collapsed" : ""),
         role: "treeitem", "aria-selected": String(isMulti || isActive), "data-block-id": block.id,
-      });
-      item.style.paddingLeft = Math.min(Number(block.depth || 0), 8) * 18 + "px";
-      if (hasChildren && hasChildren.has(block.id)) {
-        const isCollapsed = Boolean(collapsedIds && collapsedIds.has(block.id));
+      };
+      if (relDepth > 0) props["data-depth"] = String(relDepth);
+      const item = h("div", props);
+      item.style.paddingLeft = relDepth * 18 + "px";
+      if (isBranch) {
         const toggle = h("button", {
-          type: "button", class: "outline-bullet",
+          type: "button", class: "outline-bullet outline-toggle",
           "aria-expanded": String(!isCollapsed), "aria-label": isCollapsed ? "Expand" : "Collapse",
         }, isCollapsed ? "▸" : "▾");
         if (onToggleCollapse) toggle.addEventListener("click", ev => { ev.stopPropagation(); onToggleCollapse(block.id); });
@@ -153,12 +184,29 @@ const NotebookOutline = (() => {
       }
       const kind = renderKind(block);
       const bullet = h("button", {
-        type: "button", class: "outline-bullet", draggable: true, "aria-label": "Drag block",
+        type: "button",
+        class: isCollapsed ? "outline-bullet is-collapsed" : "outline-bullet",
+        draggable: true, "aria-label": "Drag block",
       }, kind ? kind.mark : block.question ? "◇" : "•");
+      if (onZoom) bullet.addEventListener("click", ev => { ev.stopPropagation(); onZoom(block.id); });
       item.append(
         bullet,
-        isActive && renderActive ? renderActive(block) : h("div", { class: "outline-text" }, ...renderText(block.display_text || block.text || " "))
+        isActive && renderActive ? renderActive(block) : h("div", { class: "outline-text" }, ...renderText(block.display_text || block.text || " ", block))
       );
+      if (isCollapsed && countHidden) {
+        const hidden = countHidden(block.id);
+        if (hidden > 0) {
+          const pill = h("button", {
+            type: "button", class: "outline-fold-count",
+            "aria-label": `Expand ${hidden} hidden ${hidden === 1 ? "block" : "blocks"}`,
+          }, `+${hidden}`);
+          if (onToggleCollapse) pill.addEventListener("click", ev => { ev.stopPropagation(); onToggleCollapse(block.id); });
+          item.append(pill);
+        }
+      }
+      if (block.reference_count > 0) {
+        item.append(h("span", { class: "outline-ref-count", title: `${block.reference_count} references` }, String(block.reference_count)));
+      }
       if (kind) item.append(kind.open);
       if (onCreateRow) onCreateRow(item, bullet, block, isActive);
       fragment.append(item);
@@ -190,16 +238,11 @@ const NotebookOutline = (() => {
   function formatMarkdownOutline(blocks, selectedIds) {
     const roots = new Set(topLevelSelected(blocks, selectedIds).map(item => item.id));
     if (!roots.size) return "";
-    const included = [];
-    const seen = new Set();
+    const included = [], seen = new Set();
     for (let i = 0; i < blocks.length; i += 1) {
       if (!roots.has(blocks[i].id) || seen.has(blocks[i].id)) continue;
-      const end = subtreeEnd(blocks, i);
-      for (let j = i; j < end; j += 1) {
-        if (!seen.has(blocks[j].id)) {
-          seen.add(blocks[j].id);
-          included.push(blocks[j]);
-        }
+      for (let j = i, end = subtreeEnd(blocks, i); j < end; j += 1) {
+        if (!seen.has(blocks[j].id)) { seen.add(blocks[j].id); included.push(blocks[j]); }
       }
     }
     if (!included.length) return "";
@@ -207,98 +250,62 @@ const NotebookOutline = (() => {
     const lines = [];
     for (const block of included) {
       const rel = Math.max(0, Number(block.depth || 0) - minDepth);
-      const prefix = "  ".repeat(rel) + "- ";
       const parts = String(block.text || "").split(/\r?\n/);
-      lines.push(prefix + (parts[0] || ""));
-      const cont = "  ".repeat(rel + 1);
-      for (let k = 1; k < parts.length; k += 1) {
-        lines.push(cont + parts[k]);
-      }
+      lines.push("  ".repeat(rel) + "- " + (parts[0] || ""));
+      for (let k = 1, cont = "  ".repeat(rel + 1); k < parts.length; k += 1) lines.push(cont + parts[k]);
     }
     return lines.join("\n");
   }
 
   function detectAutocompleteTrigger(text, caret) {
-    if (typeof text !== "string" || !Number.isInteger(caret) || caret < 2 || caret > text.length) {
-      return null;
-    }
+    if (typeof text !== "string" || !Number.isInteger(caret) || caret < 2 || caret > text.length) return null;
     const before = text.slice(0, caret);
-    const candidates = [
-      { kind: "page", open: "[[", close: "]]" },
-      { kind: "block", open: "((", close: "))" },
-    ];
     let best = null;
-    for (const spec of candidates) {
+    for (const spec of [{ kind: "page", open: "[[", close: "]]" }, { kind: "block", open: "((", close: "))" }]) {
       const idx = before.lastIndexOf(spec.open);
       if (idx < 0) continue;
       const query = before.slice(idx + spec.open.length);
       if (query.includes("\n") || query.includes(spec.close) || query.includes(spec.open)) continue;
       if (!best || idx > best.start) {
-        best = {
-          kind: spec.kind,
-          start: idx,
-          caret,
-          query,
-          openToken: spec.open,
-          closeToken: spec.close,
-        };
+        best = { kind: spec.kind, start: idx, caret, query, openToken: spec.open, closeToken: spec.close };
       }
     }
     return best;
   }
 
   function applyAutocompleteInsertion(text, trigger, insertToken) {
-    if (!trigger || typeof insertToken !== "string") {
-      return { text, caret: trigger?.caret ?? text.length };
-    }
+    if (!trigger || typeof insertToken !== "string") return { text, caret: trigger?.caret ?? text.length };
     let afterIndex = trigger.caret;
-    if (text.slice(afterIndex, afterIndex + trigger.closeToken.length) === trigger.closeToken) {
-      afterIndex += trigger.closeToken.length;
-    }
-    const nextText = text.slice(0, trigger.start) + insertToken + text.slice(afterIndex);
-    return { text: nextText, caret: trigger.start + insertToken.length };
+    if (text.slice(afterIndex, afterIndex + trigger.closeToken.length) === trigger.closeToken) afterIndex += trigger.closeToken.length;
+    return { text: text.slice(0, trigger.start) + insertToken + text.slice(afterIndex), caret: trigger.start + insertToken.length };
   }
 
   function computeDropPosition(clientY, clientX, rect, bulletRightX) {
-    const height = Math.max(1, rect.height);
-    const relY = (clientY - rect.top) / height;
+    const relY = (clientY - rect.top) / Math.max(1, rect.height);
     if (relY < 0.28) return "before";
-    if (relY > 0.72) {
-      return clientX > bulletRightX + 22 ? "child" : "after";
-    }
+    if (relY > 0.72) return clientX > bulletRightX + 22 ? "child" : "after";
     return "child";
   }
 
   function createHistory(limit = MAX_UNDO) {
     const cap = Math.max(1, Math.floor(limit));
-    let undoStack = [];
-    let redoStack = [];
+    let undoStack = [], redoStack = [];
+    const trim = stack => (stack.length > cap ? stack.slice(stack.length - cap) : stack);
     return {
       limit: cap,
-      push(priorRevision) {
-        if (!priorRevision) return;
-        undoStack.push(priorRevision);
-        if (undoStack.length > cap) undoStack = undoStack.slice(undoStack.length - cap);
-        redoStack = [];
-      },
+      push(rev) { if (!rev) return; undoStack = trim([...undoStack, rev]); redoStack = []; },
       peekUndo() { return undoStack.length ? undoStack[undoStack.length - 1] : null; },
       peekRedo() { return redoStack.length ? redoStack[redoStack.length - 1] : null; },
-      commitUndo(currentRevision) {
+      commitUndo(cur) {
         if (!undoStack.length) return null;
         const target = undoStack.pop();
-        if (currentRevision) {
-          redoStack.push(currentRevision);
-          if (redoStack.length > cap) redoStack = redoStack.slice(redoStack.length - cap);
-        }
+        if (cur) redoStack = trim([...redoStack, cur]);
         return target;
       },
-      commitRedo(currentRevision) {
+      commitRedo(cur) {
         if (!redoStack.length) return null;
         const target = redoStack.pop();
-        if (currentRevision) {
-          undoStack.push(currentRevision);
-          if (undoStack.length > cap) undoStack = undoStack.slice(undoStack.length - cap);
-        }
+        if (cur) undoStack = trim([...undoStack, cur]);
         return target;
       },
       canUndo() { return undoStack.length > 0; },
@@ -310,18 +317,15 @@ const NotebookOutline = (() => {
   }
 
   function shouldHandleStructuralUndo(event, isInlineTextDirty) {
-    if (!event || event.isComposing) return false;
-    const mod = (event.metaKey || event.ctrlKey) && !event.altKey;
-    if (!mod || String(event.key || "").toLowerCase() !== "z") return false;
-    if (isInlineTextDirty) return false;
-    return true;
+    if (!event || event.isComposing || isInlineTextDirty) return false;
+    return Boolean((event.metaKey || event.ctrlKey) && !event.altKey && String(event.key || "").toLowerCase() === "z");
   }
 
   return {
     MAX_UNDO, DEFAULT_WINDOW_SIZE, buildIndex, blockIndex, subtreeEnd, isDescendantOrSelf,
-    contiguousSelection, stepSelection, topLevelSelected, formatMarkdownOutline,
-    copiedList, shouldUseStructuredPaste, visibleOutlineBlocks, filterBlocks, sliceWindow,
-    renderBlockFragment, detectAutocompleteTrigger, applyAutocompleteInsertion,
+    hiddenCount, zoomTrail, zoomedBlocks, contiguousSelection, stepSelection, topLevelSelected,
+    formatMarkdownOutline, copiedList, shouldUseStructuredPaste, visibleOutlineBlocks, filterBlocks,
+    sliceWindow, renderBlockFragment, detectAutocompleteTrigger, applyAutocompleteInsertion,
     computeDropPosition, createHistory, shouldHandleStructuralUndo,
   };
 })();
@@ -361,47 +365,35 @@ if (typeof Studio !== "undefined") {
     if (!ui.active()) return;
     let index = NotebookOutline.buildIndex(pageData.blocks);
     let collapsedIds = new Set(pageData.blocks.filter(b => b.collapsed).map(b => b.id));
+    let zoomId = state.zoomId && index.byId.has(state.zoomId) ? state.zoomId : null;
     let filterQuery = state.filterQuery || "";
     let windowOffset = Number(state.windowOffset || 0);
     let followActive = false;
     let activeId = state.activeId && index.byId.has(state.activeId)
       ? state.activeId : (pageData.blocks[0]?.id ?? null);
-    let activeDraft = "";
-    let activeOriginal = "";
-    let anchorId = state.anchorId || activeId;
-    let focusId = state.focusId || activeId;
+    let activeDraft = "", activeOriginal = "";
+    let anchorId = state.anchorId || activeId, focusId = state.focusId || activeId;
     let selectedIds = new Set((state.selectedIds || []).filter(id => index.byId.has(id)));
-    let draggingId = null;
-    let dropTarget = null;
-    let acState = null;
-    let acSeq = 0;
+    let draggingId = null, dropTarget = null, acState = null, acSeq = 0;
 
     const container = h("div", { class: "stack outline-surface" });
     const toolbarRow = h("div", { class: "row outline-toolbar" });
+    const crumbBar = h("div", { class: "row outline-breadcrumbs", role: "navigation", "aria-label": "Zoom path", hidden: true });
     const bulkBar = h("div", { class: "row outline-bulkbar", hidden: true });
     const pagerBar = h("div", { class: "row outline-bulkbar", hidden: true });
     const listEl = h("div", { class: "stack outline-list", role: "tree", "aria-label": "Outline blocks" });
     const stateLabel = status("");
-    const filterInput = h("input", {
-      type: "search",
-      value: filterQuery,
-      placeholder: "Filter",
-      "aria-label": "Filter blocks",
-    });
+    const filterInput = h("input", { type: "search", value: filterQuery, placeholder: "Filter", "aria-label": "Filter blocks" });
     const popoverEl = h("div", { class: "outline-autocomplete", role: "listbox", hidden: true });
 
     const syncSelectedState = () => {
-      Object.assign(state, {
-        activeId, anchorId, focusId, selectedIds: [...selectedIds], filterQuery, windowOffset,
-      });
+      Object.assign(state, { activeId, anchorId, focusId, selectedIds: [...selectedIds], filterQuery, windowOffset, zoomId });
     };
 
     const setSingleFocus = targetId => {
       selectedIds.clear();
       activeId = targetId ?? (pageData.blocks[0]?.id ?? null);
-      anchorId = activeId;
-      focusId = activeId;
-      followActive = true;
+      anchorId = activeId; focusId = activeId; followActive = true;
       const idx = activeId ? index.byId.get(activeId) : undefined;
       activeOriginal = idx !== undefined ? pageData.blocks[idx].text : "";
       activeDraft = activeOriginal;
@@ -411,9 +403,38 @@ if (typeof Studio !== "undefined") {
       pageData = next;
       state.pageId = next.page_id;
       index = NotebookOutline.buildIndex(pageData.blocks);
+      if (zoomId && !index.byId.has(zoomId)) zoomId = null;
       collapsedIds = new Set([...collapsedIds].filter(id => index.byId.has(id)));
       for (const blk of pageData.blocks) if (blk.collapsed) collapsedIds.add(blk.id);
     };
+
+    async function switchPage(id) {
+      await commitDirtyIfNeeded();
+      state.pageId = id; zoomId = null; windowOffset = 0;
+      rebuildPageIndex(await call("outline/page", { page_id: id }));
+      setSingleFocus(pageData.blocks[0]?.id ?? null);
+      syncSelectedState();
+      await loadDiscussions();
+      if (ui.active()) paint();
+    }
+
+    function openLinkedPage(title, pageId) {
+      const pages = pageData.pages || [];
+      const needle = String(title || "").trim().toLowerCase();
+      const target = (pageId && pages.find(p => p.id === pageId))
+        || pages.find(p => String(p.title || "").toLowerCase() === needle);
+      if (target) { void ui.action(() => switchPage(target.id)); return; }
+      filterQuery = title || ""; filterInput.value = filterQuery; windowOffset = 0;
+      syncSelectedState(); paint();
+    }
+
+    function setZoom(targetId) {
+      const next = targetId && index.byId.has(targetId) ? (targetId === zoomId ? null : targetId) : null;
+      if (next) collapsedIds.delete(next);
+      zoomId = next; windowOffset = 0;
+      if (next) setSingleFocus(next);
+      syncSelectedState(); paint();
+    }
 
     const isDirty = () => activeId != null && activeDraft !== activeOriginal;
 
@@ -469,9 +490,7 @@ if (typeof Studio !== "undefined") {
       if (!ids.length) return;
       const markdown = NotebookOutline.formatMarkdownOutline(pageData.blocks, ids);
       if (!markdown) return;
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(markdown);
-      }
+      await NotebookParts.put(markdown, NotebookParts.copiedLines(pageData, ids));
       stateLabel.textContent = "Copied";
     }
 
@@ -479,48 +498,29 @@ if (typeof Studio !== "undefined") {
       const ids = selectedIds.size > 1 ? [...selectedIds] : (activeId ? [activeId] : []);
       if (!ids.length || !pageData.page_id) return;
       await commitDirtyIfNeeded();
-      if (kind === "delete") {
-        await mutate("bulk_delete", { page_id: pageData.page_id, block_ids: ids }, { keepSelection: false });
-      } else {
-        await mutate("bulk_" + kind, { page_id: pageData.page_id, block_ids: ids }, { keepSelection: selectedIds.size > 1 });
-      }
+      const action = kind === "delete" ? "bulk_delete" : "bulk_" + kind;
+      await mutate(action, { page_id: pageData.page_id, block_ids: ids }, { keepSelection: kind !== "delete" && selectedIds.size > 1 });
     }
 
     function closeAutocomplete() {
-      acState = null;
-      acSeq += 1;
-      popoverEl.hidden = true;
-      popoverEl.replaceChildren();
+      acState = null; acSeq += 1; popoverEl.hidden = true; popoverEl.replaceChildren();
     }
 
     function renderAutocomplete() {
-      if (!acState || !acState.items.length) {
-        popoverEl.hidden = true;
-        popoverEl.replaceChildren();
-        return;
-      }
+      if (!acState || !acState.items.length) { popoverEl.hidden = true; popoverEl.replaceChildren(); return; }
       popoverEl.hidden = false;
-      popoverEl.replaceChildren(...acState.items.map((item, idx) => {
-        const opt = h("button", {
-          type: "button",
-          role: "option",
-          "aria-selected": String(idx === acState.index),
-          class: "item" + (idx === acState.index ? " selected" : ""),
-          onmousedown: ev => { ev.preventDefault(); acceptAutocomplete(idx); },
-        },
-          h("strong", {}, item.title),
-          item.excerpt && item.excerpt !== item.title ? h("span", { class: "muted small" }, item.excerpt) : null
-        );
-        return opt;
-      }));
+      popoverEl.replaceChildren(...acState.items.map((item, idx) => h("button", {
+        type: "button", role: "option", "aria-selected": String(idx === acState.index),
+        class: "item" + (idx === acState.index ? " selected" : ""),
+        onmousedown: ev => { ev.preventDefault(); acceptAutocomplete(idx); },
+      },
+        h("strong", {}, NotebookMath.brief(h, item.title)),
+        item.excerpt && item.excerpt !== item.title ? h("span", { class: "muted small" }, NotebookMath.brief(h, item.excerpt)) : null)));
     }
 
-    function acceptAutocomplete(index) {
-      if (!acState || !acState.items[index] || !acState.textarea) return;
-      const chosen = acState.items[index];
-      const applied = NotebookOutline.applyAutocompleteInsertion(
-        acState.textarea.value, acState.trigger, chosen.insert_token
-      );
+    function acceptAutocomplete(idx) {
+      if (!acState || !acState.items[idx] || !acState.textarea) return;
+      const applied = NotebookOutline.applyAutocompleteInsertion(acState.textarea.value, acState.trigger, acState.items[idx].insert_token);
       acState.textarea.value = applied.text;
       acState.textarea.setSelectionRange(applied.caret, applied.caret);
       activeDraft = applied.text;
@@ -533,39 +533,21 @@ if (typeof Studio !== "undefined") {
       if (!trigger) { closeAutocomplete(); return; }
       const token = ++acSeq;
       const reply = await call("outline/autocomplete", {
-        query: trigger.query,
-        kind: trigger.kind,
-        limit: 10,
-        page_id: pageData.page_id,
-        exclude_block_id: activeId,
+        query: trigger.query, kind: trigger.kind, limit: 10, page_id: pageData.page_id, exclude_block_id: activeId,
       });
       if (token !== acSeq || !ui.active() || !textarea.isConnected) return;
-      const items = reply.candidates || [];
-      acState = { trigger, items, index: 0, textarea };
+      acState = { trigger, items: reply.candidates || [], index: 0, textarea };
       renderAutocomplete();
     }
 
     filterInput.addEventListener("input", () => {
-      filterQuery = filterInput.value;
-      windowOffset = 0;
-      syncSelectedState();
-      paint();
+      filterQuery = filterInput.value; windowOffset = 0; syncSelectedState(); paint();
     });
 
     function paintToolbar() {
       const pageOpts = (pageData.pages || []).map(p => [p.id, p.title]);
       const picker = pageOpts.length
-        ? select(pageOpts, pageData.page_id, async id => {
-          await commitDirtyIfNeeded();
-          state.pageId = id;
-          windowOffset = 0;
-          rebuildPageIndex(await call("outline/page", { page_id: id }));
-          setSingleFocus(pageData.blocks[0]?.id ?? null);
-          syncSelectedState();
-          await loadDiscussions();
-          if (!ui.active()) return;
-          paint();
-        })
+        ? select(pageOpts, pageData.page_id, id => switchPage(id))
         : status(pageData.page_title || "Today");
       if (pageOpts.length) picker.setAttribute("aria-label", "Page");
       const undoBtn = button("Undo", () => runStructuralUndo(false), "quiet");
@@ -577,6 +559,20 @@ if (typeof Studio !== "undefined") {
         button("+ Block", async () => { await commitDirtyIfNeeded(); await mutate("append", { page_id: pageData.page_id, text: "" }); }),
         undoBtn, redoBtn, stateLabel
       );
+      const trail = zoomId ? NotebookOutline.zoomTrail(pageData.blocks, zoomId, index) : [];
+      crumbBar.hidden = trail.length === 0;
+      if (trail.length) {
+        const nodes = [h("button", { type: "button", class: "outline-crumb", onclick: () => setZoom(null) }, pageData.page_title || "Page")];
+        const brief = txt => { const s = String(txt || "Block").replace(/\s+/g, " ").trim(); return s.length > 34 ? s.slice(0, 33) + "…" : s; };
+        for (let i = 0; i < trail.length; i += 1) {
+          const blk = trail[i], last = i === trail.length - 1;
+          nodes.push(h("span", { class: "outline-crumb-sep", "aria-hidden": "true" }, "›"));
+          nodes.push(last
+            ? h("span", { class: "outline-crumb-current" }, brief(blk.display_text || blk.text))
+            : h("button", { type: "button", class: "outline-crumb", onclick: () => setZoom(blk.id) }, brief(blk.display_text || blk.text)));
+        }
+        crumbBar.replaceChildren(...nodes);
+      }
       const multi = selectedIds.size > 1;
       bulkBar.hidden = !multi;
       if (multi) {
@@ -615,7 +611,7 @@ if (typeof Studio !== "undefined") {
       });
       area.addEventListener("paste", ev => {
         const [raw, html] = ["text/plain", "text/html"].map(type => ev.clipboardData?.getData(type));
-        if (!NotebookOutline.shouldUseStructuredPaste(raw)) return;
+        if (NotebookPageBlocks.inCode(area.value, area.selectionStart) || !NotebookOutline.shouldUseStructuredPaste(raw)) return;
         ev.preventDefault();
         void ui.action(async () => {
           await commitDirtyIfNeeded();
@@ -648,8 +644,8 @@ if (typeof Studio !== "undefined") {
           });
           return;
         }
-        if (ev.key === "Tab") { ev.preventDefault(); void ui.action(() => runBulk(ev.shiftKey ? "outdent" : "indent")); return; }
-        if (ev.key === "Enter" && !ev.shiftKey) {
+        if (ev.key === "Tab") { ev.preventDefault(); if (!NotebookPageBlocks.indents(area)) void ui.action(() => runBulk(ev.shiftKey ? "outdent" : "indent")); return; }
+        if (ev.key === "Enter" && !ev.shiftKey && !NotebookPageBlocks.keepsReturn(area.value, area.selectionStart)) {
           ev.preventDefault();
           void ui.action(() => mutate("split", {
             page_id: pageData.page_id, block_id: block.id, offset: area.selectionStart, edited_text: area.value,
@@ -705,7 +701,8 @@ if (typeof Studio !== "undefined") {
     function paint() {
       paintToolbar();
       if (!pageData.blocks.length) { pagerBar.hidden = true; listEl.replaceChildren(status("No blocks")); return; }
-      const visible = NotebookOutline.filterBlocks(pageData.blocks, filterQuery, collapsedIds);
+      const scope = NotebookOutline.zoomedBlocks(pageData.blocks, zoomId, index.byId);
+      const visible = NotebookOutline.filterBlocks(scope.items, filterQuery, collapsedIds);
       if (!visible.length) { pagerBar.hidden = true; listEl.replaceChildren(status("No matches")); return; }
       if (followActive && activeId) {
         followActive = false;
@@ -714,11 +711,17 @@ if (typeof Studio !== "undefined") {
           windowOffset = Math.max(0, pos - 24);
         }
       }
+      const inlineOpts = {
+        onPageClick: (title, pageId) => openLinkedPage(title, pageId),
+        onBlockRefClick: uid => { if (index.byId.has(uid)) { setSingleFocus(uid); syncSelectedState(); paint(); } },
+      };
       const rendered = NotebookOutline.renderBlockFragment(document, visible, {
         h, activeId, selectedIds, hasChildren: index.hasChildren, collapsedIds,
-        offset: windowOffset, windowSize: NotebookOutline.DEFAULT_WINDOW_SIZE,
+        countHidden: id => NotebookOutline.hiddenCount(pageData.blocks, id, index.byId),
+        baseDepth: scope.baseDepth, offset: windowOffset, windowSize: NotebookOutline.DEFAULT_WINDOW_SIZE,
         renderActive: buildActiveEditor, onCreateRow: bindRowEvents,
-        renderText: text => NotebookMath.inline(h, text),
+        onZoom: id => void ui.action(async () => { await commitDirtyIfNeeded(); setZoom(id); }),
+        renderText: (text, block) => NotebookPageBlocks.draw(ui, text, block.parts, block.macros, inlineOpts),
         renderKind: block => block.holds ? NotebookBlockKinds.outlineRow(ui, block, commitDirtyIfNeeded) : null,
         onToggleCollapse: id => { if (collapsedIds.has(id)) collapsedIds.delete(id); else collapsedIds.add(id); paint(); },
         renderAfterRow: inlineDisc ? block => {
@@ -755,45 +758,32 @@ if (typeof Studio !== "undefined") {
     container.tabIndex = 0;
     container.addEventListener("keydown", ev => {
       if (NotebookOutline.shouldHandleStructuralUndo(ev, isDirty())) {
-        ev.preventDefault();
-        void ui.action(() => runStructuralUndo(ev.shiftKey));
-        return;
+        ev.preventDefault(); void ui.action(() => runStructuralUndo(ev.shiftKey)); return;
+      }
+      if (ev.key === "Escape" && selectedIds.size <= 1 && zoomId) {
+        ev.preventDefault(); setZoom(null); return;
       }
       if (selectedIds.size <= 1) return;
       if (ev.shiftKey && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
         ev.preventDefault();
-        const stepped = NotebookOutline.stepSelection(
-          pageData.blocks, anchorId, focusId, ev.key === "ArrowUp" ? -1 : 1, index.byId
-        );
-        anchorId = stepped.anchorId;
-        focusId = stepped.focusId;
-        selectedIds = new Set(stepped.selectedIds);
-        syncSelectedState();
-        paint();
+        const stepped = NotebookOutline.stepSelection(pageData.blocks, anchorId, focusId, ev.key === "ArrowUp" ? -1 : 1, index.byId);
+        anchorId = stepped.anchorId; focusId = stepped.focusId; selectedIds = new Set(stepped.selectedIds);
+        syncSelectedState(); paint();
       } else if (ev.key === "Tab") {
-        ev.preventDefault();
-        void ui.action(() => runBulk(ev.shiftKey ? "outdent" : "indent"));
+        ev.preventDefault(); void ui.action(() => runBulk(ev.shiftKey ? "outdent" : "indent"));
       } else if (ev.key === "Backspace" || ev.key === "Delete") {
-        ev.preventDefault();
-        void ui.action(() => runBulk("delete"));
+        ev.preventDefault(); void ui.action(() => runBulk("delete"));
       } else if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "c") {
-        ev.preventDefault();
-        void ui.action(() => copySelection());
+        ev.preventDefault(); void ui.action(() => copySelection());
       } else if (ev.key === "Escape") {
-        ev.preventDefault();
-        selectedIds.clear();
-        syncSelectedState();
-        paint();
+        ev.preventDefault(); selectedIds.clear(); syncSelectedState(); paint();
       }
     });
     container.addEventListener("copy", ev => {
-      if (selectedIds.size > 1 && ev.clipboardData) {
-        ev.preventDefault();
-        ev.clipboardData.setData("text/plain", NotebookOutline.formatMarkdownOutline(pageData.blocks, [...selectedIds]));
-      }
+      if (selectedIds.size > 1 && ev.clipboardData) { ev.preventDefault(); void copySelection(); }
     });
 
-    container.append(card(null, toolbarRow, bulkBar, pagerBar, listEl));
+    container.append(card(null, toolbarRow, crumbBar, bulkBar, pagerBar, listEl));
     root.append(container);
     paint();
   });

@@ -11,20 +11,31 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
+from synth_code.notebook_authorship import Authoring
+from synth_code.notebook_authorship_review import owner_authoring
+from synth_code.notebook_authorship_wire import CopiedError, TypedError, line_wire, page_authors, read_told
+from synth_code.notebook_claim_standing import ClaimStanding, Weight, claim_standings
 from synth_code.notebook_line_marks import line_task
-from synth_code.notebook_links import SHOWN_LINKS, Anchor, Link, LinkState, NotebookLinks, SearchHit
+from synth_code.notebook_links import SHOWN_LINKS, Anchor, Link, LinkState, NotebookLinks, SearchHit, new_page_name
 from synth_code.notebook_outline import (
     OutlineEditor,
     OutlineError,
+    OutlineErrorCode,
     block_metadata,
     today_title,
 )
 from synth_code.notebook_outline_html import with_html_levels
-from synth_code.notebook_outline_ops import rank_autocomplete
-from synth_code.notebook_project import NotebookProject, ProjectError
+from synth_code.notebook_outline_ops import MovePosition, paste_structured_blocks, rank_autocomplete
+from synth_code.notebook_page_access import end_page_access
+from synth_code.notebook_page_blocks import holds_blocks, parts_wire
+from synth_code.notebook_page_link import link_new_page
+from synth_code.notebook_page_macros import macros_before
+from synth_code.notebook_page_restore import is_day
+from synth_code.notebook_project import NotebookProject, Page, ProjectError, ProjectSnapshot
 from synth_code.notebook_step import StepChanged, take_back
 from synth_code.notebook_templates import insert_template, templates
 from synth_code.notebook_transport import offline
+from synth_code.notebook_workspace import source_project
 
 __all__ = ["respond"]
 
@@ -35,7 +46,13 @@ _QUESTION_FIELDS = {
     "contrary_evidence",
     "change_conditions",
 }
-_FIELDS = {"action", "project", "projectID", "revision", "pageID", "blockID", "text", "suffix", "after", "change", "asked", "html"}
+_FIELDS = {
+    "action", "project", "projectID", "revision", "pageID", "blockID", "text", "suffix", "after", "change", "asked",
+    "html", "copied", "typed",
+}
+_LISTS = frozenset({"search", "complete", "links", "backlinks", "claims"})
+# Words dropped from a conversation. Without a word on whose they are, nobody is named.
+_UNNAMED = frozenset({"capture-at"})
 _LINK_CHARS = 320
 _LINK_BYTES = 512 * 1024
 _REFERENCES = 50
@@ -47,6 +64,10 @@ _NO_TARGET = {
     LinkState.OUTSIDE_PROJECT: "In another notebook",
     LinkState.REVISION_UNAVAILABLE: "Earlier version not found",
 }
+
+
+def _has_words(page: Page) -> bool:
+    return any(block.text.strip() for block in page.blocks)
 
 
 def _utf16(text: str) -> int:
@@ -112,6 +133,37 @@ def _without_target(link: Link) -> dict[str, Any]:
 
 class RequestError(ValueError):
     """Stable errors never include notebook prose."""
+
+
+def _standings(
+    project: NotebookProject, owner: Path, snapshot: ProjectSnapshot, page_id: str | None = None
+) -> tuple[ClaimStanding, ...] | None:
+    """The claims with a record, or None when a store of records cannot be read. A page opens without them."""
+    try:
+        return claim_standings(source_project(project, owner), owner, snapshot, page_id=page_id)
+    except (ValueError, OSError, KeyError, TypeError):
+        return None
+
+
+def _shown_standing(claim: ClaimStanding | None) -> dict[str, Any] | None:
+    if claim is None:
+        return None
+    return {"label": claim.label, "weight": claim.weight.value, "panel": "theory" if claim.is_formal else "evidence"}
+
+
+def _open_claims(index: NotebookLinks, claims: tuple[ClaimStanding, ...]) -> list[dict[str, Any]]:
+    """The claims that are not settled, the most pressing first, then as the notebook has them."""
+    order = tuple(Weight)
+    listed = sorted((claim for claim in claims if claim.needs_work), key=lambda claim: order.index(claim.weight))
+    return [
+        {
+            "pageID": claim.page_id,
+            "blockID": claim.block_id,
+            "title": claim.label,
+            "excerpt": index.reading_text(claim.block_id, 240),
+        }
+        for claim in listed
+    ]
 
 
 def _required(request: dict, name: str) -> str:
@@ -196,7 +248,54 @@ def _save_question(
     )
 
 
-def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
+def _restored(project: NotebookProject, editor: OutlineEditor, page_id: str, deletion: str) -> tuple[Page, ...]:
+    """The pages with the one that the change DELETION took away. What was written since stays."""
+    made = project.change(deletion)
+    if made is None or not made.made or made.before is None or made.revision is None:
+        raise RequestError("page_deletion_unknown")
+    before = project.revision(made.before)
+    gone = next((page for page in before.pages if page.id == page_id), None)
+    if gone is None:
+        raise RequestError("page_deletion_unknown")
+    try:
+        pages = take_back(editor.snapshot, before, project.revision(made.revision))
+    except StepChanged as error:
+        raise RequestError("step_changed") from error
+    _one_page_a_day(pages, editor.snapshot.pages)
+    return pages
+
+
+def _one_page_a_day(pages: tuple[Page, ...], now: tuple[Page, ...]) -> None:
+    """A day has one page. One that comes back does not stand beside a page made for that day since."""
+    held, titles = {page.id for page in now}, [page.title for page in pages]
+    for page in pages:
+        if page.id not in held and titles.count(page.title) > 1 and is_day(page.title):
+            raise OutlineError(OutlineErrorCode.DAY_TAKEN, "daily page")
+
+
+def _authoring(request: dict[str, Any], project: NotebookProject, owner: Path | None) -> Authoring:
+    """The app's editor writes for the owner, but for the words it names as copied.
+
+    With `typed` it names all that is new. What else a text has is then never taken for the owner's.
+    """
+    copied, typed, text = request.get("copied"), request.get("typed"), (request.get("text") or "")
+    if request["action"] == "split":
+        text += request.get("suffix") or ""
+    if copied is None and typed is None and request["action"] in _UNNAMED:
+        return Authoring()
+    try:
+        told = read_told(copied, typed, text, project, owner)
+    except CopiedError as error:
+        raise RequestError("invalid_copied_text") from error
+    except TypedError as error:
+        raise RequestError("invalid_typed_text") from error
+    return owner_authoring(
+        project, owner, copies=told.parts, is_told=typed is not None, pasted_text=text, is_store_away=told.is_store_away
+    )
+
+
+def respond(request: dict[str, Any], root: Path, owner: Path | None = None) -> dict[str, Any]:
+    """Answer one request. Without an OWNER store a page cannot be deleted, because agents would keep it."""
     if not isinstance(request, dict) or request.keys() - _FIELDS:
         raise RequestError("invalid_request")
     if any(v is not None and not isinstance(v, str) for v in request.values()):
@@ -208,12 +307,13 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
     change_id = request.get("change")
     # Before the page is read, so that the page has every change that is said to be made.
     outcomes = _outcomes(project, asked) if (asked := request.get("asked")) else []
-    editor = OutlineEditor(project, change_id=change_id)
+    editor = OutlineEditor(project, change_id=change_id, authoring=_authoring(request, project, owner))
     current = editor.snapshot
     if request.get("projectID") not in (None, current.project_id):
         raise RequestError("project_changed")
     page_id = request.get("pageID")
     matches = None
+    new_page = None
     diagnostics = []
     focus = None
     day = datetime.now(UTC).astimezone().date()
@@ -221,7 +321,7 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
     def days_page() -> str | None:
         return next((page.id for page in editor.snapshot.pages if page.title == today_title(day)), None)
 
-    if action in {"search", "complete", "links", "backlinks"}:
+    if action in _LISTS:
         links = NotebookLinks(current)
         if action == "search":
             hits = links.search(request.get("text") or "")
@@ -243,6 +343,16 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
                 }
                 for item in candidates
             ]
+            if request.get("suffix") == "page":
+                new_page = new_page_name(current, request.get("text") or "")
+            hits = None
+        elif action == "claims":
+            if owner is None:
+                raise RequestError("missing_owner_store")
+            claims = _standings(project, owner, current)
+            if claims is None:
+                raise RequestError("claim_records_unreadable")
+            matches = _open_claims(links, claims)
             hits = None
         elif action == "backlinks":
             matches = _linked_from(links, request.get("blockID") or _required(request, "pageID"))
@@ -276,7 +386,7 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
         if len(daily) > 1:
             raise RequestError("ambiguous_day")
         page_id = daily[0].id if daily else None
-    elif action == "page":
+    elif action in ("page", "authors"):
         page_id = _required(request, "pageID")
     elif action in {
         "append",
@@ -287,7 +397,10 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
         "outdent",
         "page-create",
         "page-from-link",
+        "link-new-page",
         "page-rename",
+        "page-delete",
+        "page-restore",
         "collapse",
         "expand",
         "merge",
@@ -302,6 +415,7 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
         "move-block",
         "restore",
         "capture",
+        "capture-at",
         "question-details",
         "template",
     }:
@@ -325,6 +439,7 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
                     title, pages = current.title, take_back(current, historical, project.revision(after))
                 except StepChanged as error:
                     raise RequestError("step_changed") from error
+            _one_page_a_day(pages, current.pages)
             project.save(current.revision, title=title, pages=pages, change_id=change_id)
             editor = OutlineEditor(project)
             # An undone page is gone. The page before it is shown again. A day stays open with its page or without it:
@@ -340,11 +455,38 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
                 source, _required(request, "blockID"), _required(request, "text")
             )
             page_id = source if request.get("suffix") == "beside" else opened.id
+        elif action == "capture-at":
+            if page_id is None:
+                focus = editor.capture_today(_required(request, "text"), day=day).id
+                page_id = editor.today(day).id
+            else:
+                focus = editor.capture_at(
+                    page_id, _required(request, "text"),
+                    target_id=request.get("blockID"), position=request.get("suffix") or MovePosition.AFTER,
+                ).id
+        elif action == "page-delete":
+            gone = editor.page(_required(request, "pageID"))
+            if owner is None:
+                raise RequestError("missing_owner_store")
+            # First, so that a write that fails leaves an agent with less and never with more.
+            end_page_access(project, owner, gone)
+            editor.delete_page(gone.id)
+            known = {page.id for page in editor.snapshot.pages}
+            page_id = next(iter({request.get("suffix")} & known), None) or days_page()
+        elif action == "page-restore":
+            page_id = _required(request, "pageID")
+            pages = _restored(project, editor, page_id, _required(request, "text"))
+            project.save(current.revision, title=current.title, pages=pages, change_id=change_id)
+            editor = OutlineEditor(project)
         elif action == "page-rename":
             editor.rename_page(_required(request, "pageID"), _required(request, "text"))
         elif action == "paste":
             page_id = _required(request, "pageID")
-            added = editor.paste_outline(page_id, with_html_levels(_required(request, "text"), request.get("html")))
+            pasted = with_html_levels(_required(request, "text"), request.get("html"))
+            if holds_blocks(pasted):
+                added = paste_structured_blocks(editor, page_id, pasted)
+            else:
+                added = editor.paste_outline(page_id, pasted)
             focus = added[0].id if added else None
         elif action == "bulk-indent":
             page_id = _required(request, "pageID")
@@ -419,6 +561,8 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
             elif action == "question-details":
                 _save_question(project, editor, page_id, block_id, _required(request, "text"), change_id)
                 editor = OutlineEditor(project)
+            elif action == "link-new-page":
+                link_new_page(editor, page_id, block_id, _required(request, "text"), _required(request, "suffix"))
             elif action == "edit":
                 text = request.get("text")
                 if text is None:
@@ -432,10 +576,15 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
     local_links = NotebookLinks(editor.snapshot)
     blocks = []
     references = []
+    is_today = page is None or page.title == today_title(day)
+    # Today counts the open claims of the whole notebook. Another page needs its own only, and a list needs none.
+    labelled = owner is not None and action not in _LISTS
+    claims = _standings(project, owner, editor.snapshot, None if is_today else page_id) if labelled else None
+    standings = {claim.block_id: claim for claim in claims or ()}
     if page is not None:
         references = _linked_from(local_links, page.id)
         budget = _LINK_BYTES
-        for block in page.blocks:
+        for block, macros in zip(page.blocks, macros_before(block.text for block in page.blocks), strict=True):
             data = block_metadata(block)
             question = data.get("question")
             details = None
@@ -448,6 +597,8 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
             blocks.append(
                 {
                     "links": links,
+                    "parts": parts_wire(block.text),
+                    "macros": macros or None,
                     "id": block.id,
                     "text": block.text,
                     "referenceCount": len(_sources(local_links, block.id)),
@@ -455,13 +606,18 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
                     "questionDetails": details,
                     "parentID": data.get("parent_id"),
                     "collapsed": data.get("collapsed", False),
+                    "standing": _shown_standing(standings.get(block.id)),
+                    **line_wire(block),
                 }
             )
     return {
         "projectID": editor.snapshot.project_id,
         "projectTitle": editor.snapshot.title,
-        "pages": [{"id": page.id, "title": page.title} for page in editor.snapshot.pages],
-        "today": page is None or page.title == today_title(day),
+        "pages": [{"id": page.id, "title": page.title} | ({} if _has_words(page) else {"empty": True})
+                  for page in editor.snapshot.pages],
+        "today": is_today,
+        "openClaims": sum(claim.needs_work for claim in claims) if is_today and claims is not None else None,
+        "claimsUnreadable": labelled and claims is None,
         "revision": editor.snapshot.revision,
         "outcomes": outcomes,
         "pageID": page_id,
@@ -469,7 +625,9 @@ def respond(request: dict[str, Any], root: Path) -> dict[str, Any]:
         "blocks": blocks,
         "focusBlockID": focus,
         "matches": matches,
+        "newPage": new_page,
         "references": references,
+        "authorship": page_authors(project, owner, page) if action == "authors" and page and owner else None,
         "templates": [{"id": item.block_id, "name": item.name} for item in templates(local_links)],
     }
 

@@ -38,7 +38,30 @@ enum VisualPanelTrust: String, Codable, Equatable, CaseIterable, Sendable {
   var badgeTint: NSColor {
     switch self {
     case .compiledOnly: return Ink.color(0xf4c47a)
-    case .semanticallyVerified, .humanApproved: return Ink.mint
+    case .semanticallyVerified: return Ink.color(0x7fd9b4)
+    case .humanApproved: return Ink.mint
+    case .provisionalUnderstanding, .timedCredit: return Ink.lavender
+    case .staleInvalidated: return Ink.color(0xf0ba78)
+    }
+  }
+
+  /// High-contrast semantic tint for light document panel headers (>= 4.5:1 on white paper).
+  @MainActor
+  var badgeTintLight: NSColor {
+    switch self {
+    case .compiledOnly: return Ink.color(0x815311)
+    case .semanticallyVerified, .humanApproved: return Ink.color(0x146750)
+    case .provisionalUnderstanding, .timedCredit: return Ink.color(0x4f4884)
+    case .staleInvalidated: return Ink.color(0x925611)
+    }
+  }
+
+  /// Semantic status dot/ring accent on dark surfaces.
+  @MainActor
+  var statusDotColor: NSColor {
+    switch self {
+    case .compiledOnly: return Ink.color(0xf4c47a)
+    case .semanticallyVerified, .humanApproved: return Ink.color(0x7fd9b4)
     case .provisionalUnderstanding, .timedCredit: return Ink.lavender
     case .staleInvalidated: return Ink.color(0xf0ba78)
     }
@@ -102,10 +125,10 @@ final class PanelStandingMark: NSHostingView<StateMark> {
   /// Wide enough for the longest age or word the shown state can reach.
   var width: CGFloat {
     if let evidence {
-      let font = NSFont.systemFont(ofSize: 11, weight: .medium)
-      return ceil(evidence.labels.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0) + 6
+      let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+      return ceil(evidence.labels.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0) + 8
     }
-    return state?.standing == .stale ? 132 : ceil(fittingSize.width) + 4
+    return state?.standing == .stale ? 134 : ceil(fittingSize.width) + 6
   }
 
   func show(_ next: BlockState?) {

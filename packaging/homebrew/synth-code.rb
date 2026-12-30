@@ -48,7 +48,13 @@ class SynthCode < Formula
       # uv marks an install whose commands also work after the rename below. Up to 0.0.6 they named the temporary
       # folder and did not start.
       ready() {
-        [ -x "$VENV/bin/synth-code" ] && [ -x "$VENV/bin/$ENTRYPOINT" ] && grep -qs '^relocatable = true$' "$VENV/pyvenv.cfg"
+        entry="$VENV/bin/synth-code"
+        [ -f "$entry" ] && [ ! -L "$entry" ] && [ -x "$entry" ] && [ -x "$VENV/bin/$ENTRYPOINT" ] &&
+          grep -qs '^relocatable = true$' "$VENV/pyvenv.cfg" || return 1
+        case "$(uname -s)" in
+          Darwin) [ "$(stat -f '%Lp' "$entry")" = 555 ] ;;
+          *) [ "$(stat -c '%a' "$entry")" = 555 ] ;;
+        esac
       }
       if ! ready; then
         if [ ! -f "$WHEEL" ]; then
@@ -69,11 +75,21 @@ class SynthCode < Formula
         python={{PYTHON_TESTED}}
         [ -z "$(PATH="#{Formula["uv"].opt_bin}${PATH:+:$PATH}" uv --no-config python list --only-installed '{{PYTHON_ACCEPTED}}' 2>/dev/null)" ] || python='{{PYTHON_ACCEPTED}}'
         PATH="#{Formula["uv"].opt_bin}${PATH:+:$PATH}" NETRC=/dev/null UV_KEYRING_PROVIDER=disabled uv --no-config venv --relocatable --quiet --python "$python" --no-progress "$STAGE"
-        PATH="#{Formula["uv"].opt_bin}${PATH:+:$PATH}" NETRC=/dev/null UV_KEYRING_PROVIDER=disabled uv --no-config pip install --quiet --no-progress --python "$STAGE/bin/python" "$WHEEL"
-        if [ ! -x "$STAGE/bin/synth-code" ]; then
+        case "{{VERSION}}" in
+          0.0.[0-8]) PATH="#{Formula["uv"].opt_bin}${PATH:+:$PATH}" NETRC=/dev/null UV_KEYRING_PROVIDER=disabled uv --no-config pip install --quiet --no-progress --python "$STAGE/bin/python" "$WHEEL" ;;
+          *)
+            unset UV_NO_VERIFY_HASHES UV_NO_BUILD_ISOLATION UV_EXTRA_INDEX_URL UV_INDEX UV_INDEX_URL UV_DEFAULT_INDEX
+            /usr/bin/unzip -p "$WHEEL" synth_code/requirements.lock > "$STAGE/requirements.lock"
+            test -s "$STAGE/requirements.lock"
+            PATH="#{Formula["uv"].opt_bin}${PATH:+:$PATH}" NETRC=/dev/null UV_KEYRING_PROVIDER=disabled uv --no-config pip install --quiet --no-progress --python "$STAGE/bin/python" --require-hashes --only-binary :all: -r "$STAGE/requirements.lock"
+            PATH="#{Formula["uv"].opt_bin}${PATH:+:$PATH}" NETRC=/dev/null UV_KEYRING_PROVIDER=disabled uv --no-config pip install --quiet --no-progress --python "$STAGE/bin/python" --no-index --no-deps --only-binary :all: "$WHEEL"
+            ;;
+        esac
+        if [ ! -f "$STAGE/bin/synth-code" ] || [ -L "$STAGE/bin/synth-code" ] || [ ! -x "$STAGE/bin/synth-code" ]; then
           printf 'synth-code: staged venv missing entrypoint: synth-code\\n' >&2
           exit 2
         fi
+        chmod 0555 "$STAGE/bin/synth-code"
         for ep in #{ENTRYPOINTS.reject { |e| e == "synth-code" }.join(" ")}; do
           if [ ! -x "$STAGE/bin/$ep" ]; then
             printf 'synth-code: staged venv missing entrypoint: %s\\n' "$ep" >&2

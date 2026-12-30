@@ -25,12 +25,13 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
-from . import advisor_bubblewrap, bubblewrap, side_grant
+from . import advisor_bubblewrap, advisor_rules, bubblewrap, private_notes, side_grant, turn_account
 from .client import Client
 from .credential_files import seatbelt_directory_rules, seatbelt_file_rules
 from .enrollment import SHOAL
 from .labels import refusal_words
 from .limits import LIMITS
+from .off_limits import OffLimits
 from .script_sandbox import host_import_roots
 from .seatbelt import HOMEBREW_LIBRARIES, OWN_SIGNALS, OWN_TERMINALS
 from .session import ADVISOR_SANDBOX, connect_runtime
@@ -42,7 +43,8 @@ _IDLE_SECONDS: Final = LIMITS.advisor_gate_idle_seconds
 
 _PROFILE: Final = """(version 1)
 (deny default)
-(allow process-fork process-exec process-info*)
+(allow process-fork process-exec)
+(allow process-info* (target same-sandbox))
 (allow sysctl-read)
 (allow ipc-posix-shm-read* ipc-posix-shm-write-data ipc-posix-sem)
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
@@ -52,6 +54,15 @@ _PROFILE: Final = """(version 1)
 (allow file-read* (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/Library/Preferences")
   (subpath "/private/etc") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))
 (allow file-write* (literal "/dev/null"))
+"""
+
+# Who pays, in the closed home of this one state. The runtime inside reads the grant that the launcher put
+# there, notes which payer each review began with, and notes once that the grant has ended. Only the
+# launcher replaces the grant or takes the end back. The state's own rule allows the writes to the notes.
+_PAYER: Final = """(allow file-read* (literal (param "grant")) (literal (param "folder")) (literal (param "ended"))
+  (subpath (param "notes")))
+(deny file-write* (literal (param "grant")) (literal (param "ended")))
+(allow file-write-create (literal (param "ended")))
 """
 
 
@@ -109,6 +120,8 @@ class _Tunnel(socketserver.BaseRequestHandler):
         host, port = self.server.provider
         if first.split(b" ")[:2] != [b"CONNECT", f"{host}:{port}".encode()]:
             return self._answer("403 Forbidden")
+        if self.server.shut.is_set():
+            return self._answer("503 Rules Unavailable")
         with self.server.dial() as upstream:
             self._answer_open()
             self._splice(upstream)
@@ -136,10 +149,15 @@ class Gate(socketserver.ThreadingTCPServer):
         self.credential = b"Basic " + base64.b64encode(f"advisor:{self.secret}".encode())
         self.slots = threading.BoundedSemaphore(_TUNNELS_MAX)
         self.door: _Door | None = None
+        self.shut = threading.Event()
         super().__init__(("127.0.0.1", 0), _Tunnel)
 
     def dial(self) -> socket.socket:
         return socket.create_connection(self.provider, timeout=LIMITS.advisor_gate_connect_seconds)
+
+    def close_for_good(self) -> None:
+        """Let nothing more out: the person's rules no longer reach the sandbox."""
+        self.shut.set()
 
     def answer_at(self, path: Path) -> None:
         """Answer at a socket too, for a sandbox that does not have this computer's loopback."""
@@ -190,7 +208,7 @@ def provider_gate(host: str, port: int = 443) -> Iterator[Gate]:
 
 def _seatbelt(state: Path, workspace: Path, grant: Path, gate: Gate, programs: Sequence[Path]) -> tuple[str, ...]:
     readable = dict.fromkeys(str(path.resolve()) for path in (*programs, workspace))
-    params = {"state": str(state), "grant": str(grant)} | {f"read{i}": path for i, path in enumerate(readable)}
+    params: dict[str, object] = {"state": str(state)} | {f"read{i}": path for i, path in enumerate(readable)}
     reads = " ".join(f'(subpath (param "read{i}"))' for i in range(len(readable)))
     profile = (
         _PROFILE + OWN_SIGNALS + OWN_TERMINALS
@@ -200,9 +218,20 @@ def _seatbelt(state: Path, workspace: Path, grant: Path, gate: Gate, programs: S
         + "(allow system-socket)\n"
         + f'(allow network-outbound (remote ip "localhost:{gate.server_address[1]}"))\n'
         + seatbelt_directory_rules() + seatbelt_file_rules()
-        + '(allow file-read* (literal (param "grant")))\n'
+        + _PAYER + private_notes.seatbelt_rules()
     )
-    defines = [item for name, value in params.items() for item in ("-D", f"{name}={value}")]
+    rules = advisor_rules.folders(state / ADVISOR_SANDBOX / "home")
+    # The folders between the state and the grant or the rules: renamed, they would take the rules below with them.
+    above = [*(place for place in grant.parents if place.is_relative_to(state) and place != state), *rules]
+    profile += "(deny file-write-unlink " + " ".join(f'(literal (param "above{i}"))' for i in range(len(above))) + ")\n"
+    lists = [str(folder / name) for folder in rules for name in advisor_rules.LISTS]
+    profile += "(deny file-write* " + " ".join(f'(literal (param "rules{i}"))' for i in range(len(lists))) + ")\n"
+    params |= {"grant": str(grant), "folder": str(grant.parent), "ended": str(grant.with_name(side_grant.ENDED_FILENAME)),
+               "notes": str(grant.with_name(turn_account.DIRECTORY))} | {f"above{i}": str(path) for i, path in enumerate(above)}
+    params |= {f"rules{i}": path for i, path in enumerate(lists)}
+    closed: dict[str, Path] = {}
+    profile += OffLimits.here(workspace).seatbelt_rules(closed)
+    defines = [item for name, value in (params | closed).items() for item in ("-D", f"{name}={value}")]
     return (str(_SEATBELT), *defines, "-p", profile)
 
 
@@ -252,12 +281,13 @@ def prepare(state: Path, workspace: Path, source: Path, origin: str, gate: Gate,
     (home / "tmp").mkdir(mode=0o700, parents=True, exist_ok=True)
     side_grant.install(source, origin, grant)
     workspace = workspace.resolve(strict=True)
+    advisor_rules.copy(home, workspace)
     programs = (Path(sys.prefix), Path(sys.base_prefix), *host_import_roots(), *code)
     mac = sys.platform == "darwin"
     prefix = (_seatbelt(state, workspace, grant, gate, programs) if mac
               else _bubblewrap(bwrap, state, workspace, gate, programs, named=named))
     environment = {"HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(home / "tmp"),
-                   "LANG": "en_US.UTF-8" if mac else "C.UTF-8", "HTTPS_PROXY": gate.url}
+                   "LANG": "en_US.UTF-8" if mac else "C.UTF-8", "HTTPS_PROXY": gate.url} | advisor_rules.environment(home)
     return Launch(prefix, environment, workspace)
 
 
@@ -271,8 +301,10 @@ def side_inference(client: Client, workspace: Path, source: Path | None, *, conf
     if confined:
         _admit(bwrap)
         with provider_gate(SHOAL.removeprefix("https://")) as gate:
-            connect_runtime(client, workspace, prepare(client.state, workspace, source, SHOAL, gate, bwrap=bwrap))
-            yield
+            launch = prepare(client.state, workspace, source, SHOAL, gate, bwrap=bwrap)
+            connect_runtime(client, workspace, launch)
+            with advisor_rules.kept_current(Path(launch.environment["HOME"]), launch.directory, gate.close_for_good):
+                yield
         return
     if source is not None:
         side_grant.install(source, SHOAL)

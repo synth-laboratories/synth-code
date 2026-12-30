@@ -27,7 +27,7 @@ import random
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -42,7 +42,7 @@ import httpx
 from ..limits import LIMITS
 from ..versioning import HOST_RELEASE
 from . import policy
-from .auth import Mode, has_tokens, provider
+from .auth import Mode, environment_headers, has_tokens, provider
 from .events import (
     McpEvent,
     McpEventKind,
@@ -51,7 +51,7 @@ from .events import (
     normalize_sep3415_terminated,
     normalize_sep3415_truncated,
 )
-from .refusal import Code, McpRefusal, Stage, redact
+from .refusal import Code, McpRefusal, Stage, redact, redact_error_data
 from .registry import Home, ServerDef
 
 __all__ = [
@@ -104,6 +104,8 @@ MAX_SEEN_EVENT_IDS: Final = 256
 MAX_PENDING_EVENTS: Final = 256
 MAX_POLL_PAGES: Final = 32
 MAX_LIST_PAGES: Final = 32
+MAX_HTTP_RESPONSE_BYTES: Final = max(LIMITS.mcp_host_stdout_bytes_max, 1024 * 1024)
+MAX_ERROR_DATA_BYTES: Final = 4096
 SUBSCRIPTIONS_FILE_MODE: Final = 0o600
 _VALID_DELIVERY_MODES: Final = frozenset({"poll", "push", "webhook"})
 _CLIENT_MODES: Final = ("push", "poll")
@@ -126,8 +128,8 @@ class Sep3415Error(Exception):
 
     def __init__(self, code: int, message: str, data: dict[str, Any] | None = None) -> None:
         self.code = int(code)
-        self.message = str(message)
-        self.data = dict(data) if isinstance(data, Mapping) else {}
+        self.message = redact(str(message)).encode()[: LIMITS.mcp_event_payload_bytes_max].decode(errors="ignore")
+        self.data = redact_error_data(data, bytes_max=MAX_ERROR_DATA_BYTES)
         super().__init__(f"JSON-RPC {self.code} {self.message}")
 
     def to_dict(self) -> dict[str, Any]:
@@ -675,17 +677,22 @@ class SubscriptionStore:
             records[record.id] = record
             self._write_all(records)
 
-    def remove(self, subscription_id: str) -> bool:
+    def remove(self, subscription_id: str, *, authorize: Callable[[str], object] | None = None) -> bool:
         with self._locked() as records:
             if subscription_id not in records:
                 return False
+            if authorize is not None:
+                authorize(records[subscription_id].server)
             del records[subscription_id]
             self._write_all(records)
             return True
 
-    def clear(self, *, server: str | None = None) -> int:
+    def clear(self, *, server: str | None = None, visible: Callable[[str], bool] | None = None) -> int:
         with self._locked() as records:
-            kept = {sid: rec for sid, rec in records.items() if server is not None and rec.server != server}
+            kept = {
+                sid: rec for sid, rec in records.items()
+                if (server is not None and rec.server != server) or (visible is not None and not visible(rec.server))
+            }
             removed = len(records) - len(kept)
             if removed:
                 self._write_all(kept)
@@ -724,9 +731,57 @@ def _extract_jsonrpc_messages_from_sse(raw_text: str) -> list[dict[str, Any]]:
     return messages
 
 
+async def _event_lines(response: httpx.Response) -> AsyncIterator[str]:
+    """Bound an SSE frame before accumulating an entire line or multiple data fields."""
+    pending = bytearray()
+    used = 0
+    after_cr = False
+    async for chunk in response.aiter_bytes():
+        if after_cr and chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        after_cr = chunk.endswith(b"\r")
+        parts = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+        for index, part in enumerate(parts):
+            used += len(part)
+            if used > LIMITS.mcp_event_state_bytes:
+                raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CALL, "events frame exceeds byte limit")
+            pending.extend(part)
+            if index < len(parts) - 1:
+                if not pending:
+                    used = 0
+                yield pending.decode(errors="replace")
+                pending.clear()
+    if pending:
+        yield pending.decode(errors="replace")
+
+
+async def _bounded_response(response: httpx.Response) -> httpx.Response:
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(chunk) > min(MAX_HTTP_RESPONSE_BYTES, LIMITS.mcp_event_state_bytes) - len(body):
+            raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CALL, "events response exceeds byte limit")
+        body.extend(chunk)
+    # The stream is already decoded. Do not apply Content-Encoding a second time.
+    headers = dict(response.headers)
+    headers.pop("content-encoding", None)
+    return httpx.Response(response.status_code, headers=headers, content=bytes(body))
+
+
+async def _post(client: httpx.AsyncClient, url: str, *, json: dict[str, Any], headers: dict[str, str]) -> httpx.Response:
+    async with client.stream("POST", url, json=json, headers=headers) as response:
+        return await _bounded_response(response)
+
+
 def _decode_jsonrpc_response(response: httpx.Response, request_id: int) -> dict[str, Any]:
+    raw_bytes = response.content
+    if len(raw_bytes) > MAX_HTTP_RESPONSE_BYTES:
+        raise McpRefusal(
+            Code.RESULT_TOO_LARGE,
+            Stage.CALL,
+            f"SEP-3415 HTTP response ({len(raw_bytes)} bytes) exceeds cap ({MAX_HTTP_RESPONSE_BYTES} bytes)",
+        )
     content_type = (response.headers.get("content-type") or "").lower()
-    raw_text = response.text
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
     if "text/event-stream" in content_type:
         messages = _extract_jsonrpc_messages_from_sse(raw_text)
         for msg in reversed(messages):
@@ -734,7 +789,7 @@ def _decode_jsonrpc_response(response: httpx.Response, request_id: int) -> dict[
                 return msg
         raise McpRefusal(Code.TRANSPORT_FAILED, Stage.CALL, "SSE response contained no JSON-RPC result frame")
     try:
-        parsed = response.json()
+        parsed = json.loads(raw_text)
     except ValueError as error:
         raise McpRefusal(
             Code.TRANSPORT_FAILED,
@@ -790,7 +845,11 @@ class Sep3415Client:
         opts = dict(auth_options or {})
         raw_account = opts.pop("account_label", None)
         account_label = server.account if raw_account is None else str(raw_account)
-        if server.auth == "none":
+        self._auth_headers = None
+        if server.auth == "bearer_env":
+            self._auth_headers = environment_headers(server, account_label)
+            self._auth = None
+        elif server.auth == "none":
             self._auth = None
         else:
             if mode is Mode.HEADLESS and not has_tokens(home, server, account_label=account_label):
@@ -845,7 +904,9 @@ class Sep3415Client:
             if stream
             else httpx.Timeout(self.call_timeout, connect=LIMITS.mcp_connect_timeout_seconds)
         )
-        return httpx.AsyncClient(auth=self._auth, timeout=timeout, follow_redirects=False)
+        return httpx.AsyncClient(
+            auth=self._auth, headers=self._auth_headers, timeout=timeout, follow_redirects=False, trust_env=False
+        )
 
     async def initialize(self, client: httpx.AsyncClient) -> dict[str, Any]:
         if self._initialized:
@@ -863,7 +924,7 @@ class Sep3415Client:
                 "clientInfo": {"name": self.client_name, "version": self.client_version},
             },
         }
-        resp = await client.post(self.server.url, json=payload, headers=self._build_headers("initialize"))
+        resp = await _post(client, self.server.url, json=payload, headers=self._build_headers("initialize"))
         sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
         if sid:
             self._session_id = sid
@@ -886,7 +947,8 @@ class Sep3415Client:
         self._initialized = True
         # Best-effort notifications/initialized per MCP lifecycle.
         try:
-            await client.post(
+            await _post(
+                client,
                 self.server.url,
                 json={"jsonrpc": "2.0", "method": "notifications/initialized"},
                 headers=self._build_headers("notifications/initialized"),
@@ -900,13 +962,15 @@ class Sep3415Client:
             await self.initialize(http)
             descriptors: list[EventTypeDescriptor] = []
             cursor: str | None = None
+            total_bytes = 0
+            seen: set[str] = set()
             for _ in range(MAX_LIST_PAGES):
                 req_id = self._alloc_id()
                 params: dict[str, Any] = {}
                 if cursor is not None:
                     params["cursor"] = cursor
-                resp = await http.post(
-                    self.server.url,
+                resp = await _post(
+                    http, self.server.url,
                     json={"jsonrpc": "2.0", "id": req_id, "method": "events/list", "params": params},
                     headers=self._build_headers("events/list"),
                 )
@@ -915,12 +979,25 @@ class Sep3415Client:
                 for raw_ev in result.get("events") or []:
                     desc = _parse_descriptor(raw_ev)
                     if desc is not None:
+                        if len(descriptors) >= LIMITS.mcp_catalog_tools_max:
+                            raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "too many event types")
+                        size = len(json.dumps(desc.to_dict(), ensure_ascii=True).encode())
+                        total_bytes += size
+                        if size > LIMITS.mcp_schema_bytes_max or total_bytes > MAX_HTTP_RESPONSE_BYTES:
+                            raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "events/list over descriptor limit")
                         descriptors.append(desc)
                 next_cursor = result.get("nextCursor")
                 if isinstance(next_cursor, str) and next_cursor:
+                    if next_cursor in seen:
+                        raise McpRefusal(Code.TRANSPORT_FAILED, Stage.CATALOG, "events/list repeated a cursor")
+                    if len(next_cursor.encode()) > LIMITS.mcp_catalog_cursor_bytes_max:
+                        raise McpRefusal(Code.TRANSPORT_FAILED, Stage.CATALOG, "invalid events/list cursor")
+                    seen.add(next_cursor)
                     cursor = next_cursor
                 else:
                     break
+            else:
+                raise McpRefusal(Code.RESULT_TOO_LARGE, Stage.CATALOG, "too many event pages")
             self._descriptors = {d.name: d for d in descriptors}
             return descriptors
 
@@ -952,8 +1029,8 @@ class Sep3415Client:
                 params["maxAgeMs"] = int(max_age_ms)
             if max_events is not None:
                 params["maxEvents"] = int(max_events)
-            resp = await http.post(
-                self.server.url,
+            resp = await _post(
+                http, self.server.url,
                 json={"jsonrpc": "2.0", "id": req_id, "method": "events/poll", "params": params},
                 headers=self._build_headers("events/poll", event_name=name, arguments=arguments, descriptor=descriptor),
             )
@@ -1091,12 +1168,15 @@ def ack_subscription(
     subscription_id: str,
     *,
     event_ids: Iterable[str] | None = None,
+    authorize: Callable[[str], object] | None = None,
 ) -> tuple[SubscriptionRecord, int]:
     """Acknowledge durably journaled staged events and advance the committed cursor once drained."""
     store = SubscriptionStore(home)
     rec = store.get(subscription_id)
     if rec is None:
         raise McpRefusal(Code.ARGUMENTS_INVALID, Stage.REQUEST, f"unknown subscription {subscription_id!r}")
+    if authorize is not None:
+        authorize(rec.server)
     acked = rec.commit_pending(event_ids=event_ids)
     store.upsert(rec)
     return rec, acked
@@ -1558,8 +1638,7 @@ async def stream_subscription(
         async with http.stream("POST", server.url, json=body, headers=headers) as resp:
             content_type = (resp.headers.get("content-type") or "").lower()
             if resp.status_code >= 400 or "text/event-stream" not in content_type:
-                await resp.aread()
-                frame = _decode_jsonrpc_response(resp, req_id)
+                frame = _decode_jsonrpc_response(await _bounded_response(resp), req_id)
                 try:
                     _unwrap_result(frame)
                 except Sep3415Error as err:
@@ -1569,7 +1648,7 @@ async def stream_subscription(
 
             granted_hb_ms = rec.heartbeat_ms or heartbeat_ms
             data_lines: list[str] = []
-            line_iter = resp.aiter_lines()
+            line_iter = _event_lines(resp)
             while True:
                 if stop_event is not None and stop_event.is_set():
                     break

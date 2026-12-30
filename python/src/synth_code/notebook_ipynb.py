@@ -26,10 +26,13 @@ from .limits import LIMITS
 from .notebook_ipynb_notes import note_blocks, note_runs
 from .notebook_limited import cut_lines, cut_text
 from .notebook_outline import block_metadata
+from .notebook_path_scrub import json_passages, machine_paths, without_machine_paths, without_paths
 from .notebook_policy import _read_input
 from .notebook_policy_run import DispatchJournal
 from .notebook_project import Block, NotebookProject, Page, new_id
 from .notebook_python_env import RecordedEnvironment
+from .redact import Masked
+from .secret_fields import field_secrets
 
 __all__ = (
     "IpynbError",
@@ -45,10 +48,10 @@ _MAX_OUTPUTS_PER_CELL = LIMITS.notebook_ipynb_max_outputs_per_cell
 _MAX_OUTPUT_BYTES_PER_CELL = LIMITS.notebook_ipynb_max_output_bytes_per_cell
 _MAX_BLOCK_META_BYTES = LIMITS.notebook_ipynb_max_block_meta_bytes
 _SAFE_CELL_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_MACHINE_PATH_RE = re.compile(
-    r"(?i)(?:/(?:users|home|volumes|private/var|var/folders)/|file:///|(?<![a-z0-9_.-])[a-z]:[/\\])"
-)
-_SCRUB_PATH_RE = re.compile(r"(?i)/(?:users|home|volumes|private/var|var/folders)/[^\s'\"<>]+")
+_MACHINE_PREFIX = r"/(?:users|home|volumes|private/var|var/folders)/|(?<![\w.-])/(?:private/)?tmp/"
+_MACHINE_PATH_RE = re.compile(rf"(?:{_MACHINE_PREFIX}|file:///)", re.IGNORECASE)
+_SCRUB_PATH_RE = re.compile(rf"(?:{_MACHINE_PREFIX})[^\s'\"<>]+", re.IGNORECASE)
+_LOCAL_PATH = "<local-path>"
 _RETAINED_MIME_TEXT = ("text/plain", "text/markdown", "application/json")
 _RETAINED_MIME_IMAGE = ("image/png", "image/jpeg")
 
@@ -144,12 +147,29 @@ def _read_ipynb_bytes(source: Path | str | bytes, project_root: Path | None) -> 
         raise IpynbError(IpynbErrorCode.UNSAFE_PATH, "source must have canonical .ipynb extension")
     if credential_file(raw_path) is not None:
         raise IpynbError(IpynbErrorCode.UNSAFE_PATH, "a notebook never reads a credential file")
+    if "\x00" in raw_path:
+        raise IpynbError(IpynbErrorCode.UNSAFE_PATH, "null byte in .ipynb path")
     try:
-        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parts = [p for p in path.parts if p not in ("", ".")]
+        if path.is_absolute():
+            cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+            walk_parts = parts[1:] if parts and parts[0] == "/" else parts
+        else:
+            cur_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+            walk_parts = parts
+        if not walk_parts:
+            os.close(cur_fd)
+            raise IpynbError(IpynbErrorCode.UNSAFE_PATH, "empty .ipynb path")
         try:
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            for comp in walk_parts[:-1]:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt
+            fd = os.open(walk_parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur_fd)
         finally:
-            os.close(dir_fd)
+            os.close(cur_fd)
+    except IpynbError:
+        raise
     except OSError as exc:
         raise IpynbError(IpynbErrorCode.UNSAFE_PATH, f"cannot open .ipynb: {exc}") from exc
     with os.fdopen(fd, "rb") as stream:
@@ -220,6 +240,35 @@ def _normalize_output(raw: Any) -> dict[str, Any] | None:
     raise IpynbError(IpynbErrorCode.INVALID, f"unsupported output_type: {otype}")
 
 
+def _assert_no_nul(value: Any, context: str) -> None:
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if "\x00" in cur:
+                raise IpynbError(IpynbErrorCode.INVALID, f"{context} contains null byte")
+        elif isinstance(cur, Mapping):
+            for k, v in cur.items():
+                if isinstance(k, str) and "\x00" in k:
+                    raise IpynbError(IpynbErrorCode.INVALID, f"{context} contains null byte")
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def _validate_tags(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 64:
+        raise IpynbError(IpynbErrorCode.INVALID, "cell metadata tags must be a bounded list of strings")
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or len(item) > 128 or "\x00" in item:
+            raise IpynbError(IpynbErrorCode.INVALID, "cell metadata tags must be bounded strings without null bytes")
+        cleaned.append(item)
+    return cleaned
+
+
 def _make_cell_id(raw_id: Any, index: int, src_sha: str, used: set[str]) -> str:
     candidate = raw_id if isinstance(raw_id, str) and _SAFE_CELL_ID.fullmatch(raw_id) else f"cell-{index}-{src_sha[:8]}"
     while candidate in used:
@@ -234,12 +283,15 @@ def import_ipynb(
     """Passively parse a Jupyter .ipynb (nbformat 4.x) without executing any cell."""
     raw, label = _read_ipynb_bytes(path_or_bytes, project_root)
     source_sha256 = _sha256(raw)
+    if b"\x00" in raw:
+        raise IpynbError(IpynbErrorCode.INVALID, ".ipynb contains null byte")
     try:
         doc = nb_project._loads_strict_json(raw.decode("utf-8"))
     except (UnicodeDecodeError, nb_project.ProjectError, ValueError, RecursionError) as exc:
         raise IpynbError(IpynbErrorCode.INVALID, f"malformed .ipynb JSON: {exc}") from exc
     if not isinstance(doc, dict):
         raise IpynbError(IpynbErrorCode.INVALID, ".ipynb root must be a JSON object")
+    _assert_no_nul(doc, ".ipynb")
     if doc.get("nbformat") != 4:
         raise IpynbError(IpynbErrorCode.INVALID, "only nbformat 4.x notebooks are supported")
     minor = doc.get("nbformat_minor")
@@ -279,6 +331,7 @@ def import_ipynb(
             "cell_index": idx,
             "source_sha256": src_sha,
         }
+        tags = _validate_tags(cmeta.get("tags"))
         if ctype in {"markdown", "raw"}:
             block_entry = {
                 "kind": ctype,
@@ -286,7 +339,7 @@ def import_ipynb(
                 "index": idx,
                 "text": src,
                 "source_sha256": src_sha,
-                "tags": list(cmeta.get("tags", [])) if isinstance(cmeta.get("tags"), list) else [],
+                "tags": tags,
                 "provenance": provenance,
             }
             cells.append(block_entry)
@@ -337,7 +390,7 @@ def import_ipynb(
             "approved": False,
             "execution_state": "unapproved_imported",
             "execution_count": ec,
-            "tags": list(cmeta.get("tags", [])) if isinstance(cmeta.get("tags"), list) else [],
+            "tags": tags,
             "symbols": symbols_info,
             "outputs": outputs,
             "provenance": {
@@ -376,20 +429,77 @@ def import_ipynb(
 
 def _scrub_machine_paths(text: str) -> str:
     home = os.environ.get("HOME", "").strip()
-    cleaned = _SCRUB_PATH_RE.sub("<local-path>", text)
+    cleaned = without_machine_paths(without_paths(text, _SCRUB_PATH_RE, _LOCAL_PATH), _LOCAL_PATH)
     if len(home) >= 4:
-        cleaned = re.sub(re.escape(home), "<local-path>", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(re.escape(home), _LOCAL_PATH, cleaned, flags=re.IGNORECASE)
     return cleaned
 
 
+def _scan_text_for_secrets(text: str) -> None:
+    if not text:
+        return
+    found = Masked(text).hide_shapes("[redacted:{}]")
+    if found:
+        kind = next(iter(found))
+        raise IpynbError(IpynbErrorCode.PRIVACY, f"exported .ipynb contains secret ({kind})")
+    if (first := next(field_secrets(text), None)) is not None:
+        raise IpynbError(IpynbErrorCode.PRIVACY, f"exported .ipynb contains secret assignment ({first.name})")
+
+
+def _assert_no_secrets(serialized: str) -> None:
+    """Scan exported cell source, outputs, tracebacks, parameters, and all JSON passages for secrets."""
+    doc = json.loads(serialized)
+    for text in json_passages(serialized):
+        _scan_text_for_secrets(text)
+    if isinstance(doc, Mapping):
+        synth_meta = (doc.get("metadata") or {}).get("synth_code") if isinstance(doc.get("metadata"), Mapping) else None
+        if isinstance(synth_meta, Mapping) and isinstance(synth_meta.get("parameters"), Mapping):
+            _scan_text_for_secrets(json.dumps(synth_meta["parameters"], indent=2, sort_keys=True))
+        for cell in doc.get("cells") or ():
+            if not isinstance(cell, Mapping):
+                continue
+            raw_src = cell.get("source")
+            if isinstance(raw_src, list) and all(isinstance(x, str) for x in raw_src):
+                _scan_text_for_secrets("".join(raw_src))
+            elif isinstance(raw_src, str):
+                _scan_text_for_secrets(raw_src)
+            for out in cell.get("outputs") or ():
+                if not isinstance(out, Mapping):
+                    continue
+                otype = out.get("output_type")
+                if otype == "stream":
+                    raw_t = out.get("text")
+                    if isinstance(raw_t, list) and all(isinstance(x, str) for x in raw_t):
+                        _scan_text_for_secrets("".join(raw_t))
+                    elif isinstance(raw_t, str):
+                        _scan_text_for_secrets(raw_t)
+                elif otype == "error":
+                    _scan_text_for_secrets(str(out.get("ename") or ""))
+                    _scan_text_for_secrets(str(out.get("evalue") or ""))
+                    tb = out.get("traceback")
+                    if isinstance(tb, list) and all(isinstance(x, str) for x in tb):
+                        _scan_text_for_secrets("\n".join(tb))
+                elif otype in {"execute_result", "display_data"} and isinstance(out.get("data"), Mapping):
+                    for mime, val in out["data"].items():
+                        if mime == "application/json":
+                            _scan_text_for_secrets(json.dumps(val, indent=2, sort_keys=True))
+                        elif isinstance(val, list) and all(isinstance(x, str) for x in val):
+                            _scan_text_for_secrets("".join(val))
+                        elif isinstance(val, str):
+                            _scan_text_for_secrets(val)
+
+
 def _assert_no_machine_paths(serialized: str) -> None:
-    if match := _MACHINE_PATH_RE.search(serialized):
-        raise IpynbError(
-            IpynbErrorCode.PRIVACY, f"exported .ipynb contains machine path prefix: {match.group(0)}"
-        )
-    home = os.environ.get("HOME", "").strip()
-    if len(home) >= 4 and home.casefold() in serialized.casefold():
-        raise IpynbError(IpynbErrorCode.PRIVACY, "exported .ipynb contains local HOME path")
+    """Refuse a JSON document that names a place on this Mac or contains secrets. JSON writes a letter as `\\u6587`, so its texts are read decoded."""
+    home = os.environ.get("HOME", "").strip().casefold()
+    for text in json_passages(serialized):
+        found = _MACHINE_PATH_RE.search(text)
+        if found or (place := next(machine_paths(text), None)):
+            what = f"machine path prefix: {found[0]}" if found else f"machine path: {place.kind}"
+            raise IpynbError(IpynbErrorCode.PRIVACY, f"exported .ipynb contains {what}")
+        if len(home) >= 4 and home in text.casefold():
+            raise IpynbError(IpynbErrorCode.PRIVACY, "exported .ipynb contains local HOME path")
+    _assert_no_secrets(serialized)
 
 
 def _export_output_from_passive(out: Mapping[str, Any]) -> dict[str, Any]:

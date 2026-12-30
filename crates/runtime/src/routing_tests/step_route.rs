@@ -5,6 +5,7 @@
 
 use super::{request, reserve_provider_turn};
 use crate::{
+    checkpoint_text::StepPurpose,
     journal_actor::CommitHints,
     roles::{DispatchProvider, ProviderDispatch},
     step_loop::{StepRole, StepTransport},
@@ -36,6 +37,7 @@ struct Fake {
     /// Stream like the real transport: a `StepStarted` boundary, then `message.completed`
     /// for the step's message, which every provider response numbers from index 0.
     completes: bool,
+    purpose: StepPurpose,
 }
 
 /// The key the adapter answers with: `shoal.py` hashes the *request's*
@@ -60,6 +62,10 @@ pub(super) fn adapter_key(request: &RawValue, journaled: &str) -> Result<String>
 }
 
 impl StepTransport for Fake {
+    fn set_purpose(&mut self, purpose: StepPurpose) {
+        self.purpose = purpose;
+    }
+
     async fn send(&mut self, request: &RawValue, idempotency_key: &str) -> Result<StepReceipt> {
         let idempotency_key = &adapter_key(request, idempotency_key)?;
         let step = {
@@ -68,7 +74,7 @@ impl StepTransport for Fake {
             sent.len() - 1
         };
         if self.completes {
-            self.sink.event(StepEvent::StepStarted)?;
+            self.sink.event(StepEvent::StepStarted { purpose: self.purpose })?;
         }
         for (offset, text) in [(0, "said ".to_owned()), (5, step.to_string())] {
             self.sink.event(StepEvent::MessageDelta {
@@ -156,7 +162,7 @@ async fn step_route_run_steps_streams_refuses_unknown_tool_and_settles_steps() -
     let sent: Sent = Arc::default();
     let shared = Arc::clone(&sent);
     let mut transport = move |sink: ChannelSink| {
-        Ok((Fake { sink, script: vec![UNKNOWN], sent: Arc::clone(&shared), completes: false }, StepCancel::new()))
+        Ok((Fake { sink, script: vec![UNKNOWN], sent: Arc::clone(&shared), completes: false, purpose: StepPurpose::Work }, StepCancel::new()))
     };
     crate::step_surface::run_steps(&turn, &dispatch, StepRole::Core, &mut controls, &mut transport).await?;
 
@@ -249,7 +255,7 @@ async fn step_route_text_in_two_steps_completes_both_messages() -> Result<()> {
     let (_controls_tx, mut controls) = watch::channel(TurnMsg::ControlsCommitted);
     let sent: Sent = Arc::default();
     let mut transport = move |sink: ChannelSink| {
-        Ok((Fake { sink, script: vec![UNKNOWN], sent: Arc::clone(&sent), completes: true }, StepCancel::new()))
+        Ok((Fake { sink, script: vec![UNKNOWN], sent: Arc::clone(&sent), completes: true, purpose: StepPurpose::Work }, StepCancel::new()))
     };
     crate::step_surface::run_steps(&turn, &dispatch, StepRole::Core, &mut controls, &mut transport).await?;
 

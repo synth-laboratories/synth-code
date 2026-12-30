@@ -28,6 +28,10 @@ from .notebook_grant_binding import (
     NotebookMCPErrorCode,
     require_text,
 )
+from .notebook_graph_mcp import GraphToolName, graph_tools
+from .notebook_graph_shared import GraphShare
+from .notebook_handoff_reader import HandoffReader, reader_tools
+from .notebook_paper_scope import named_questions
 from .notebook_project import NotebookProject, ProjectError
 from .notebook_review import ReviewError, ReviewErrorCode, ReviewStore
 from .notebook_tool_host import NotebookTool, ToolHost, ToolSource
@@ -67,6 +71,7 @@ NOTEBOOK_MCP_TOOLS = (
     *(str(name) for name in ViewToolName),
     *(str(name) for name in WidgetToolName),
     *(str(name) for name in WriteupToolName),
+    *(str(name) for name in GraphToolName),
 )
 
 _HEX_64 = re.compile(r"[a-f0-9]{64}")
@@ -163,6 +168,22 @@ def _hit_receipt(hit: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _check_revision_consistency(
+    project: NotebookProject,
+    snapshot: Any,
+    *,
+    observed_revisions: Sequence[str | None] = (),
+    expected_revision: str | None = None,
+    context: str,
+) -> None:
+    target_rev = expected_revision if expected_revision is not None else snapshot.revision
+    for rev in observed_revisions:
+        if rev is not None and rev != target_rev:
+            raise NotebookMCPError(NotebookMCPErrorCode.STALE, f"project revision changed during {context}")
+    if project.read().revision != snapshot.revision:
+        raise NotebookMCPError(NotebookMCPErrorCode.STALE, f"project revision changed during {context}")
+
+
 def notebook_search(
     project: NotebookProject,
     grant_id: str,
@@ -180,6 +201,12 @@ def notebook_search(
         params["revision"] = _require_hex64(revision, "revision")
     snapshot = project.read()
     raw = _call_access(project, owner, "agent/search", params)
+    _check_revision_consistency(
+        project,
+        snapshot,
+        observed_revisions=[hit.get("revision") for hit in raw["hits"]],
+        context="search",
+    )
     verify_active_grant(project, owner, grant_id, agent_id)
     hits = [_hit_receipt(hit) for hit in raw["hits"]]
     return {
@@ -201,10 +228,19 @@ def notebook_read_revision(
     verify_active_grant(project, owner, grant_id, agent_id)
     clean_target = require_text(target, "target", maximum=1024)
     params: dict[str, Any] = {"agent_id": agent_id, "grant_id": grant_id, "target": clean_target}
+    clean_rev: str | None = None
     if revision is not None:
-        params["revision"] = _require_hex64(revision, "revision")
+        clean_rev = _require_hex64(revision, "revision")
+        params["revision"] = clean_rev
     snapshot = project.read()
     raw = _call_access(project, owner, "agent/read", params)
+    _check_revision_consistency(
+        project,
+        snapshot,
+        observed_revisions=(raw.get("revision"),),
+        expected_revision=clean_rev,
+        context="read",
+    )
     verify_active_grant(project, owner, grant_id, agent_id)
     is_native = "digest" in raw and "revision" not in raw
     truncated = bool(raw.get("truncated", False))
@@ -224,6 +260,12 @@ def notebook_backlinks(
     snapshot = project.read()
     raw = _call_access(
         project, owner, "agent/backlinks", {"agent_id": agent_id, "grant_id": grant_id, "target": clean_target}
+    )
+    _check_revision_consistency(
+        project,
+        snapshot,
+        observed_revisions=[hit.get("revision") for hit in raw["hits"]],
+        context="backlinks",
     )
     authorized_targets = set(grant["targets"])
     block = next((b for p in snapshot.pages for b in p.blocks if b.id == clean_target), None)
@@ -388,16 +430,53 @@ def notebook_propose_edit(
             }
         )
 
-    try:
-        proposal = ReviewStore(project, owner).propose(
-            author=resolved_author, groups=prepared_groups, agent_id=agent_id, grant_id=grant_id
-        )
-    except ReviewError as exc:
-        raise _translate_review_error(exc) from exc
-
     if project.read().revision != snapshot.revision:
         raise NotebookMCPError(NotebookMCPErrorCode.CONFLICT, "project changed during proposal")
     verify_active_grant(project, owner, grant_id, agent_id)
+
+    captured_error: NotebookMCPError | None = None
+
+    def _validated_grant_checker(
+        proj: NotebookProject,
+        own: Path,
+        aid: str,
+        gid: str,
+        permission: str,
+        target: str,
+    ) -> None:
+        nonlocal captured_error
+        try:
+            if proj.read().revision != snapshot.revision:
+                raise NotebookMCPError(NotebookMCPErrorCode.CONFLICT, "project changed during proposal")
+            verify_active_grant(proj, own, gid, aid)
+        except NotebookMCPError as exc:
+            captured_error = exc
+            raise
+        access.check_grant(proj, own, aid, gid, permission, target)
+
+    store = ReviewStore(project, owner)
+    orig_save = store._save
+
+    def _validated_save(directory: int, candidate: Mapping[str, Any]) -> None:
+        if candidate.get("base_revision") != snapshot.revision or project.read().revision != snapshot.revision:
+            raise NotebookMCPError(NotebookMCPErrorCode.CONFLICT, "project changed during proposal")
+        verify_active_grant(project, owner, grant_id, agent_id)
+        orig_save(directory, candidate)
+
+    store._save = _validated_save  # type: ignore[method-assign]
+    try:
+        proposal = store.propose(
+            author=resolved_author,
+            groups=prepared_groups,
+            agent_id=agent_id,
+            grant_id=grant_id,
+            grant_checker=_validated_grant_checker,
+        )
+    except ReviewError as exc:
+        if captured_error is not None:
+            raise captured_error from exc
+        raise _translate_review_error(exc) from exc
+
     return {
         "proposal_id": proposal["id"],
         "project_id": proposal["project_id"],
@@ -535,9 +614,17 @@ def _inspect_theory(
             decls = theory.handle(project, owner, "declarations", {"file": clean_target})
         except theory.TheoryError as exc:
             raise NotebookMCPError(NotebookMCPErrorCode.UNAVAILABLE, str(exc)) from exc
+        share = GraphShare(frozenset(grant["targets"]), frozenset())
+        chautauqua_states = {
+            declaration["name"]: share.proof(theory.handle(
+                project, owner, "chautauqua_summary", {"file": clean_target, "name": declaration["name"]}
+            ))
+            for declaration in decls.get("declarations", [])
+            if declaration.get("kind") in {"theorem", "lemma"}
+        }
         return _envelope(
             snapshot, grant_id, domain="theory", mode="declarations",
-            target=clean_target, digest=read_res.get("digest"), **decls,
+            target=clean_target, digest=read_res.get("digest"), chautauqua=chautauqua_states, **decls,
         )
     clean_receipt = _require_hex64(receipt_id, "receipt_id")
     block_ids = {b.id for p in snapshot.pages for b in p.blocks}
@@ -584,10 +671,13 @@ def _inspect_paper(
             report = paper.citations(project, state, clean_target)
             required = [c["block_id"] for c in report["claims"]]
             for claim in report["claims"]:
+                required.extend(named_questions(claim))
                 for item in claim["evidence"]:
                     required.append(item["revision"])
                     if isinstance(fig := item.get("figure"), dict) and fig.get("path"):
                         required.append(fig["path"])
+                    # They quote the review, and a pin's own reader needs its sources too.
+                    item.pop("qualifications", None)
             _require_dispatch_targets(project, owner, agent_id, grant_id, required)
             citations_report = report
     except paper.PaperError as exc:
@@ -701,6 +791,8 @@ def bound_notebook_tools(
     host.check()
     grant = verify_active_grant(host.open(), binding.owner, binding.grant_id, binding.agent_id)
     permissions = frozenset(grant["permissions"])
+    if isinstance(binding, HandoffReader):
+        return reader_tools(host, permissions)
     return tuple(tool for source in TOOL_SOURCES for tool in source(host, permissions))
 
 
@@ -770,4 +862,4 @@ def _note_tools(host: ToolHost, permissions: frozenset[str]) -> tuple[NotebookTo
 # To add tools, add a module's function here. It returns the tools these permissions allow.
 # To offer one in a notebook turn too, add it to ``notebook_tool_scope.TurnTool``. To offer it to a
 # connected coding run, add it to ``notebook_run_tools``.
-TOOL_SOURCES: tuple[ToolSource, ...] = (_note_tools, view_tools, widget_tools, writeup_tools)
+TOOL_SOURCES: tuple[ToolSource, ...] = (_note_tools, view_tools, widget_tools, writeup_tools, graph_tools)

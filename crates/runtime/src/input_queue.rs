@@ -1,5 +1,6 @@
 //! Writer-owned input journal and queue projection.
 
+use crate::turn_settlement::steering::Author;
 use crate::turn_actor::JobPhase;
 use anyhow::{Context, Result, ensure};
 use engine_core::input_queue::SteeringPhase;
@@ -12,15 +13,18 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 mod claim;
+mod give;
 mod notice;
 pub(crate) mod pause;
 pub(crate) use claim::claim;
+pub(crate) use give::{Given, claim_for_step, give, given_at};
 
 use crate::fault::{CheckValue, FaultIds, Refusal, RefusalCode, Stage};
 use crate::journal::{append_explicit, identifier};
 use crate::run_facts::{ActorRef, CauseRef, FactMetadata, SubjectId};
 
-const STEER_OPERATION_PREFIX: &str = "input:";
+/// Starts the operation of a steer that this queue owns. No client may send one.
+pub(crate) const STEER_OPERATION_PREFIX: &str = "input:";
 const BLOB_UPLOAD_BYTES_MAX: usize = engine_core::limits::BLOB_UPLOAD_BYTES_MAX;
 const BLOB_STORE_BYTES_MAX: usize = engine_core::limits::BLOB_STORE_BYTES_MAX;
 const BLOB_UPLOADS_MAX: usize = 1_024;
@@ -86,15 +90,23 @@ pub(crate) struct InputReceipt {
 }
 
 pub fn submit(db: &mut Connection, run: &str, request: Submission) -> Result<InputReceipt> {
-    submit_checked(db, run, request, None)
+    submit_checked(db, run, request, Author::Owner, None, None, None)
 }
 
 pub(crate) fn submit_checked(
     db: &mut Connection,
     run: &str,
     request: Submission,
+    sender: Author,
     observed: Option<&crate::core_eligibility::CheckedDenial>,
+    research_revision: Option<i64>,
+    research_sample: Option<crate::protocol::ResearchSample>,
 ) -> Result<InputReceipt> {
+    use crate::command_result::comparison::ExpectedSample;
+    ensure!(
+        research_sample.is_none() || research_revision.is_some() && sender == Author::Owner,
+        crate::domain_refusal::DomainRefusalCode::InvalidRunGoal.required(Some(run), "sample_requires_owner_research")
+    );
     let tx = db.transaction()?;
     crate::side_angel::manager::guard_owner_input(&tx, run)?;
     let input_id = request.id.0.clone();
@@ -102,6 +114,20 @@ pub(crate) fn submit_checked(
     if let Some(prior) = existing {
         Entry::submit(request, Some(&prior.entry), 0, None)
             .map_err(|error| refusal(run, &input_id, error))?;
+        let (original, selected): (Option<i64>, Option<String>) = tx.query_row(
+            "SELECT json_extract(payload,'$.research_revision'),json_extract(payload,'$.research_sample.source')
+             FROM events WHERE run=? AND seq=?",
+            params![run, prior.message_seq],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        // A retry uses the original sealed sample even if its source log is no longer available.
+        let selected = selected.as_deref().map(serde_json::from_str::<crate::protocol::ResearchSample>).transpose()?;
+        ensure!(
+            original == research_revision && selected == research_sample
+                && (original.is_none() || sender == Author::Owner),
+            crate::domain_refusal::DomainRefusalCode::InvalidRunGoal
+                .required(Some(run), "original_research_request")
+        );
         return Ok(prior.receipt());
     }
     request
@@ -225,6 +251,10 @@ pub(crate) fn submit_checked(
     let request = entry.submission();
     // Blob custody is checked before accepting the request, even if it must wait for a turn.
     resolve_parts(&tx, run, &request.parts)?;
+    if let Some(revision) = research_revision {
+        crate::agent_tools::plan::begin_research(&tx, run, request, sender, revision)?;
+    }
+    let research_sample = research_sample.map(|source| ExpectedSample::resolve(&tx, run, source)).transpose()?;
     #[derive(Serialize)]
     struct Received<'a> {
         id: &'a EntityId,
@@ -232,6 +262,16 @@ pub(crate) fn submit_checked(
         target: &'a EntityId,
         parts: &'a [Part],
         expected_turn_id: Option<&'a EntityId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sender: Option<Author>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        research_revision: Option<i64>,
+        // Chosen by the runtime after validating the owner action. Old requests
+        // rebuild with their original instructions, including after a restart.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        research_protocol: Option<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        research_sample: Option<ExpectedSample>,
     }
 
     let received = append_explicit(
@@ -245,6 +285,10 @@ pub(crate) fn submit_checked(
             target: &request.target,
             parts: &request.parts,
             expected_turn_id: request.expected_turn_id.as_ref(),
+            sender: sender.other_than_owner(),
+            research_revision,
+            research_protocol: research_revision.map(|_| crate::agent_tools::plan::RESEARCH_PROTOCOL),
+            research_sample,
         })?,
         FactMetadata {
             actor: ActorRef::Owner,
@@ -568,7 +612,8 @@ pub fn acknowledge_steer(
 
 /// How a turn holding pending steers ended. Settlement re-queues an unclaimed
 /// steer as the next message; an owner stop withdraws it so cancel never starts
-/// a fresh turn.
+/// a fresh turn. A message that waited before the owner gave it to the turn waits
+/// again either way.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TurnEnd {
     Settled,
@@ -583,8 +628,9 @@ pub fn turn_finished(tx: &Transaction<'_>, run: &str, turn: &str, end: TurnEnd) 
     for row in outstanding {
         let input = decode_row(row)?;
         let next = input.entry.evidence(match end {
-            TurnEnd::Settled => Delivery::TurnFinished { turn: &turn },
-            TurnEnd::Cancelled => Delivery::TurnCancelled { turn: &turn },
+            // What waited before the owner gave it to this turn waits again: a stop ends the turn, not the message.
+            TurnEnd::Cancelled if !input.entry.waited() => Delivery::TurnCancelled { turn: &turn },
+            TurnEnd::Settled | TurnEnd::Cancelled => Delivery::TurnFinished { turn: &turn },
         })?;
         let event = match next.outcome() {
             _ if next.ready() => "input.queued",

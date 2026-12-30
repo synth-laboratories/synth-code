@@ -15,6 +15,7 @@ from synth_ai.errors import SynthError
 
 from .edition import beta_env
 from .limits import LIMITS
+from .sdk_sign_in import sdk_http_client
 from .synth_authority import AuthorityRefused, SynthAuthority
 
 PRODUCTION_ORIGIN = "https://api.usesynth.ai"
@@ -84,4 +85,5 @@ def customer() -> SynthClient:
         base_url=origin,
         timeout=LIMITS.synth_client_timeout_seconds,
         retries=0,
+        http_client=sdk_http_client(token, timeout=LIMITS.synth_client_timeout_seconds),
     )

@@ -46,6 +46,7 @@ struct UnifiedModelOption: Equatable, Sendable {
   let isCurrent: Bool
   let selectable: Bool
   let disabledReason: String?
+  let catalogSource: String?
 
   var canonicalKey: String { "\(providerID)/\(modelID)" }
   /// The runtime's own name, in the words the message box uses.
@@ -72,7 +73,25 @@ struct UnifiedModelOption: Equatable, Sendable {
     self.isCurrent = payload["is_current"] as? Bool ?? false
     self.selectable = payload["selectable"] as? Bool ?? false
     self.disabledReason = payload["disabled_reason"] as? String
+    self.catalogSource = payload["catalog_source"] as? String
   }
+}
+
+/// What the button of the message box stands for. The bridge decides it.
+enum ModelButton: String, Sendable {
+  case model, chooseModel = "choose_model", signIn = "sign_in"
+  /// The model of a connected account, which Core moves to with the next message.
+  case standIn = "stand_in"
+
+  /// The words in place of a model's name.
+  var words: String? {
+    switch self {
+    case .model, .standIn: nil
+    case .chooseModel: "Choose model"
+    case .signIn: "Sign in"
+    }
+  }
+  var namesModel: Bool { words == nil }
 }
 
 struct UnifiedModelPickerSnapshot: Equatable, Sendable {
@@ -93,10 +112,14 @@ struct UnifiedModelPickerSnapshot: Equatable, Sendable {
   let permissionMode: String
   let emptyStateReason: String?
   let signIn: [ModelSignIn]
+  let keyAccounts: [KeyAccount]
+  let onDevice: Bool?
+  let button: ModelButton
 
   init?(payload: Object) {
-    guard let role = payload["role"] as? String else { return nil }
-    self.role = role
+    guard let role = payload["role"] as? String,
+          let button = (payload["button"] as? String).map(ModelButton.init(rawValue:)) ?? .model else { return nil }
+    (self.role, self.button) = (role, button)
     self.targetLabel = payload["target_label"] as? String ?? role.capitalized
     self.catalogRevision = (payload["catalog_revision"] as? String) ?? (payload["revision"] as? String)
     self.catalogOrigin = payload["catalog_origin"] as? String
@@ -121,7 +144,14 @@ struct UnifiedModelPickerSnapshot: Equatable, Sendable {
     self.plusRoleTarget = payload["plus_role_target"] as? String ?? "core"
     self.permissionMode = payload["permission_mode"] as? String ?? "approval_required"
     self.emptyStateReason = payload["empty_state_reason"] as? String
-    self.signIn = (payload["sign_in"] as? [Object] ?? []).compactMap(ModelSignIn.init(payload:))
+    var accounts = (payload["sign_in"] as? [Object] ?? []).compactMap(ModelSignIn.init(payload:))
+    let device = payload["on_device"] as? Object
+    self.onDevice = device?["on"] as? Bool
+    if onDevice == false, let models = device?["models"] as? [String], !models.isEmpty {
+      accounts.append(ModelSignIn(localModels: models))
+    }
+    self.signIn = accounts
+    self.keyAccounts = KeyAccount.list(payload["key_accounts"])
   }
 
   static func formatEffortLabel(_ effort: String) -> String {
@@ -132,18 +162,39 @@ struct UnifiedModelPickerSnapshot: Equatable, Sendable {
   }
 }
 
+/// A setting that is chosen before the thread is there: it starts the thread, then opens or is sent.
+enum ThreadSetting {
+  case open(String), pick(Object)
+  /// A pin starts a thread without sending a prompt. A different draft vetoes it.
+  case goal(words: String, draft: String)
+}
+
 /// An account whose models Core can use after a sign-in.
 struct ModelSignIn: Equatable, Sendable {
-  let provider: AuthProviderKind
+  let kind: AccountKind
   let label: String
   let models: [String]
   /// What this Mac lacks for the sign-in, such as "Codex not installed".
   let missing: String?
 
+  init(localModels: [String]) {
+    kind = .onDevice
+    label = "On-device"
+    models = localModels.map {
+      $0.replacingOccurrences(of: "Inkling-2-Mini-", with: "Inkling 2 Mini · ")
+    }
+    missing = nil
+  }
+
   init?(payload: Object) {
-    guard let raw = payload["provider"] as? String, let provider = AuthProviderKind(rawValue: raw),
-          let label = payload["label"] as? String else { return nil }
-    (self.provider, self.label, models) = (provider, label, payload["models"] as? [String] ?? [])
+    guard let raw = payload["provider"] as? String, let label = payload["label"] as? String else { return nil }
+    if payload["connection"] as? String == "api_key" {
+      kind = .key(raw)
+    } else {
+      guard let provider = AuthProviderKind(rawValue: raw) else { return nil }
+      kind = .signIn(provider)
+    }
+    (self.label, models) = (label, payload["models"] as? [String] ?? [])
     missing = payload["missing"] as? String
   }
 }
@@ -228,7 +279,7 @@ struct UsageWindowModel: Equatable, Sendable {
 @MainActor
 final class ModelPickerPopoverViewController: NSViewController {
   var onSelectModel: ((String, String, String?, Bool, String?) -> Void)?
-  var onSignIn: ((AuthProviderKind) -> Void)?
+  var onSignIn: ((AccountKind) -> Void)?
   var onCancelPendingEffort: (() -> Void)?
   var onRevisePendingEffort: ((String) -> Void)?
   var onDismiss: (() -> Void)?
@@ -264,7 +315,7 @@ final class ModelPickerPopoverViewController: NSViewController {
       stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
       stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
       stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
-      stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
+      stack.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor, constant: -16),
     ])
     self.view = container
   }
@@ -273,8 +324,26 @@ final class ModelPickerPopoverViewController: NSViewController {
     snapshot?.options.first(where: { $0.canonicalKey == highlightedCanonicalKey })
   }
 
+  /// Drop the previous thread's pending edits along with its account and model identities.
+  func reset() {
+    snapshot = nil
+    highlightedCanonicalKey = nil
+    previewEffort = nil
+    previewPersistent = false
+    previewTier = nil
+    userSelectedEffort = false
+    isRevisingPending = false
+    if isViewLoaded { fill() }
+  }
+
   /// Live-refresh snapshot while preserving the currently highlighted model ID.
   func update(snapshot: UnifiedModelPickerSnapshot) {
+    if let previous = self.snapshot {
+      let previousModel = previous.options.first(where: { $0.isCurrent })?.canonicalKey
+      let nextModel = snapshot.options.first(where: { $0.isCurrent })?.canonicalKey
+      if previousModel != nextModel { highlightedCanonicalKey = nil }
+      else if previous == snapshot && highlightedCanonicalKey == nextModel && !userSelectedEffort { return }
+    }
     let previousPending = self.snapshot?.pendingEffort
     self.snapshot = snapshot
     if let existingKey = highlightedCanonicalKey,
@@ -287,7 +356,7 @@ final class ModelPickerPopoverViewController: NSViewController {
         }
         previewTier = snapshot.currentTier ?? existing.defaultTier
       }
-    } else if let current = snapshot.options.first(where: { $0.isCurrent }) ?? snapshot.options.first {
+    } else if let current = snapshot.options.first(where: { $0.isCurrent }) ?? (snapshot.button.namesModel ? snapshot.options.first : nil) {
       highlightedCanonicalKey = current.canonicalKey
       previewPersistent = current.isCurrent ? snapshot.persistentMode : false
       previewEffort = previewPersistent ? nil : ((current.isCurrent ? snapshot.currentEffort : nil) ?? current.defaultEffort)
@@ -302,11 +371,12 @@ final class ModelPickerPopoverViewController: NSViewController {
     rebuildUI()
   }
 
-  /// The popover is as tall as what it lists.
+  /// A long catalog scrolls independently. The active model's settings remain in reach.
   private func rebuildUI() {
     fill()
     view.layoutSubtreeIfNeeded()
-    preferredContentSize = view.fittingSize
+    // The list alone: the view still has the height of the list before.
+    preferredContentSize = NSSize(width: max(Self.width, view.fittingSize.width), height: ceil(stack.fittingSize.height) + 32)
     view.setFrameSize(preferredContentSize)
   }
 
@@ -319,24 +389,72 @@ final class ModelPickerPopoverViewController: NSViewController {
     let heading = makeLabel(snapshot.role == "core" ? "Model" : snapshot.targetLabel, size: 13, weight: .semibold, color: WorkspaceType.body)
     heading.toolTip = snapshot.catalogOrigin
     stack.addArrangedSubview(heading)
-    if snapshot.options.isEmpty {
+    if snapshot.options.isEmpty && snapshot.signIn.isEmpty {
       stack.addArrangedSubview(makeLabel(snapshot.emptyStateReason ?? "No models available", size: 12, weight: .regular, color: WorkspaceType.muted))
     }
     let providers = snapshot.options.map(\.providerLabel).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
     let named = providers.count + snapshot.signIn.count > 1
+    let longList = snapshot.options.count + snapshot.signIn.count > 6
+    let choices = longList ? NSStackView() : stack
+    if longList {
+      choices.orientation = .vertical
+      choices.alignment = .leading
+      choices.spacing = stack.spacing
+    }
+    var current: NSButton?
     for provider in providers {
       let models = NSStackView()
       models.orientation = .vertical; models.alignment = .leading; models.spacing = 2
-      if named { models.addArrangedSubview(makeLabel(provider, size: 11, weight: .medium, color: WorkspaceType.muted)) }
+      let source = snapshot.options.first { $0.providerLabel == provider }?.catalogSource
+      let stale = source?.contains(" · ") == true
+      if named || stale {
+        let title = makeLabel(provider, size: 11, weight: .medium, color: WorkspaceType.muted)
+        title.toolTip = source
+        models.addArrangedSubview(title)
+        if stale, let source {
+          let status = makeLabel(source, size: 11, weight: .regular, color: WorkspaceType.muted)
+          status.lineBreakMode = .byTruncatingTail
+          status.toolTip = source
+          status.widthAnchor.constraint(lessThanOrEqualToConstant: Self.width - 46).isActive = true
+          models.addArrangedSubview(status)
+        }
+      }
       for (idx, option) in snapshot.options.enumerated() where option.providerLabel == provider {
         let choice = ModelChoice(option, named: named, target: self, action: #selector(handleModelClicked(_:)))
         choice.tag = idx
+        if option.isCurrent { current = choice }
         models.addArrangedSubview(choice)
         choice.widthAnchor.constraint(equalTo: models.widthAnchor).isActive = true
       }
-      addFull(models)
+      addFull(models, in: choices)
     }
-    for (idx, account) in snapshot.signIn.enumerated() { addSignIn(account, tag: idx) }
+    for account in snapshot.signIn {
+      let row = AccountRow(account) { [weak self] in self?.onSignIn?($0) }
+      signInButtons.append(row.button)
+      let rule = NSBox()
+      rule.boxType = .separator
+      addFull(rule, in: choices)
+      addFull(row, in: choices)
+    }
+    if longList {
+      let scroller = NSScrollView()
+      scroller.drawsBackground = false
+      scroller.hasVerticalScroller = true
+      scroller.autohidesScrollers = true
+      scroller.setAccessibilityIdentifier("models.list")
+      let height: CGFloat = 268
+      scroller.frame.size = NSSize(width: Self.width - 32, height: height)
+      scroller.heightAnchor.constraint(equalToConstant: height).isActive = true
+      choices.autoresizingMask = [.width]
+      choices.frame = NSRect(x: 0, y: 0, width: scroller.contentSize.width, height: ceil(choices.fittingSize.height))
+      scroller.documentView = choices
+      addFull(scroller)
+      choices.layoutSubtreeIfNeeded()
+      let top = choices.isFlipped ? 0 : max(0, choices.frame.height - height)
+      scroller.contentView.scroll(to: NSPoint(x: 0, y: top))
+      if let current { current.scrollToVisible(current.bounds.insetBy(dx: 0, dy: -16)) }
+      scroller.reflectScrolledClipView(scroller.contentView)
+    }
     if let activeOpt = highlightedOption { addControls(activeOpt, snapshot) }
     if !snapshot.usageWindows.isEmpty {
       addRule()
@@ -344,32 +462,10 @@ final class ModelPickerPopoverViewController: NSViewController {
     }
   }
 
-  private func addFull(_ row: NSView) {
-    stack.addArrangedSubview(row)
-    row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-  }
-
-  /// The account's name, what it opens, and its sign-in.
-  private func addSignIn(_ account: ModelSignIn, tag: Int) {
-    let name = makeLabel(account.label, size: 13, weight: .regular, color: WorkspaceType.body)
-    let models = makeLabel(account.missing ?? account.models.joined(separator: ", "), size: 11, weight: .regular, color: WorkspaceType.muted)
-    models.toolTip = account.models.joined(separator: "\n")
-    models.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-    let words = NSStackView(views: [name, models]); words.orientation = .vertical; words.alignment = .leading; words.spacing = 1
-    let button = NSButton(title: "Sign in", target: self, action: #selector(handleSignIn(_:)))
-    button.tag = tag
-    button.isEnabled = account.missing == nil
-    button.setAccessibilityLabel("Sign in with \(account.label)")
-    button.setContentHuggingPriority(.required, for: .horizontal)
-    signInButtons.append(button)
-    let row = NSStackView(views: [words, button]); row.alignment = .centerY; row.distribution = .fill
-    addRule()
-    addFull(row)
-  }
-
-  @objc private func handleSignIn(_ sender: NSButton) {
-    guard let accounts = snapshot?.signIn, accounts.indices.contains(sender.tag) else { return }
-    onSignIn?(accounts[sender.tag].provider)
+  private func addFull(_ row: NSView, in parent: NSStackView? = nil) {
+    let group = parent ?? stack
+    group.addArrangedSubview(row)
+    row.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
   }
 
   private func addRule() {
@@ -444,6 +540,7 @@ final class ModelPickerPopoverViewController: NSViewController {
       return nil
     }
     let control = NSSegmentedControl(labels: labels, trackingMode: .selectOne, target: self, action: action)
+    if labels.count > 5 { control.controlSize = .small }
     control.setAccessibilityLabel(title)
     if let selectedIndex { control.selectedSegment = selectedIndex }
     addControl(title, control)
@@ -451,7 +548,8 @@ final class ModelPickerPopoverViewController: NSViewController {
   }
 
   @objc private func handleModelClicked(_ sender: NSButton) {
-    guard let snapshot, sender.tag >= 0, sender.tag < snapshot.options.count else { return }
+    guard let snapshot, sender.isDescendant(of: stack),
+          sender.tag >= 0, sender.tag < snapshot.options.count else { return }
     let opt = snapshot.options[sender.tag]
     guard opt.selectable else { return }
     highlightedCanonicalKey = opt.canonicalKey
@@ -556,8 +654,9 @@ private final class ModelChoice: NSButton {
     let meta = option.selectable ? price : option.disabledReason ?? price
     setAccessibilityLabel(option.title + (option.isCurrent ? " · Active" : ""))
     setAccessibilityValue(option.isCurrent ? "Selected" : "")
-    setAccessibilityHelp(meta)
-    toolTip = ([option.title, meta] + option.capabilitiesSummary).joined(separator: "\n")
+    let facts = ([meta] + option.capabilitiesSummary + [option.catalogSource ?? ""]).filter { !$0.isEmpty }
+    setAccessibilityHelp(facts.joined(separator: " · "))
+    toolTip = ([option.title] + facts).joined(separator: "\n")
     let check = NSImageView()
     check.image = option.isCurrent ? NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
       .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold)) : nil

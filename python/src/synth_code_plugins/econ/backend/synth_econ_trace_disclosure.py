@@ -59,6 +59,7 @@ import os
 import re
 import shutil
 import stat
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -369,14 +370,62 @@ def _atomic_write(path: Path, data: bytes, *, file_mode: int = 0o600, dir_mode: 
         raise
 
 
-def _decode_for_scan(raw: bytes) -> tuple[str | None, bool]:
+_MAX_SCAN_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+
+
+def _decompress_gzip_bounded(raw: bytes, *, max_bytes: int = _MAX_SCAN_DECOMPRESSED_BYTES) -> bytes | None:
+    """Incrementally decompress gzip payload up to ``max_bytes``; fail closed on overflow (W27C-03)."""
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = bytearray()
+    view = memoryview(raw)
+    pos = 0
+    chunk_size = 65_536
+    try:
+        while pos < len(view):
+            piece = view[pos : pos + chunk_size]
+            pos += len(piece)
+            remaining = max_bytes - len(out)
+            decoded = decompressor.decompress(piece, remaining + 1)
+            out.extend(decoded)
+            if len(out) > max_bytes or decompressor.unconsumed_tail:
+                raise TraceDisclosureError(
+                    "gzip_scan_limit_exceeded",
+                    f"gzip payload exceeds maximum scan size of {max_bytes} bytes",
+                )
+            while decompressor.eof and decompressor.unused_data:
+                unused = decompressor.unused_data
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                remaining = max_bytes - len(out)
+                decoded = decompressor.decompress(unused, remaining + 1)
+                out.extend(decoded)
+                if len(out) > max_bytes or decompressor.unconsumed_tail:
+                    raise TraceDisclosureError(
+                        "gzip_scan_limit_exceeded",
+                        f"gzip payload exceeds maximum scan size of {max_bytes} bytes",
+                    )
+        remaining = max_bytes - len(out)
+        flushed = decompressor.flush(remaining + 1)
+        out.extend(flushed)
+        if len(out) > max_bytes:
+            raise TraceDisclosureError(
+                "gzip_scan_limit_exceeded",
+                f"gzip payload exceeds maximum scan size of {max_bytes} bytes",
+            )
+        if not decompressor.eof:
+            return None
+    except zlib.error:
+        return None
+    return bytes(out)
+
+
+def _decode_for_scan(raw: bytes, *, max_bytes: int = _MAX_SCAN_DECOMPRESSED_BYTES) -> tuple[str | None, bool]:
     was_gzip = raw.startswith(_GZIP_MAGIC)
     payload = raw
     if was_gzip:
-        try:
-            payload = gzip.decompress(raw)
-        except OSError:
+        decompressed = _decompress_gzip_bounded(raw, max_bytes=max_bytes)
+        if decompressed is None:
             return None, True
+        payload = decompressed
     try:
         return payload.decode("utf-8"), was_gzip
     except UnicodeDecodeError:

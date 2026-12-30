@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from .agent_accounts import key_accounts
 from .core_eligibility import projected_core_refusal
 from .effort_state import EffortState
 from .model_capabilities import AdapterSupport, RoleModelPermissions, TransportKind
@@ -25,6 +26,7 @@ _DEFAULT_PROVIDER = "inkling-2-mini"
 _TRANSPORTS = {
     "inkling-2-mini": TransportKind.SHOAL_STEP_V3,
     "chatgpt-subscription": TransportKind.CHATGPT_CODEX_RESPONSES,
+    **{account.provider: TransportKind.OPENAI_CHAT_COMPLETIONS for account in key_accounts()},
 }
 _ROLES = {"core": "Core", "side": "Side", "advisor": "Advisor", "manager": "Manager", "visualizer": "Visualizer"}
 

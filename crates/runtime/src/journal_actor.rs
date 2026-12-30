@@ -66,6 +66,9 @@ enum JournalMessage {
     /// One short step-loop phase run on the writer connection; the closure owns its
     /// reply sender, so the writer never sees the phase's result type.
     Transact(StepPhase),
+    /// Drain prior messages, run `PRAGMA wal_checkpoint(TRUNCATE)`, and exit `write_loop`
+    /// so `Connection::drop` executes `sqlite3_close()` before process exit.
+    Shutdown(oneshot::Sender<Result<(i64, i64, i64)>>),
 }
 
 /// A type-erased `StepJournal::transact` phase. The mutex only makes the message
@@ -99,6 +102,17 @@ impl EffectLanes {
 
     fn admit(&mut self, request: Request, reply: ReplySender) -> Option<(Request, ReplySender)> {
         match self.busy.get_mut(&request.run) {
+            Some(queue) if queue.len() >= WRITER_MAILBOX => {
+                let fault = EngineFault::new(
+                    "journal",
+                    Stage::Journal,
+                    FaultCode::EffectWorkerUnavailable,
+                    format!("effect_queue_full: {WRITER_MAILBOX} commands of this run wait for one that still runs"),
+                    FaultIds { run: Some(request.run.clone()), turn: None },
+                );
+                let _ = reply.send(Err(fault.into()));
+                None
+            }
             Some(queue) => {
                 queue.push_back((request, reply));
                 None
@@ -122,7 +136,17 @@ impl EffectLanes {
                 let Ok((order, reply)) = inbox.recv() else {
                     return;
                 };
-                let observed = order.perform(&mut |checkpoint| checkpoint_on_writer(&results, checkpoint));
+                let post_results = results.clone();
+                let post: crate::agent_box::agent_run::core_tools::WriterPost =
+                    std::sync::Arc::new(move |work| {
+                        if let Some(writer) = post_results.upgrade() {
+                            let phase = StepPhase(std::sync::Mutex::new(work));
+                            let _ = writer.blocking_send(JournalMessage::Transact(phase));
+                        }
+                    });
+                let observed = crate::agent_box::agent_run::core_tools::with_writer_post(post, || {
+                    order.perform(&mut |checkpoint| checkpoint_on_writer(&results, checkpoint))
+                });
                 // The writer keeps a strong sender until shutdown; an order finishing
                 // after shutdown is recovered from its committed Dispatching state.
                 let delivered = results.upgrade().is_some_and(|writer| {
@@ -232,6 +256,34 @@ impl Journal {
 
     pub(crate) fn surfaces(&self) -> &crate::surface::Feed {
         &self.surfaces
+    }
+
+    /// Close all read-pool connections, drain already-queued writer work, truncate the WAL,
+    /// and join the writer thread so SQLite closes cleanly before process exit.
+    pub(crate) async fn shutdown_and_checkpoint(&self, writer_task: &mut JoinHandle<()>) {
+        let _ = timeout(Duration::from_secs(2), self.readers.close()).await;
+        self.readers.close_immediate();
+        let (reply, result) = oneshot::channel();
+        if self.writer.send(JournalMessage::Shutdown(reply)).await.is_ok() {
+            match result.await {
+                Ok(Ok((busy, log_frames, checkpointed))) => {
+                    if busy != 0 {
+                        eprintln!(
+                            "journal_shutdown_wal_checkpoint_busy busy={busy} log={log_frames} checkpointed={checkpointed}"
+                        );
+                    }
+                }
+                Ok(Err(error)) => {
+                    eprintln!("journal_shutdown_wal_checkpoint_failed: {error:#}");
+                }
+                Err(error) => {
+                    eprintln!("journal_shutdown_wal_checkpoint_unanswered: {error}");
+                }
+            }
+        }
+        if let Err(error) = writer_task.await {
+            eprintln!("journal_writer_join_failed: {error}");
+        }
     }
 }
 
@@ -352,8 +404,32 @@ fn write_loop(
                 announce(&db, result.is_ok());
                 deliver(reply, result);
             }
+            JournalMessage::Shutdown(reply) => {
+                deliver(reply, checkpoint_truncate(&db));
+                break;
+            }
         }
     }
+}
+
+fn checkpoint_truncate(db: &Connection) -> Result<(i64, i64, i64)> {
+    // Only called while closing. Leave time to join this writer even with an external reader.
+    db.busy_timeout(Duration::from_millis(500))?;
+    let checkpoint = |sql: &str| {
+        db.query_row(sql, [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+    };
+    let (busy, frames, done) = checkpoint("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    if busy == 0 {
+        return Ok((busy, frames, done));
+    }
+    let (_, frames, done) = checkpoint("PRAGMA wal_checkpoint(PASSIVE)")?;
+    Ok((busy, frames, done))
 }
 
 /// Worker side: sends one checkpoint to the writer and waits for its answer. The strong
@@ -473,18 +549,18 @@ fn commit_batch(
     let mut changed = false;
     let mut results = Vec::with_capacity(requests.len());
     for request in requests {
-        tx.execute_batch("SAVEPOINT journal_request")?;
+        tx.execute("SAVEPOINT journal_request", [])?;
         let before = tx.total_changes();
         let result = journal::append_request(&tx, request);
         if let Err(error) = &result {
-            tx.execute_batch("ROLLBACK TO journal_request")
+            tx.execute("ROLLBACK TO journal_request", [])
                 .with_context(|| {
                     format!("journal request failed before savepoint rollback: {error:#}")
                 })?;
         } else {
             changed |= tx.total_changes() > before;
         }
-        tx.execute_batch("RELEASE journal_request")?;
+        tx.execute("RELEASE journal_request", [])?;
         results.push(result);
     }
     // SQLite WAL synchronous=FULL flushes the entire ordered group here.

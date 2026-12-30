@@ -5,6 +5,8 @@ struct NotebookKeptText: Codable, Equatable {
   let text: String
   let page: String?
   var at: Double = 0
+  /// What of it was copied, and from where.
+  var copied: NotebookDraftWords?
 
   /// One line for a menu: the page and how the text begins.
   var shown: String {
@@ -55,7 +57,8 @@ extension NotebookWorkspace {
 
   func putAside(_ text: String) {
     let name = response?.pageTitle ?? (heading.stringValue.isEmpty ? nil : heading.stringValue)
-    state.keep(NotebookKeptText(text: text, page: name, at: Date().timeIntervalSince1970))
+    state.keep(NotebookKeptText(text: text, page: name, at: Date().timeIntervalSince1970,
+      copied: editor.string == text ? lineTaken() : nil))
   }
 
   /// TEXT comes back as a line of its own, and is not kept any more.
@@ -66,6 +69,7 @@ extension NotebookWorkspace {
     }
     append()
     editor.string = text
+    state.copied = state.putAside.first { $0.text == text }?.copied
     textDidChange(Notification(name: NSText.didChangeNotification, object: editor))
     if state.draft == text { dropDraft(text) }
   }

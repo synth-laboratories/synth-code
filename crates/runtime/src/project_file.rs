@@ -39,6 +39,12 @@ pub(crate) enum ProjectFileRefusal {
     Unreadable,
     #[serde(rename = "project_file_not_utf8")]
     NotUtf8,
+    /// The person gave the file a stricter label than its project.
+    #[serde(rename = "project_file_labelled")]
+    Labelled,
+    /// A shared memory entry whose record of its project cannot be read, so it counts as Local only.
+    #[serde(rename = "project_file_origin_unreadable")]
+    OriginUnreadable,
 }
 
 impl ProjectFileRefusal {
@@ -51,6 +57,8 @@ impl ProjectFileRefusal {
             Self::Changed => "project_file_changed",
             Self::Unreadable => "project_file_unreadable",
             Self::NotUtf8 => "project_file_not_utf8",
+            Self::Labelled => "project_file_labelled",
+            Self::OriginUnreadable => "project_file_origin_unreadable",
         }
     }
 }
@@ -93,6 +101,10 @@ fn locate(folder: &Path, name: &Path) -> Result<Option<Located>, ProjectFileRefu
     }
     let folder = folder.canonicalize().map_err(|_| ProjectFileRefusal::Unreadable)?;
     let project = project_of(&folder);
+    // Nobody asked for this read, so the file is left out, and the session keeps its own label.
+    if crate::project_rules::stricter_than_project(&real, project).unwrap_or(true) {
+        return Err(ProjectFileRefusal::Labelled);
+    }
     match real.strip_prefix(project) {
         Ok(inside) if !in_version_control(inside) => {
             Ok(Some(Located { project: project.to_owned(), inside: inside.to_owned() }))
@@ -144,7 +156,7 @@ fn in_version_control(inside: &Path) -> bool {
 
 /// The repository that holds `folder`, else `folder` itself. A home folder kept in git is not the
 /// project of every folder below it.
-fn project_of(folder: &Path) -> &Path {
+pub(crate) fn project_of(folder: &Path) -> &Path {
     let home = crate::turn_context::agents_md::home().and_then(|home| home.canonicalize().ok());
     folder
         .ancestors()

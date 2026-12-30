@@ -20,6 +20,9 @@ from .notebook_bridge_security import (
     VALID_INVESTIGATION_STATUSES as _VALID_STATUSES,
 )
 from .notebook_bridge_security import contains_host_home_path
+from .notebook_index_custody import PinReader
+from .notebook_index_parts import read_part
+from .notebook_index_pins import view_pin, view_pins
 from .notebook_project import NotebookProject
 from .notebook_workspace import CodeFolder
 
@@ -240,6 +243,7 @@ def _index_query_preview(project: NotebookProject, params: Mapping[str, Any]) ->
         frozenset(
             {
                 "selection_block_ids",
+                "parts",
                 "audience_scope",
                 "max_selection_bytes",
                 "collections",
@@ -249,18 +253,23 @@ def _index_query_preview(project: NotebookProject, params: Mapping[str, Any]) ->
             }
         ),
     )
-    block_ids = params.get("selection_block_ids")
-    if not isinstance(block_ids, list):
+    # Whole notes by id, or the chosen part of each. Not both: one of them would be ignored.
+    if ("parts" in params) == ("selection_block_ids" in params):
         raise index_bridge.IndexBridgeError(
             index_bridge.IndexBridgeRefusalCode.WHOLE_NOTEBOOK_REFUSED,
-            "selection_block_ids must be a non-empty list of block IDs",
+            "give either selection_block_ids, a non-empty list of block IDs, or parts",
+        )
+    chosen = params.get("parts", params.get("selection_block_ids"))
+    if not isinstance(chosen, list):
+        raise index_bridge.IndexBridgeError(
+            index_bridge.IndexBridgeRefusalCode.WHOLE_NOTEBOOK_REFUSED, "the selection must be a non-empty list"
         )
     collections = params.get("collections", ())
     if not isinstance(collections, (list, tuple)):
         raise BridgesRpcError("invalid_params")
     query = index_bridge.build_scoped_index_query(
         project,
-        block_ids,
+        [read_part(item) for item in chosen] if "parts" in params else chosen,
         params.get("audience_scope", "private"),
         params.get("max_selection_bytes", index_bridge.DEFAULT_MAX_SELECTION_BYTES),
         collections=collections,
@@ -280,14 +289,16 @@ def _index_pin(project: NotebookProject, params: Mapping[str, Any]) -> dict[str,
         params.get("citation"),  # type: ignore[arg-type]
         anchor_block_id=_require_optional_str(params.get("anchor_block_id"), allow_empty=True),
     )
-    return {"citation": pinned.to_dict(), "network": False}
+    return {"citation": view_pin(pinned, None).to_dict(), "network": False}
 
 
-def _index_citations(project: NotebookProject, params: Mapping[str, Any]) -> dict[str, Any]:
+def _index_citations(
+    project: NotebookProject, params: Mapping[str, Any], index_account: PinReader
+) -> dict[str, Any]:
     _check_keys(params, frozenset({"anchor_block_id"}))
     anchor_block_id = _require_optional_str(params.get("anchor_block_id"))
     snapshot = project.read()
-    citations = index_bridge.list_pinned_index_citations(project)
+    citations = view_pins(project, index_account)
     if anchor_block_id is not None:
         citations = tuple(c for c in citations if c.anchor_block_id == anchor_block_id)
     return {
@@ -400,7 +411,6 @@ def _swarms_list(project: NotebookProject, params: Mapping[str, Any]) -> dict[st
 _HANDLERS = {
     "index_query_preview": _index_query_preview,
     "index_pin": _index_pin,
-    "index_citations": _index_citations,
     "swarms_brief_preview": _swarms_brief_preview,
     "swarms_attach": _swarms_attach,
     "swarms_reattach": _swarms_reattach,
@@ -413,13 +423,17 @@ def handle(
     owner: Path,
     action: str,
     params: dict[str, Any],
+    *,
+    index_account: PinReader = None,
 ) -> dict[str, Any]:
-    """Dispatch one offline-safe ``bridges/*`` Studio RPC."""
+    """Dispatch one offline-safe ``bridges/*`` Studio RPC. ``index_account`` is who reads the pins."""
     del owner  # Ledger persistence is scoped privately under project.notebook_root/.synth-evidence.
     if not isinstance(params, dict):
         raise BridgesRpcError("invalid_params")
+    notebook = project.notes if isinstance(project, CodeFolder) else project
+    if action == "index_citations":
+        return _index_citations(notebook, params, index_account)
     handler = _HANDLERS.get(action)
     if handler is None:
         raise BridgesRpcError("unsupported_action")
-    notebook = project.notes if isinstance(project, CodeFolder) else project
     return handler(notebook, params)

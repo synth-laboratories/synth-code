@@ -8,6 +8,7 @@ import os
 import stat
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
@@ -23,10 +24,15 @@ from . import notebook_files as files
 from . import notebook_graph as graph
 from . import notebook_handoff as handoff
 from . import notebook_jobs as jobs
+from . import notebook_keep_handoff as keep_question
 from . import notebook_navigation as navigation
+from . import notebook_neighborhood as neighborhood
+from . import notebook_outbound_gate as outbound_gate
 from . import notebook_outline_discussions as outline_discussions
 from . import notebook_outline_ops as outline_ops
 from . import notebook_paper as paper
+from . import notebook_provider_transport as provider_transport
+from . import notebook_question as question
 from . import notebook_research_actions as research_actions
 from . import notebook_review as review
 from . import notebook_roam as roam
@@ -36,11 +42,19 @@ from . import notebook_threads as threads
 from . import notebook_tool_settings as tool_settings
 from . import notebook_views as views
 from . import notebook_widgets as widgets
+from . import notebook_workflow_bind as workflow_bind
 from . import notebook_workspace as workspace
 from . import notebook_writeup as writeup
 from .limits import LIMITS
+from .notebook_access_place import elsewhere
 from .notebook_agent_names import agent_names, with_agent_name
+from .notebook_index_account import installed_account
+from .notebook_index_bridge import IndexBridgeError
+from .notebook_index_custody import PinReader
+from .notebook_index_pins import account_matters
 from .notebook_limited import Limited, Part, first, last, limited_wire
+from .notebook_page_blocks import parts_wire
+from .notebook_page_macros import macros_before
 from .notebook_policy import PolicyError, _read_input
 from .notebook_project import NotebookProject
 from .notebook_studio_error import StudioError
@@ -60,8 +74,13 @@ _DOMAINS = {
     "files": files,
     "graph": graph,
     "handoff": handoff,
+    "keep_question": keep_question,
+    "local_store": outbound_gate,
+    "neighborhood": neighborhood,
     "outline": outline_ops,
     "paper": paper,
+    "providers": provider_transport,
+    "question": question,
     "research": research_actions,
     "review": review,
     "roam": roam,
@@ -69,11 +88,26 @@ _DOMAINS = {
     "threads": threads,
     "views": views,
     "widgets": widgets,
+    "workflow": workflow_bind,
     "writeup": writeup,
 }
 # Delivery transitions belong to the local transport. The renderer can only
 # request a reviewed turn, then observe its state.
 _INTERNAL = {"claim", "ack", "complete", "fail"}
+# Actions that show, send or export the text of a pinned Index citation.
+_READ_PINS = frozenset({
+    "agent/dispatch",
+    "agent/handoff_context",
+    "agent/preview",
+    "agent/preview_context_assembly",
+    "agent/queue",
+    "bridges/index_citations",
+    "context/preview",
+    "handoff/export",
+    "handoff/preview",
+    "handoff/preview_artifact",
+})
+AccountCheck = Callable[[Path, tuple[Path, ...]], PinReader]
 
 
 def _validate_paths(root, owner):
@@ -113,10 +147,21 @@ def _validate_paths(root, owner):
         raise StudioError("project_tool_overlap")
 
 
-def _overview(project, owner):
+def _page_row(page):
+    """A page as it is stored, the parts of each block that holds more than words, and the macros it uses."""
+    row = asdict(page)
+    for block, macros in zip(row["blocks"], macros_before(block["text"] for block in row["blocks"]), strict=True):
+        if macros:
+            block["macros"] = macros
+        if (parts := parts_wire(block["text"])) is not None:
+            block["parts"] = parts
+    return row
+
+
+def _overview(project, owner, inventory_progress=None):
     snapshot = project.read()
     source = workspace.source_project(project, owner)
-    paths, limited = files.inventory(source)
+    paths, limited = files.inventory(source, progress=inventory_progress)
     return {
         "id": snapshot.project_id,
         "revision": snapshot.revision,
@@ -125,7 +170,7 @@ def _overview(project, owner):
         "working_directory": str(source.root),
         "code_folder": source is not project,
         "schema": snapshot.schema,
-        "pages": [asdict(p) for p in snapshot.pages],
+        "pages": [_page_row(page) for page in snapshot.pages],
         "files": paths,
         "inventory_limited": limited,
         "evidence": evidence.evidence_rows(source),
@@ -281,7 +326,7 @@ def _decisions(project, owner, params, *, counts_only=False):
     names = agent_names(project, owner)
     requests = [
         {**row, "agent_name": names.get(row["agent"], row["agent"])}
-        for row in views.pending_requests(ViewStore(owner, current))
+        for row in views.pending_requests(ViewStore(owner, current), elsewhere(project, owner))
     ]
     edits = [{**row, "author": names.get(row["agent_id"], row["agent_id"] or row["author"])} for row in edits]
     total = view["pending_count"] + delegated["pending_count"] + local_edits + sum(counts.values()) + len(requests)
@@ -307,7 +352,26 @@ def _activity(project, owner, params):
     }
 
 
-def respond(root: Path, owner: Path, request: dict, *, assets: Path | None = None) -> dict:
+def _pin_reader(project, owner, check: AccountCheck) -> PinReader:
+    """Who reads the pins of this request. A notebook without pins starts no check."""
+    try:
+        if not account_matters(project):
+            return None
+    except IndexBridgeError:
+        # Only an action that reads the damaged pins has to stop, and it reads them itself.
+        return None
+    return check(owner, _forbidden_roots(project, owner))
+
+
+def respond(
+    root: Path,
+    owner: Path,
+    request: dict,
+    *,
+    assets: Path | None = None,
+    inventory_progress: Callable[[int, int], None] | None = None,
+    account_check: AccountCheck = installed_account,
+) -> dict:
     if not isinstance(request, dict) or set(request) - {"action", "params", "project_id"}:
         raise StudioError("invalid_request")
     path = request.get("action")
@@ -320,7 +384,7 @@ def respond(root: Path, owner: Path, request: dict, *, assets: Path | None = Non
         if request.get("project_id") is not None:
             raise StudioError("invalid_request")
         if os.path.lexists(root / ".synth-notebook"):
-            return _overview(NotebookProject.open(root), owner)
+            return _overview(NotebookProject.open(root), owner, inventory_progress)
         if "SYNTH_NOTEBOOK_LIBRARY" in os.environ:
             library_raw = os.environ["SYNTH_NOTEBOOK_LIBRARY"]
             if not library_raw:
@@ -332,7 +396,7 @@ def respond(root: Path, owner: Path, request: dict, *, assets: Path | None = Non
             except runtime.RuntimeConfigError as exc:
                 raise StudioError("library_unavailable") from exc
         project = workspace.attach(root, owner, library_path)
-        return _overview(project, owner)
+        return _overview(project, owner, inventory_progress)
     if path in {"project/create", "project/example", "project/initialize"}:
         if path == "project/example":
             if assets is None:
@@ -344,15 +408,26 @@ def respond(root: Path, owner: Path, request: dict, *, assets: Path | None = Non
             project = NotebookProject.create(
                 root, params.get("title", root.name), new_directory=path == "project/create"
             )
-        return _overview(project, owner)
+        return _overview(project, owner, inventory_progress)
     project = NotebookProject.open(root)
     snapshot = project.read()
     if request.get("project_id") != snapshot.project_id and not (
         path == "project/overview" and request.get("project_id") is None
     ):
         raise StudioError("project_changed")
+    if path == "project/relink":
+        if set(params) != {"former", "selected"} or not all(isinstance(item, str) for item in params.values()):
+            raise StudioError("invalid_request")
+        former, selected = Path(params["former"]), Path(params["selected"])
+        _validate_paths(selected, owner)
+        try:
+            library = runtime.resolve_library_dir(create=False)
+        except runtime.RuntimeConfigError as exc:
+            raise StudioError("library_unavailable") from exc
+        workspace.relink(project, owner, library, former=former, selected=selected)
+        return _overview(project, owner, inventory_progress)
     if path == "project/overview":
-        return _overview(project, owner)
+        return _overview(project, owner, inventory_progress)
     if path == "project/decisions":
         return _decisions(project, owner, params)
     if path == "project/activity":
@@ -388,16 +463,19 @@ def respond(root: Path, owner: Path, request: dict, *, assets: Path | None = Non
         "access",
         "context",
         "files",
+        "local_store",
         "review",
         "theory",
         "paper",
         "research",
         "experiment",
+        "question",
         "evidence",
         "graph",
         "handoff",
         "views",
         "widgets",
+        "workflow",
         "writeup",
     }:
         project = workspace.source_project(project, owner)
@@ -413,11 +491,12 @@ def respond(root: Path, owner: Path, request: dict, *, assets: Path | None = Non
         )
     else:
         env_scope = contextlib.nullcontext()
+    more = {"index_account": _pin_reader(project, owner, account_check)} if path in _READ_PINS else {}
     with env_scope:
         if path in jobs.INDEPENDENT:
             with jobs.record(owner, snapshot.project_id, path):
-                return _DOMAINS[domain].handle(project, owner, action, params)
-        result = _DOMAINS[domain].handle(project, owner, action, params)
+                return _DOMAINS[domain].handle(project, owner, action, params, **more)
+        result = _DOMAINS[domain].handle(project, owner, action, params, **more)
     if path == "threads/pause_preview":
         requested = None if params.get("all_projects") else snapshot.project_id
         running, incomplete = jobs.active(owner, requested)

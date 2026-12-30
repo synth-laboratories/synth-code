@@ -52,7 +52,7 @@ COMPUTE_SUBMIT_TOOLS: frozenset[str] = frozenset(
 
 ROLE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 IDENTIFIER_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_.:/-]{0,127}$")
-VALID_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh"})
+VALID_EFFORTS: frozenset[str] = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 VALID_TIERS: frozenset[str] = frozenset({"standard", "fast", "priority", "flex"})
 
 

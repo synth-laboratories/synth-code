@@ -23,6 +23,7 @@ from .notebook_lean_toolchain import (
 )
 
 __all__ = (
+    "OLEAN_PARTS",
     "CompiledIdentity",
     "LeanProject",
     "LeanProjectError",
@@ -40,7 +41,7 @@ _COMPILED_FILES_MAX = LIMITS.notebook_lean_project_compiled_files_max
 _BUILD = Path(".lake/build/lib/lean")
 # Lake bookkeeping and editor indexes. Lean never loads these for a check.
 _INERT_SUFFIXES = (".hash", ".trace", ".ilean")
-_OLEAN_PARTS = (".olean", ".olean.server", ".olean.private")
+OLEAN_PARTS = (".olean", ".olean.server", ".olean.private")
 
 
 class LeanProjectRefusal(StrEnum):
@@ -192,7 +193,7 @@ def find_module(roots: Sequence[Path], module: str) -> Path | None:
 def module_digest(compiled: Path) -> str:
     """Content digest of every part of one compiled module."""
     identity = hashlib.sha256()
-    for suffix in _OLEAN_PARTS:
+    for suffix in OLEAN_PARTS:
         part = compiled.with_name(compiled.name.removesuffix(".olean") + suffix)
         if part.is_file():
             with part.open("rb") as stream:

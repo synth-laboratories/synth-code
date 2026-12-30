@@ -1,0 +1,21 @@
+{
+ "schema": "synth.egress-sites.v1",
+ "sites": [
+  {"site": "pypi.org", "for": "Python packages"},
+  {"site": "files.pythonhosted.org", "for": "Python packages"},
+  {"site": "registry.npmjs.org", "for": "Node packages"},
+  {"site": "index.crates.io", "for": "Rust packages"},
+  {"site": "static.crates.io", "for": "Rust packages"},
+  {"site": "static.rust-lang.org", "for": "Rust toolchains"},
+  {"site": "proxy.golang.org", "for": "Go packages"},
+  {"site": "sum.golang.org", "for": "Go packages"},
+  {"site": "rubygems.org", "for": "Ruby packages"},
+  {"site": "conda.anaconda.org", "for": "Conda packages"},
+  {"site": "releases.lean-lang.org", "for": "Lean toolchains"},
+  {"site": "github.com", "for": "Git repositories"},
+  {"site": "codeload.github.com", "for": "Archives of Git repositories"},
+  {"site": "raw.githubusercontent.com", "for": "Files of Git repositories"},
+  {"site": "objects.githubusercontent.com", "for": "Release files"},
+  {"site": "release-assets.githubusercontent.com", "for": "Release files"}
+ ]
+}
